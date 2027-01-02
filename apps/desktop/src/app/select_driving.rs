@@ -5,21 +5,11 @@ use folo_ui::{Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Pixels, PlatformInput
 use super::test_helpers::AppHarness;
 
 impl AppHarness {
-    /// Dispatch key down and key up, draining work and drawing a frame after each.
-    pub(crate) fn press(&mut self, key: &str) {
-        let keystroke = Keystroke::parse(key).unwrap();
-        self.sim(PlatformInput::KeyDown(KeyDownEvent { keystroke: keystroke.clone(), is_held: false }));
-        self.frame();
-        self.sim(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
-        self.frame();
-    }
-
-    /// Hover first, then draw the next frame only after both button events.
-    pub(crate) fn click_n(&mut self, x: f32, y: f32, click_count: usize) {
-        self.hover(x, y);
-        self.mouse_down(x, y, click_count);
-        self.mouse_up(x, y, click_count);
-        self.frame();
+    crate::impl_fns! {
+        /// Dispatch key down and key up, draining work and drawing a frame after each.
+        pub(crate) fn press(&mut self, key: &str) => { let keystroke = Keystroke::parse(key).unwrap(); self.sim(PlatformInput::KeyDown(KeyDownEvent { keystroke: keystroke.clone(), is_held: false })); self.frame(); self.sim(PlatformInput::KeyUp(KeyUpEvent { keystroke })); self.frame(); };
+        /// Hover first, then draw the next frame only after both button events.
+        pub(crate) fn click_n(&mut self, x: f32, y: f32, click_count: usize) => { self.hover(x, y); self.mouse_down(x, y, click_count); self.mouse_up(x, y, click_count); self.frame(); };
     }
 
     /// Focus the trigger directly and measure it after Enter opens the menu.

@@ -202,35 +202,14 @@ pub(crate) struct Chrome {
 }
 
 impl Chrome {
-    pub fn press(&mut self, area: Option<WindowControlArea>, handled: bool, clicks: usize) -> ChromeAction {
-        self.armed = None;
-        if handled {
-            return ChromeAction::None;
-        }
-        match area {
-            Some(WindowControlArea::Drag) if clicks == 2 => ChromeAction::ToggleMaximize,
-            Some(WindowControlArea::Drag) => ChromeAction::Drag,
-            Some(btn) => {
-                self.armed = Some(btn);
-                ChromeAction::None
-            }
-            None => ChromeAction::None,
-        }
+    crate::impl_fns! {
+        pub fn press(&mut self, area: Option<WindowControlArea>, handled: bool, clicks: usize) -> ChromeAction => { self.armed = None; if handled { return ChromeAction::None; } match area { Some(WindowControlArea::Drag) if clicks == 2 => ChromeAction::ToggleMaximize, Some(WindowControlArea::Drag) => ChromeAction::Drag, Some(btn) => { self.armed = Some(btn); ChromeAction::None } None => ChromeAction::None, } };
     }
 
     crate::impl_fns! { pub fn cancel(&mut self) => self.armed = None; }
 
-    pub fn release(&mut self, area: Option<WindowControlArea>, handled: bool) -> ChromeAction {
-        let armed = self.armed.take();
-        if handled || armed != area {
-            return ChromeAction::None;
-        }
-        match armed {
-            Some(WindowControlArea::Min) => ChromeAction::Minimize,
-            Some(WindowControlArea::Max) => ChromeAction::ToggleMaximize,
-            Some(WindowControlArea::Close) => ChromeAction::Close,
-            _ => ChromeAction::None,
-        }
+    crate::impl_fns! {
+        pub fn release(&mut self, area: Option<WindowControlArea>, handled: bool) -> ChromeAction => { let armed = self.armed.take(); if handled || armed != area { return ChromeAction::None; } match armed { Some(WindowControlArea::Min) => ChromeAction::Minimize, Some(WindowControlArea::Max) => ChromeAction::ToggleMaximize, Some(WindowControlArea::Close) => ChromeAction::Close, _ => ChromeAction::None, } };
     }
 }
 
@@ -240,35 +219,10 @@ mod tests {
     use ::winit::dpi::PhysicalPosition;
     use ::winit::keyboard::SmolStr;
 
-    fn ch(s: &str) -> Key {
-        Key::Character(SmolStr::new(s))
-    }
-
-    fn make_key(
-        rules: TextRules,
-        l: Key,
-        u: Key,
-        code: KeyCode,
-        text: Option<&str>,
-        mods: &str,
-    ) -> Keystroke {
-        let m = Modifiers {
-            control: mods.contains("ctrl"),
-            alt: mods.contains("alt"),
-            shift: mods.contains("shift"),
-            platform: mods.contains("cmd"),
-            function: false,
-        };
-        keystroke_for(
-            rules,
-            KeyInput { logical: &l, unmodified: &u, physical: PhysicalKey::Code(code), text },
-            m,
-        )
-    }
-
-    fn typed(rules: TextRules, l: &str, u: &str, code: KeyCode, text: &str, mods: &str) -> Option<String> {
-        let k = make_key(rules, ch(l), ch(u), code, Some(text), mods);
-        k.key_char.filter(|_| rules.types_text(&k.modifiers))
+    crate::impl_fns! {
+        fn ch(s: &str) -> Key => Key::Character(SmolStr::new(s));
+        fn make_key(rules: TextRules, l: Key, u: Key, code: KeyCode, text: Option<&str>, mods: &str,) -> Keystroke => { let m = Modifiers { control: mods.contains("ctrl"), alt: mods.contains("alt"), shift: mods.contains("shift"), platform: mods.contains("cmd"), function: false, }; keystroke_for( rules, KeyInput { logical: &l, unmodified: &u, physical: PhysicalKey::Code(code), text }, m, ) };
+        fn typed(rules: TextRules, l: &str, u: &str, code: KeyCode, text: &str, mods: &str) -> Option<String> => { let k = make_key(rules, ch(l), ch(u), code, Some(text), mods); k.key_char.filter(|_| rules.types_text(&k.modifiers)) };
     }
 
     #[test]

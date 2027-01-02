@@ -11,18 +11,8 @@ use crate::charts::{End, LineChart, Series, line_chart};
 
 // Match Studio's liveHorizon: step the right edge through 5, 10, 20, 50, … so the
 // chart stays legible without rescaling after every point.
-fn live_extent(observed: u32, planned: u32) -> u32 {
-    let need = observed.max(5);
-    let mut unit = 1u32;
-    loop {
-        for step in [1, 2, 5] {
-            let edge = unit.saturating_mul(step);
-            if edge >= need {
-                return edge.min(planned.max(1));
-            }
-        }
-        unit = unit.saturating_mul(10);
-    }
+crate::impl_fns! {
+    fn live_extent(observed: u32, planned: u32) -> u32 => { let need = observed.max(5); let mut unit = 1u32; loop { for step in [1, 2, 5] { let edge = unit.saturating_mul(step); if edge >= need { return edge.min(planned.max(1)); } } unit = unit.saturating_mul(10); } };
 }
 
 impl FoloApp {

@@ -41,17 +41,8 @@ pub(super) fn job_status(job: &LabelJob) -> (&'static str, Tone, StatusKind) {
     }
 }
 
-pub(super) fn run_agent_summary(run: &LabelRun, agents: Option<&[LabelAgent]>) -> String {
-    let model = match (&run.model, agents) {
-        (Some(id), Some(list)) => list
-            .iter()
-            .find(|a| a.id == run.agent)
-            .and_then(|a| a.models.iter().find(|m| m.id == *id))
-            .map_or_else(|| id.clone(), |m| m.label.clone()),
-        (Some(id), None) => id.clone(),
-        (None, _) => "default".into(),
-    };
-    format!("{} · {model}", run.agent.display_name())
+crate::impl_fns! {
+    pub(super) fn run_agent_summary(run: &LabelRun, agents: Option<&[LabelAgent]>) -> String => { let model = match (&run.model, agents) { (Some(id), Some(list)) => list .iter() .find(|a| a.id == run.agent) .and_then(|a| a.models.iter().find(|m| m.id == *id)) .map_or_else(|| id.clone(), |m| m.label.clone()), (Some(id), None) => id.clone(), (None, _) => "default".into(), }; format!("{} · {model}", run.agent.display_name()) };
 }
 
 // Both the labeling rail and the RL environment generator use the server's agent catalog.
@@ -97,17 +88,9 @@ impl ScreenUi<'_, '_, '_, '_> {
         self.select(key, options[index].0.clone(), options, index, move |app, i, _| set(app, i))
     }
 
-    /// Choose the reasoning effort, preserving each screen's fallback for an unknown value.
-    pub(in crate::screens) fn agent_effort(
-        &mut self,
-        key: &str,
-        current: LabelEffort,
-        fallback: usize,
-        set: impl Fn(&mut FoloApp, LabelEffort) + 'static,
-    ) -> S {
-        let choices = [LabelEffort::Low, LabelEffort::Medium, LabelEffort::High];
-        let selected = choices.iter().position(|&v| v == current).unwrap_or(fallback);
-        self.seg(key, &["Low", "Medium", "High"], selected, move |app, i, _| set(app, choices[i.min(2)]))
+    crate::impl_fns! {
+        /// Choose the reasoning effort, preserving each screen's fallback for an unknown value.
+        pub(in crate::screens) fn agent_effort(&mut self, key: &str, current: LabelEffort, fallback: usize, set: impl Fn(&mut FoloApp, LabelEffort) + 'static,) -> S => { let choices = [LabelEffort::Low, LabelEffort::Medium, LabelEffort::High]; let selected = choices.iter().position(|&v| v == current).unwrap_or(fallback); self.seg(key, &["Low", "Medium", "High"], selected, move |app, i, _| set(app, choices[i.min(2)])) };
     }
 }
 

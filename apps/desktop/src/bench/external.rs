@@ -90,17 +90,8 @@ crate::impl_fns! {
     /// Estimated JSON size for a slice of prediction records.
     pub fn estimate_prediction_bytes(preds: &[BenchPrediction]) -> usize => preds.iter().map(record_bytes).sum::<usize>() + 32;
     fn is_transient(e: &ApiError) -> bool => e.code == "server_unreachable" || e.status.is_some_and(|s| s >= 500);
-}
-
-/// Suggests a leaderboard name from a predictions file name (`yolo26n-predictions.json` -> `yolo26n`).
-pub fn suggest_external_name(filename: &str) -> String {
-    let stem = strip_tail(filename.trim(), &[".jsonl", ".json"]);
-    let trimmed = strip_tail(
-        stem,
-        &["-predictions", "_predictions", " predictions", "-prediction", "_prediction", " prediction"],
-    )
-    .trim();
-    if trimmed.is_empty() { "external".into() } else { trimmed.chars().take(BENCH_NAME_MAX).collect() }
+    /// Suggests a leaderboard name from a predictions file name (`yolo26n-predictions.json` -> `yolo26n`).
+    pub fn suggest_external_name(filename: &str) -> String => { let stem = strip_tail(filename.trim(), &[".jsonl", ".json"]); let trimmed = strip_tail( stem, &["-predictions", "_predictions", " predictions", "-prediction", "_prediction", " prediction"], ) .trim(); if trimmed.is_empty() { "external".into() } else { trimmed.chars().take(BENCH_NAME_MAX).collect() } };
 }
 
 /// Parses a JSON (`{ "predictions": [...] }` or `[...]`) or JSONL predictions file.
@@ -139,22 +130,8 @@ pub fn parse_predictions_text(text: &str) -> Result<ParsedExternal, String> {
     Ok(ParsedExternal { records, has_scores })
 }
 
-fn boxes_digest(boxes: &[BenchDetection], scored: bool) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    let mut eat = |v: u64| {
-        for b in v.to_le_bytes() {
-            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
-        }
-    };
-    eat(boxes.len() as u64);
-    for d in boxes {
-        eat(d.class as u64);
-        eat(if scored { canonical_bits(d.score) as u64 } else { 0 });
-        for v in [d.x1, d.y1, d.x2, d.y2] {
-            eat(canonical_bits(v) as u64);
-        }
-    }
-    h
+crate::impl_fns! {
+    fn boxes_digest(boxes: &[BenchDetection], scored: bool) -> u64 => { let mut h = 0xCBF2_9CE4_8422_2325u64; let mut eat = |v: u64| { for b in v.to_le_bytes() { h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3); } }; eat(boxes.len() as u64); for d in boxes { eat(d.class as u64); eat(if scored { canonical_bits(d.score) as u64 } else { 0 }); for v in [d.x1, d.y1, d.x2, d.y2] { eat(canonical_bits(v) as u64); } } h };
 }
 
 /// Splits `predictions` into pass-by-pass chunks capped at `max_bytes`.
@@ -204,16 +181,9 @@ pub fn parts_of(
     out
 }
 
-/// Checks that every box score in `predictions` is finite and in `0.0..=1.0`.
-pub fn validate_box_scores(predictions: &[BenchPrediction]) -> Result<(), String> {
-    for (i, p) in predictions.iter().enumerate() {
-        for (bi, b) in p.boxes.iter().enumerate() {
-            if !b.score.is_finite() || !(0.0..=1.0).contains(&b.score) {
-                bail!("Record {}, box {}: score {} must be between 0 and 1.", i + 1, bi + 1, b.score);
-            }
-        }
-    }
-    Ok(())
+crate::impl_fns! {
+    /// Checks that every box score in `predictions` is finite and in `0.0..=1.0`.
+    pub fn validate_box_scores(predictions: &[BenchPrediction]) -> Result<(), String> => { for (i, p) in predictions.iter().enumerate() { for (bi, b) in p.boxes.iter().enumerate() { if !b.score.is_finite() || !(0.0..=1.0).contains(&b.score) { bail!("Record {}, box {}: score {} must be between 0 and 1.", i + 1, bi + 1, b.score); } } } Ok(()) };
 }
 
 fn validate_record_condition(
@@ -450,19 +420,9 @@ pub fn upload_external_predictions(
 }
 
 impl FoloApp {
-    /// Opens the inline External Predictions import form on `bench_id`'s leaderboard.
-    pub fn open_external_entry(&mut self, bench_id: &str, window: &mut Window, cx: &mut Cx<'_>) {
-        self.bench.form_seq += 1;
-        let file_path = cx.new(|cx| TextInput::new("Path to predictions .json or .jsonl", cx));
-        let fh = file_path.read(cx).focus_handle(cx);
-        self.bench.external = Some(ExternalEntryForm::new(
-            bench_id.to_string(),
-            self.bench.form_seq,
-            file_path,
-            cx.new(|cx| TextInput::new("e.g. yolo26n", cx)),
-        ));
-        window.focus(&fh);
-        cx.notify();
+    crate::impl_fns! {
+        /// Opens the inline External Predictions import form on `bench_id`'s leaderboard.
+        pub fn open_external_entry(&mut self, bench_id: &str, window: &mut Window, cx: &mut Cx<'_>) => { self.bench.form_seq += 1; let file_path = cx.new(|cx| TextInput::new("Path to predictions .json or .jsonl", cx)); let fh = file_path.read(cx).focus_handle(cx); self.bench.external = Some(ExternalEntryForm::new( bench_id.to_string(), self.bench.form_seq, file_path, cx.new(|cx| TextInput::new("e.g. yolo26n", cx)), )); window.focus(&fh); cx.notify(); };
     }
 
     /// Opens the native file picker for a predictions JSON/JSONL file.
@@ -578,20 +538,9 @@ impl FoloApp {
         );
     }
 
-    /// Reads the currently typed file path in the External Predictions form and validates it.
-    pub fn check_typed_external_file(&mut self, cx: &mut Cx<'_>) {
-        let Some(path) = self.bench.external.as_ref().map(|f| f.file_path.read(cx).text().trim().to_string())
-        else {
-            return;
-        };
-        if path.is_empty() {
-            if let Some(f) = self.bench.external.as_mut() {
-                (f.checked_path, f.check) =
-                    (None, Some(Err("Choose or paste a path to a predictions JSON/JSONL file.".into())));
-            }
-            return cx.notify();
-        }
-        self.load_external_file_path(PathBuf::from(path), cx);
+    crate::impl_fns! {
+        /// Reads the currently typed file path in the External Predictions form and validates it.
+        pub fn check_typed_external_file(&mut self, cx: &mut Cx<'_>) => { let Some(path) = self.bench.external.as_ref().map(|f| f.file_path.read(cx).text().trim().to_string()) else { return; }; if path.is_empty() { if let Some(f) = self.bench.external.as_mut() { (f.checked_path, f.check) = (None, Some(Err("Choose or paste a path to a predictions JSON/JSONL file.".into()))); } return cx.notify(); } self.load_external_file_path(PathBuf::from(path), cx); };
     }
 
     /// Updates whether the external entry uses confidences, re-validating when enabling on a checked file.
@@ -726,20 +675,8 @@ mod tests {
             fn start_bench_entry(&self, id: &str, req: &StartBenchEntry) -> ApiResult<BenchEntry> => self.inner.start_bench_entry(id, req);
             fn send_bench_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions) -> ApiResult<BenchEntry> => self.inner.send_bench_predictions(id, entry_id, req);
             fn stop_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> => self.inner.stop_bench_entry(id, entry_id);
-        }
-        fn finish_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> {
-            let done = self.inner.finish_bench_entry(id, entry_id)?;
-            self.cancel.store(true, Ordering::Relaxed);
-            Ok(done)
-        }
-        fn delete_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<()> {
-            if self.delete_calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                return Err(ApiError {
-                    status: Some(503),
-                    ..ApiError::new("server_unreachable", "Transient delete failure")
-                });
-            }
-            self.inner.delete_bench_entry(id, entry_id)
+            fn finish_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<BenchEntry> => { let done = self.inner.finish_bench_entry(id, entry_id)?; self.cancel.store(true, Ordering::Relaxed); Ok(done) };
+            fn delete_bench_entry(&self, id: &str, entry_id: &str) -> ApiResult<()> => { if self.delete_calls.fetch_add(1, Ordering::Relaxed) == 0 { return Err(ApiError { status: Some(503), ..ApiError::new("server_unreachable", "Transient delete failure") }); } self.inner.delete_bench_entry(id, entry_id) };
         }
     }
 

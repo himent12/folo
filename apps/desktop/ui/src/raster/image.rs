@@ -35,18 +35,10 @@ pub(crate) struct ImageCopy {
 const PARALLEL_IMAGE_PIXELS: usize = 32_768;
 
 impl ImageCopy {
-    /// Shared by scheduling and the copy fast path. A cropped or shifted image needs sampling.
-    pub(super) fn exact_copy(source: [usize; 2], size: [usize; 2], dst: [f32; 4], crop: [i64; 2]) -> bool {
-        let [iw, ih] = source;
-        crop == [0, 0]
-            && size == source
-            && iw <= (1 << 24)
-            && ih <= (1 << 24)
-            && dst == [0., 0., iw as f32, ih as f32]
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.px.len() * 4 + 64
+    crate::impl_fns! {
+        /// Shared by scheduling and the copy fast path. A cropped or shifted image needs sampling.
+        pub(super) fn exact_copy(source: [usize; 2], size: [usize; 2], dst: [f32; 4], crop: [i64; 2]) -> bool => { let [iw, ih] = source; crop == [0, 0] && size == source && iw <= (1 << 24) && ih <= (1 << 24) && dst == [0., 0., iw as f32, ih as f32] };
+        pub fn bytes(&self) -> usize => self.px.len() * 4 + 64;
     }
 
     #[cfg(test)]
@@ -116,24 +108,9 @@ impl ImageCopy {
         Self { w, px, opaque }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn resample_grayscale(
-        bytes: &[u8],
-        iw: usize,
-        ih: usize,
-        w: usize,
-        h: usize,
-        ay: &Axis,
-        crop_y: i64,
-        cols: &[(Option<usize>, Option<usize>, u32)],
-    ) -> Self {
-        let (mut px, mut opaque) = (vec![0u32; w * h], true);
-        let row = |y: Option<usize>| y.map(|y| &bytes[y * iw * 4..(y + 1) * iw * 4]);
-        for (j, dst_row) in px.chunks_exact_mut(w).enumerate() {
-            let (y0, y1, fy) = atlas_texels(ay, j as i64 + crop_y, ih);
-            opaque &= sample_row_general(dst_row, cols, row(y0), row(y1), fy, true);
-        }
-        Self { w, px, opaque }
+    crate::impl_fns! {
+        #[allow(clippy::too_many_arguments)]
+        fn resample_grayscale(bytes: &[u8], iw: usize, ih: usize, w: usize, h: usize, ay: &Axis, crop_y: i64, cols: &[(Option<usize>, Option<usize>, u32)],) -> Self => { let (mut px, mut opaque) = (vec![0u32; w * h], true); let row = |y: Option<usize>| y.map(|y| &bytes[y * iw * 4..(y + 1) * iw * 4]); for (j, dst_row) in px.chunks_exact_mut(w).enumerate() { let (y0, y1, fy) = atlas_texels(ay, j as i64 + crop_y, ih); opaque &= sample_row_general(dst_row, cols, row(y0), row(y1), fy, true); } Self { w, px, opaque } };
     }
 
     fn copy_one_to_one(bytes: &[u8], w: usize, h: usize) -> Self {
@@ -157,15 +134,8 @@ impl ImageCopy {
     }
 }
 
-fn valid_col_span(cols: &[(Option<usize>, Option<usize>, u32)]) -> (usize, usize) {
-    let Some(start) = cols.iter().position(|&(x0, x1, _)| x0.is_some() && x1.is_some()) else {
-        return (0, 0);
-    };
-    let mut end = start;
-    while end < cols.len() && cols[end].0.is_some() && cols[end].1.is_some() {
-        end += 1;
-    }
-    (start, end)
+crate::impl_fns! {
+    fn valid_col_span(cols: &[(Option<usize>, Option<usize>, u32)]) -> (usize, usize) => { let Some(start) = cols.iter().position(|&(x0, x1, _)| x0.is_some() && x1.is_some()) else { return (0, 0); }; let mut end = start; while end < cols.len() && cols[end].0.is_some() && cols[end].1.is_some() { end += 1; } (start, end) };
 }
 
 #[inline]
@@ -244,14 +214,9 @@ unsafe fn horiz_filter_opaque_sse2(row: &[u8], vcols: &[(u32, u32, u16)], out: &
     }
 }
 
-#[inline(always)]
-fn vert_blend_opaque_scalar(dst: &mut [u32], top: &[u16], bot: &[u16], fy: u32, start: usize) {
-    let inv_fy = 256 - fy;
-    for (k, p) in dst.iter_mut().enumerate() {
-        let o = (start + k) * 4;
-        let ch = |c: usize| (top[o + c] as u32 * inv_fy + bot[o + c] as u32 * fy + 32768) >> 16;
-        *p = 0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0);
-    }
+crate::impl_fns! {
+    #[inline(always)]
+    fn vert_blend_opaque_scalar(dst: &mut [u32], top: &[u16], bot: &[u16], fy: u32, start: usize) => { let inv_fy = 256 - fy; for (k, p) in dst.iter_mut().enumerate() { let o = (start + k) * 4; let ch = |c: usize| (top[o + c] as u32 * inv_fy + bot[o + c] as u32 * fy + 32768) >> 16; *p = 0xff00_0000 | ch(2) << 16 | ch(1) << 8 | ch(0); } };
 }
 
 #[inline]
@@ -356,24 +321,9 @@ struct HSlot {
 }
 
 impl HSlot {
-    fn new() -> Self {
-        Self { sy: usize::MAX, opaque: false, buf: Vec::new() }
-    }
-
-    fn load(&mut self, sy: usize, bytes: &[u8], iw: usize, vcols: &[(u32, u32, u16)]) {
-        if self.sy == sy {
-            return;
-        }
-        let row = &bytes[sy * iw * 4..(sy + 1) * iw * 4];
-        self.sy = sy;
-        self.opaque = row_is_opaque(row);
-        if self.opaque {
-            let need = vcols.len() * 4;
-            if self.buf.len() != need {
-                self.buf.resize(need, 0);
-            }
-            horiz_filter_opaque(row, vcols, &mut self.buf);
-        }
+    crate::impl_fns! {
+        fn new() -> Self => Self { sy: usize::MAX, opaque: false, buf: Vec::new() };
+        fn load(&mut self, sy: usize, bytes: &[u8], iw: usize, vcols: &[(u32, u32, u16)]) => { if self.sy == sy { return; } let row = &bytes[sy * iw * 4..(sy + 1) * iw * 4]; self.sy = sy; self.opaque = row_is_opaque(row); if self.opaque { let need = vcols.len() * 4; if self.buf.len() != need { self.buf.resize(need, 0); } horiz_filter_opaque(row, vcols, &mut self.buf); } };
     }
 }
 
@@ -458,22 +408,9 @@ fn resample_color_stripe(
     opaque
 }
 
-#[inline(always)]
-fn sample_row_general(
-    dst: &mut [u32],
-    cols: &[(Option<usize>, Option<usize>, u32)],
-    r0: Option<&[u8]>,
-    r1: Option<&[u8]>,
-    fy: u32,
-    grayscale: bool,
-) -> bool {
-    let mut opaque = true;
-    for (dst_px, &(x0, x1, fx)) in dst.iter_mut().zip(cols) {
-        let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, grayscale);
-        opaque &= is_opaque;
-        *dst_px = pixel;
-    }
-    opaque
+crate::impl_fns! {
+    #[inline(always)]
+    fn sample_row_general(dst: &mut [u32], cols: &[(Option<usize>, Option<usize>, u32)], r0: Option<&[u8]>, r1: Option<&[u8]>, fy: u32, grayscale: bool,) -> bool => { let mut opaque = true; for (dst_px, &(x0, x1, fx)) in dst.iter_mut().zip(cols) { let (pixel, is_opaque) = sample_general_opt(r0, r1, x0, x1, fx, fy, grayscale); opaque &= is_opaque; *dst_px = pixel; } opaque };
 }
 
 const GRAY: [f32; 3] = [0.2126, 0.7152, 0.0722];
@@ -510,19 +447,9 @@ fn sample_general_opt(
 
 const ATLAS_MIN: usize = 1024;
 
-#[inline]
-fn atlas_texels(axis: &Axis, i: i64, n: usize) -> (Option<usize>, Option<usize>, u32) {
-    let (t0, f) = axis.raw_i64(i);
-    let at = |t: i64| {
-        if (0..n as i64).contains(&t) {
-            Some(t as usize)
-        } else if n >= ATLAS_MIN {
-            Some(t.rem_euclid(n as i64) as usize)
-        } else {
-            None
-        }
-    };
-    (at(t0), at(t0 + 1), f)
+crate::impl_fns! {
+    #[inline]
+    fn atlas_texels(axis: &Axis, i: i64, n: usize) -> (Option<usize>, Option<usize>, u32) => { let (t0, f) = axis.raw_i64(i); let at = |t: i64| { if (0..n as i64).contains(&t) { Some(t as usize) } else if n >= ATLAS_MIN { Some(t.rem_euclid(n as i64) as usize) } else { None } }; (at(t0), at(t0 + 1), f) };
 }
 
 pub(crate) struct ImageDraw {
@@ -535,16 +462,8 @@ pub(crate) struct ImageDraw {
 }
 
 impl ImageDraw {
-    pub fn new(copy: std::sync::Arc<ImageCopy>, origin: (i32, i32), img: &crate::Image) -> Self {
-        let r = &img.corner_radii;
-        Self {
-            copy,
-            origin,
-            opacity: alpha16(img.opacity),
-            bounds_origin: [img.bounds.origin.x.0, img.bounds.origin.y.0],
-            bounds_size: [img.bounds.size.width.0, img.bounds.size.height.0],
-            radii: [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0],
-        }
+    crate::impl_fns! {
+        pub fn new(copy: std::sync::Arc<ImageCopy>, origin: (i32, i32), img: &crate::Image) -> Self => { let r = &img.corner_radii; Self { copy, origin, opacity: alpha16(img.opacity), bounds_origin: [img.bounds.origin.x.0, img.bounds.origin.y.0], bounds_size: [img.bounds.size.width.0, img.bounds.size.height.0], radii: [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0], } };
     }
 
     fn plain_columns(&self, y: i32, r: &IRect) -> (i32, i32) {
@@ -635,10 +554,8 @@ mod tests {
                 assert_eq!(got, want, "c={c} a={a}");
             }
         }
-    }
 
-    #[test]
-    fn fast_image_copy_matches_general_sampler_across_modes() {
+        // Fast image copy matches general sampler across opaque, mixed, grayscale, and offset modes.
         let mut buf = ::image::RgbaImage::from_fn(13, 11, |x, y| {
             let a = if (x + y) % 5 == 0 { ((x * 37) % 256) as u8 } else { 255 };
             ::image::Rgba([
@@ -651,7 +568,6 @@ mod tests {
         let mixed = RenderImage::new([::image::Frame::new(buf.clone())]);
         buf.pixels_mut().for_each(|p| p.0[3] = 255);
         let opaque_img = RenderImage::new([::image::Frame::new(buf)]);
-
         let reference = |img: &RenderImage, grayscale: bool, w: i32, h: i32, dst: [f32; 4]| {
             let (bytes, sz) = (img.as_bytes(0).unwrap(), img.size(0));
             let (iw, ih) = (sz.width.0 as usize, sz.height.0 as usize);
@@ -665,7 +581,6 @@ mod tests {
             }
             (px, opaque)
         };
-
         for img in [&opaque_img, &mixed] {
             for grayscale in [false, true] {
                 for (w, h, dst) in [
@@ -694,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_image_copy_matches_single_threaded_bit_for_bit() {
+    fn parallel_image_copy_tail_opacity_and_separable_simd_match_scalar() {
         let mut buf = ::image::RgbaImage::from_fn(97, 73, |x, y| {
             ::image::Rgba([
                 ((x * 19 + y * 31) % 256) as u8,
@@ -704,7 +619,6 @@ mod tests {
             ])
         });
         let opaque_img = RenderImage::new([::image::Frame::new(buf.clone())]);
-        // Flip a few pixels in the middle rows to non-opaque so mixed-alpha stripes are also exercised.
         for y in [0u32, 31, 32, 72] {
             for x in (0..97u32).step_by(11) {
                 buf.get_pixel_mut(x, y).0[3] = ((x * 29 + y * 17) % 255) as u8;
@@ -712,7 +626,6 @@ mod tests {
         }
         let mixed_img = RenderImage::new([::image::Frame::new(buf)]);
         let pool = Pool::new(3);
-
         for img in [&opaque_img, &mixed_img] {
             for (w, h, dst) in [
                 (256, 160, [0., 0., 256., 160.]),
@@ -721,32 +634,29 @@ mod tests {
             ] {
                 let single = ImageCopy::new_with_pool(img, 0, false, w, h, dst, [0, 0], None);
                 let parallel = ImageCopy::new_with_pool(img, 0, false, w, h, dst, [0, 0], Some(&pool));
-                assert_eq!(parallel.opaque, single.opaque);
-                assert_eq!(parallel.w, single.w);
-                assert_eq!(parallel.px, single.px);
+                assert_eq!(
+                    (parallel.opaque, parallel.w, &parallel.px),
+                    (single.opaque, single.w, &single.px)
+                );
             }
         }
-    }
 
-    #[test]
-    fn row_opacity_tail_and_separable_simd_match_scalar_bit_for_bit() {
-        // Non-opaque pixel strictly in the scalar tail (`x = iw - 1` for `iw in 1..=7`).
+        // Non-opaque pixel strictly in the scalar tail + bit-exact separable SIMD vs scalar integer math.
         for iw in 1..=7usize {
             let mut row = vec![255u8; iw * 4];
             assert!(row_is_opaque(&row), "iw={iw}");
             row[(iw - 1) * 4 + 3] = 200;
             assert!(!row_is_opaque(&row), "tail non-opaque iw={iw}");
-
             let mut img = ::image::RgbaImage::from_fn(iw as u32, 2, |x, y| {
                 ::image::Rgba([((x * 41 + 10) % 256) as u8, ((y * 73 + 20) % 256) as u8, 120, 255])
             });
             img.get_pixel_mut((iw - 1) as u32, 0).0[3] = 128;
             let rimg = RenderImage::new([::image::Frame::new(img)]);
-            let copy = ImageCopy::new(&rimg, 0, false, (iw * 2) as i32, 4, [0., 0., (iw * 2) as f32, 4.]);
-            assert!(!copy.opaque, "iw={iw}");
+            assert!(
+                !ImageCopy::new(&rimg, 0, false, (iw * 2) as i32, 4, [0., 0., (iw * 2) as f32, 4.]).opaque,
+                "iw={iw}"
+            );
         }
-
-        // Direct bit-exactness of `horiz_filter_opaque` + `vert_blend_opaque_row` vs scalar integer math.
         let src0: Vec<u8> =
             (0..16 * 4).map(|i| if i % 4 == 3 { 255 } else { ((i * 53 + 17) % 256) as u8 }).collect();
         let src1: Vec<u8> =

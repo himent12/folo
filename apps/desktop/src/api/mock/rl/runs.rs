@@ -309,19 +309,8 @@ impl MockRl {
         Ok(entry.run.clone())
     }
 
-    pub(in crate::api::mock) fn delete_run(&self, id: &str) -> ApiResult<()> {
-        let mut g = self.inner.lock().unwrap();
-        let pos = g
-            .runs
-            .iter()
-            .position(|r| r.run.id == id)
-            .ok_or_else(|| err("run_not_found", format!("No RL run '{id}'")))?;
-        ensure!(
-            g.runs[pos].run.status.is_terminal(),
-            err("run_active", format!("RL run '{id}' is still active"))
-        );
-        g.runs.remove(pos);
-        Ok(())
+    crate::impl_fns! {
+        pub(in crate::api::mock) fn delete_run(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let pos = g .runs .iter() .position(|r| r.run.id == id) .ok_or_else(|| err("run_not_found", format!("No RL run '{id}'")))?; ensure!( g.runs[pos].run.status.is_terminal(), err("run_active", format!("RL run '{id}' is still active")) ); g.runs.remove(pos); Ok(()) };
     }
 
     pub(in crate::api::mock) fn run_events(&self, id: &str) -> ApiResult<RlSubscription> {

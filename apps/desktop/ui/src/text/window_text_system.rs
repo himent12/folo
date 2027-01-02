@@ -22,17 +22,11 @@ pub struct LineLayoutIndex {
 
 const EVICTED_FRAME: u64 = u64::MAX;
 
-/// Marks `key` as used in `frame` while `WindowTextSystem::cache` is locked (plain relaxed
-/// load/store — no atomic RMWs, and serialized with `finish_frame` and `truncate_layouts`).
-#[inline]
-fn mark_key_used(key: &CacheKey, frame: u64, used: &mut usize) -> bool {
-    let prev = key.last_used_frame.load(Ordering::Relaxed);
-    if prev == frame || prev == EVICTED_FRAME {
-        return false;
-    }
-    key.last_used_frame.store(frame, Ordering::Relaxed);
-    *used += 1;
-    true
+crate::impl_fns! {
+    /// Marks `key` as used in `frame` while `WindowTextSystem::cache` is locked (plain relaxed
+    /// load/store — no atomic RMWs, and serialized with `finish_frame` and `truncate_layouts`).
+    #[inline]
+    fn mark_key_used(key: &CacheKey, frame: u64, used: &mut usize) -> bool => { let prev = key.last_used_frame.load(Ordering::Relaxed); if prev == frame || prev == EVICTED_FRAME { return false; } key.last_used_frame.store(frame, Ordering::Relaxed); *used += 1; true };
 }
 
 /// Keep-alive handle for a cached wrapped line layout in [`WindowTextSystem`].
@@ -65,32 +59,10 @@ struct FrameCache<T> {
 }
 
 impl<T> FrameCache<T> {
-    fn get_or_touch(&mut self, key: &dyn AsCacheKeyRef, frame: u64) -> Option<(Arc<CacheKey>, Arc<T>)> {
-        let entry = self.entries.get(key)?;
-        if mark_key_used(&entry.key, frame, &mut self.used_this_frame) {
-            self.current_used.push(entry.key.clone());
-        }
-        Some((entry.key.clone(), entry.layout.clone()))
-    }
-
-    fn insert_or_get(&mut self, key: Arc<CacheKey>, layout: Arc<T>, frame: u64) -> (Arc<CacheKey>, Arc<T>) {
-        if let Some(existing) = self.get_or_touch(key.as_ref() as &dyn AsCacheKeyRef, frame) {
-            return existing;
-        }
-        key.last_used_frame.store(frame, Ordering::Relaxed);
-        self.used_this_frame += 1;
-        self.entries.insert(key.clone(), CacheEntry { key: key.clone(), layout: layout.clone() });
-        self.current_used.push(key.clone());
-        (key, layout)
-    }
-
-    fn reuse(&mut self, range: Range<usize>, frame: u64) {
-        for key in &self.previous_used[range] {
-            if let Some(entry) = self.entries.get(key) {
-                mark_key_used(&entry.key, frame, &mut self.used_this_frame);
-            }
-            self.current_used.push(key.clone());
-        }
+    crate::impl_fns! {
+        fn get_or_touch(&mut self, key: &dyn AsCacheKeyRef, frame: u64) -> Option<(Arc<CacheKey>, Arc<T>)> => { let entry = self.entries.get(key)?; if mark_key_used(&entry.key, frame, &mut self.used_this_frame) { self.current_used.push(entry.key.clone()); } Some((entry.key.clone(), entry.layout.clone())) };
+        fn insert_or_get(&mut self, key: Arc<CacheKey>, layout: Arc<T>, frame: u64) -> (Arc<CacheKey>, Arc<T>) => { if let Some(existing) = self.get_or_touch(key.as_ref() as &dyn AsCacheKeyRef, frame) { return existing; } key.last_used_frame.store(frame, Ordering::Relaxed); self.used_this_frame += 1; self.entries.insert(key.clone(), CacheEntry { key: key.clone(), layout: layout.clone() }); self.current_used.push(key.clone()); (key, layout) };
+        fn reuse(&mut self, range: Range<usize>, frame: u64) => for key in &self.previous_used[range] { if let Some(entry) = self.entries.get(key) { mark_key_used(&entry.key, frame, &mut self.used_this_frame); } self.current_used.push(key.clone()); };
     }
 
     fn finish_frame(&mut self, frame: u64) {
@@ -157,36 +129,9 @@ impl AsCacheKeyRef for CacheKey {
     crate::impl_fns! { fn as_cache_key_ref(&self) -> CacheKeyRef<'_> => CacheKeyRef { text: &self.text, font_size: self.font_size, runs: self.runs.as_slice(), wrap_width: self.wrap_width, max_lines: self.max_lines, force_width: self.force_width, font_generation: self.font_generation }; }
 }
 
-fn push_decoration(runs: &mut SmallVec<[DecorationRun; 2]>, len: u32, run: &TextRun) -> bool {
-    if let Some(last) = runs.last_mut()
-        && last.color == run.color
-        && last.underline == run.underline
-        && last.strikethrough == run.strikethrough
-        && last.background_color == run.background_color
-    {
-        last.len += len;
-        false
-    } else {
-        runs.push(DecorationRun {
-            len,
-            color: run.color,
-            background_color: run.background_color,
-            underline: run.underline,
-            strikethrough: run.strikethrough,
-        });
-        true
-    }
-}
-
-fn push_font_run(font_runs: &mut SmallVec<[FontRun; 4]>, len: usize, font_id: FontId, dec_changed: bool) {
-    if let Some(fr) = font_runs.last_mut()
-        && fr.font_id == font_id
-        && !dec_changed
-    {
-        fr.len += len;
-    } else {
-        font_runs.push(FontRun { len, font_id });
-    }
+crate::impl_fns! {
+    fn push_decoration(runs: &mut SmallVec<[DecorationRun; 2]>, len: u32, run: &TextRun) -> bool => if let Some(last) = runs.last_mut() && last.color == run.color && last.underline == run.underline && last.strikethrough == run.strikethrough && last.background_color == run.background_color { last.len += len; false } else { runs.push(DecorationRun { len, color: run.color, background_color: run.background_color, underline: run.underline, strikethrough: run.strikethrough, }); true };
+    fn push_font_run(font_runs: &mut SmallVec<[FontRun; 4]>, len: usize, font_id: FontId, dec_changed: bool) => if let Some(fr) = font_runs.last_mut() && fr.font_id == font_id && !dec_changed { fr.len += len; } else { font_runs.push(FontRun { len, font_id }); };
 }
 
 /// A window's text system: shapes lines through the per-window layout cache (derefs to `TextSystem`).
@@ -298,21 +243,9 @@ impl WindowTextSystem {
         .1
     }
 
-    /// Shapes one line (no newlines) at `font_size`, styled by `runs`, ready to paint.
-    pub fn shape_line(
-        &self,
-        text: SharedString,
-        font_size: Pixels,
-        runs: &[TextRun],
-        force_width: Option<Pixels>,
-    ) -> ShapedLine {
-        debug_assert!(text.find('\n').is_none(), "text argument should not contain newlines");
-        let mut decoration_runs = SmallVec::new();
-        for run in runs {
-            push_decoration(&mut decoration_runs, run.len as u32, run);
-        }
-        let layout = self.layout_line_with(&text, || text.clone(), font_size, runs, force_width);
-        ShapedLine { layout, text, decoration_runs }
+    crate::impl_fns! {
+        /// Shapes one line (no newlines) at `font_size`, styled by `runs`, ready to paint.
+        pub fn shape_line(&self, text: SharedString, font_size: Pixels, runs: &[TextRun], force_width: Option<Pixels>,) -> ShapedLine => { debug_assert!(text.find('\n').is_none(), "text argument should not contain newlines"); let mut decoration_runs = SmallVec::new(); for run in runs { push_decoration(&mut decoration_runs, run.len as u32, run); } let layout = self.layout_line_with(&text, || text.clone(), font_size, runs, force_width); ShapedLine { layout, text, decoration_runs } };
     }
 
     fn shape_lines(

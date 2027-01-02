@@ -26,14 +26,10 @@ impl LineWrapper {
     /// The maximum indent that can be applied to a line.
     pub const MAX_INDENT: u32 = 256;
 
-    /// The boundaries at which `fragments` wrap at `wrap_width`. Never breaks inside an extended
-    /// grapheme cluster (even when consecutive `LineFragment::Text` fragments split one).
-    pub fn wrap_line<'a>(
-        &'a mut self,
-        fragments: &'a [LineFragment],
-        wrap_width: Pixels,
-    ) -> impl Iterator<Item = Boundary> + 'a {
-        self.wrap_line_inner(fragments, wrap_width, true)
+    crate::impl_fns! {
+        /// The boundaries at which `fragments` wrap at `wrap_width`. Never breaks inside an extended
+        /// grapheme cluster (even when consecutive `LineFragment::Text` fragments split one).
+        pub fn wrap_line['a](&'a mut self, fragments: &'a [LineFragment], wrap_width: Pixels,) -> impl Iterator<Item = Boundary> + 'a => self.wrap_line_inner(fragments, wrap_width, true);
     }
 
     fn wrap_line_inner<'a>(
@@ -156,23 +152,8 @@ impl LineWrapper {
         /// Truncates `line` to `truncate_width` with `truncation_suffix`, returning the text and fresh runs.
         pub fn truncate_line(&mut self, line: SharedString, truncate_width: Pixels, truncation_suffix: &str, runs: &[TextRun]) -> (SharedString, Vec<TextRun>) => { let (r, runs) = self.truncate_line_cow(line, truncate_width, truncation_suffix, runs); (r, runs.into_owned()) };
         fn shape_width(&self, s: &str) -> Pixels => self.platform_text_system.layout_line(s, self.font_size, &[FontRun { len: s.len(), font_id: self.font_id }]).width;
-    }
-
-    /// Truncates `line` when it overflows `truncate_width`, borrowing `runs` when the line already fits.
-    pub(crate) fn truncate_line_cow<'a>(
-        &mut self,
-        line: SharedString,
-        truncate_width: Pixels,
-        truncation_suffix: &str,
-        runs: &'a [TextRun],
-    ) -> (SharedString, Cow<'a, [TextRun]>) {
-        let (result, truncated) = self.truncate_line_text(line, truncate_width, truncation_suffix);
-        let out_runs = if truncated {
-            Cow::Owned(runs_after_truncation(&result, truncation_suffix, runs))
-        } else {
-            Cow::Borrowed(runs)
-        };
-        (result, out_runs)
+        /// Truncates `line` when it overflows `truncate_width`, borrowing `runs` when the line already fits.
+        pub(crate) fn truncate_line_cow['a](&mut self, line: SharedString, truncate_width: Pixels, truncation_suffix: &str, runs: &'a [TextRun],) -> (SharedString, Cow<'a, [TextRun]>) => { let (result, truncated) = self.truncate_line_text(line, truncate_width, truncation_suffix); let out_runs = if truncated { Cow::Owned(runs_after_truncation(&result, truncation_suffix, runs)) } else { Cow::Borrowed(runs) }; (result, out_runs) };
     }
 
     /// Truncates `text` to at most `max_lines` wrapped visual lines at `wrap_width`, fitting
@@ -248,54 +229,14 @@ impl LineWrapper {
         (line, false)
     }
 
-    /// Whether `c` is part of a word that should not be broken: ASCII alphanumerics, Latin-1
-    /// Supplement, Latin Extended-A and -B, Cyrillic, `-_.'$%@#^~,=:` and `⋯`.
-    pub fn is_word_char(c: char) -> bool {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '\u{00C0}'..='\u{00FF}'
-                    | '\u{0100}'..='\u{024F}'
-                    | '\u{0400}'..='\u{04FF}'
-                    | '-' | '_' | '.' | '\'' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':' | '⋯'
-            )
-    }
-
-    #[inline(always)]
-    fn width_for_grapheme(&mut self, grapheme: &str) -> Pixels {
-        if grapheme.len() == 1 {
-            return self.width_for_char(grapheme.as_bytes()[0] as char);
-        }
-        let mut chars = grapheme.chars();
-        if let Some(first) = chars.next()
-            && chars.next().is_none()
-        {
-            return self.width_for_char(first);
-        }
-        if let Some(&cached) = self.cached_grapheme_widths.get(grapheme) {
-            return cached;
-        }
-        let width = self.shape_width(grapheme);
-        self.cached_grapheme_widths.insert(grapheme.into(), width);
-        width
-    }
-
-    #[inline(always)]
-    fn width_for_char(&mut self, c: char) -> Pixels {
-        if (c as u32) < 128 {
-            if let Some(w) = self.cached_ascii_char_widths[c as usize] {
-                return w;
-            }
-            let w = self.shape_width(c.encode_utf8(&mut [0; 4]));
-            self.cached_ascii_char_widths[c as usize] = Some(w);
-            w
-        } else if let Some(&w) = self.cached_other_char_widths.get(&c) {
-            w
-        } else {
-            let w = self.shape_width(c.encode_utf8(&mut [0; 4]));
-            self.cached_other_char_widths.insert(c, w);
-            w
-        }
+    crate::impl_fns! {
+        /// Whether `c` is part of a word that should not be broken: ASCII alphanumerics, Latin-1
+        /// Supplement, Latin Extended-A and -B, Cyrillic, `-_.'$%@#^~,=:` and `⋯`.
+        pub fn is_word_char(c: char) -> bool => c.is_ascii_alphanumeric() || matches!( c, '\u{00C0}'..='\u{00FF}' | '\u{0100}'..='\u{024F}' | '\u{0400}'..='\u{04FF}' | '-' | '_' | '.' | '\'' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':' | '⋯' );
+        #[inline(always)]
+        fn width_for_grapheme(&mut self, grapheme: &str) -> Pixels => { if grapheme.len() == 1 { return self.width_for_char(grapheme.as_bytes()[0] as char); } let mut chars = grapheme.chars(); if let Some(first) = chars.next() && chars.next().is_none() { return self.width_for_char(first); }; if let Some(&cached) = self.cached_grapheme_widths.get(grapheme) { return cached; } let width = self.shape_width(grapheme); self.cached_grapheme_widths.insert(grapheme.into(), width); width };
+        #[inline(always)]
+        fn width_for_char(&mut self, c: char) -> Pixels => if (c as u32) < 128 { if let Some(w) = self.cached_ascii_char_widths[c as usize] { return w; } let w = self.shape_width(c.encode_utf8(&mut [0; 4])); self.cached_ascii_char_widths[c as usize] = Some(w); w } else if let Some(&w) = self.cached_other_char_widths.get(&c) { w } else { let w = self.shape_width(c.encode_utf8(&mut [0; 4])); self.cached_other_char_widths.insert(c, w); w };
     }
 }
 

@@ -200,22 +200,8 @@ pub(crate) struct Drawable<E: Element> {
     pub(crate) phase: ElementDrawPhase<E::RequestLayoutState, E::PrepaintState>,
 }
 
-fn with_pushed_id<R>(
-    window: &mut Window,
-    global_id: Option<&GlobalElementId>,
-    f: impl FnOnce(&mut Window) -> R,
-) -> R {
-    let pushed = if let Some(id) = global_id.and_then(|g| g.0.last()) {
-        window.element_id_stack.push(id.clone());
-        true
-    } else {
-        false
-    };
-    let out = f(window);
-    if pushed {
-        window.element_id_stack.pop();
-    }
-    out
+crate::impl_fns! {
+    fn with_pushed_id[R](window: &mut Window, global_id: Option<&GlobalElementId>, f: impl FnOnce(&mut Window) -> R,) -> R => { let pushed = if let Some(id) = global_id.and_then(|g| g.0.last()) { window.element_id_stack.push(id.clone()); true } else { false }; let out = f(window); if pushed { window.element_id_stack.pop(); } out };
 }
 
 impl<E: Element> ElementObject for Drawable<E> {
@@ -256,23 +242,8 @@ impl<E: Element> ElementObject for Drawable<E> {
         self.phase = ElementDrawPhase::Prepaint { global_id, bounds, request_layout, prepaint };
     }
 
-    fn paint(&mut self, window: &mut Window, cx: &mut App) {
-        let ElementDrawPhase::Prepaint { global_id, bounds, mut request_layout, mut prepaint } =
-            mem::replace(&mut self.phase, ElementDrawPhase::Painted)
-        else {
-            panic!("must call prepaint before paint");
-        };
-        with_pushed_id(window, global_id.as_ref(), |window| {
-            self.element.paint(
-                global_id.as_ref(),
-                None,
-                bounds,
-                &mut request_layout,
-                &mut prepaint,
-                window,
-                cx,
-            );
-        });
+    crate::impl_fns! {
+        fn paint(&mut self, window: &mut Window, cx: &mut App) => { let ElementDrawPhase::Prepaint { global_id, bounds, mut request_layout, mut prepaint } = mem::replace(&mut self.phase, ElementDrawPhase::Painted) else { panic!("must call prepaint before paint"); }; with_pushed_id(window, global_id.as_ref(), |window| { self.element.paint( global_id.as_ref(), None, bounds, &mut request_layout, &mut prepaint, window, cx, ); }); };
     }
 
     fn layout_as_root(
@@ -330,20 +301,11 @@ impl AnyElement {
         pub fn prepaint_at(&mut self, origin: Point<Pixels>, window: &mut Window, cx: &mut App) -> Option<FocusHandle> => window.with_absolute_element_offset(origin, |window| self.prepaint(window, cx));
         /// `layout_as_root` then `prepaint_at(origin)`.
         pub fn prepaint_as_root(&mut self, origin: Point<Pixels>, available_space: Size<AvailableSpace>, window: &mut Window, cx: &mut App) -> Option<FocusHandle> => { self.layout_as_root(available_space, window, cx); self.prepaint_at(origin, window, cx) };
-    }
-    /// The element as `T`, if it is one.
-    ///
-    /// Plain text leaves (`&'static str`, `String`, `SharedString`) are stored inline as
-    /// `SharedString` and can be downcast as `SharedString` prior to `request_layout`.
-    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
-        match &mut self.0 {
-            AnyElementInner::TextStart(text) => (text as &mut dyn Any).downcast_mut::<T>(),
-            AnyElementInner::TextLaidOut(_)
-            | AnyElementInner::TextPrepaint(_)
-            | AnyElementInner::TextPainted => None,
-            AnyElementInner::Div(d) => (&mut d.element as &mut dyn Any).downcast_mut::<T>(),
-            AnyElementInner::Other(o) => o.inner_element().downcast_mut::<T>(),
-        }
+        /// The element as `T`, if it is one.
+        ///
+        /// Plain text leaves (`&'static str`, `String`, `SharedString`) are stored inline as
+        /// `SharedString` and can be downcast as `SharedString` prior to `request_layout`.
+        pub fn downcast_mut[T: 'static](&mut self) -> Option<&mut T> => match &mut self.0 { AnyElementInner::TextStart(text) => (text as &mut dyn Any).downcast_mut::<T>(), AnyElementInner::TextLaidOut(_) | AnyElementInner::TextPrepaint(_) | AnyElementInner::TextPainted => None, AnyElementInner::Div(d) => (&mut d.element as &mut dyn Any).downcast_mut::<T>(), AnyElementInner::Other(o) => o.inner_element().downcast_mut::<T>(), };
     }
     /// Phase 1: requests the layout of the element and its children.
     pub fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
@@ -389,20 +351,9 @@ impl AnyElement {
             .filter(|_| !focus_assigned)
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
-    /// Phase 3.
-    pub fn paint(&mut self, window: &mut Window, cx: &mut App) {
-        match &mut self.0 {
-            AnyElementInner::TextPrepaint(layout_id) => {
-                let layout_id = *layout_id;
-                self.0 = AnyElementInner::TextPainted;
-                window.paint_inline_text_node(layout_id, cx);
-            }
-            AnyElementInner::TextStart(_)
-            | AnyElementInner::TextLaidOut(_)
-            | AnyElementInner::TextPainted => panic!("must call prepaint before paint"),
-            AnyElementInner::Div(d) => ElementObject::paint(d.as_mut(), window, cx),
-            AnyElementInner::Other(o) => o.paint(window, cx),
-        }
+    crate::impl_fns! {
+        /// Phase 3.
+        pub fn paint(&mut self, window: &mut Window, cx: &mut App) => match &mut self.0 { AnyElementInner::TextPrepaint(layout_id) => { let layout_id = *layout_id; self.0 = AnyElementInner::TextPainted; window.paint_inline_text_node(layout_id, cx); } AnyElementInner::TextStart(_) | AnyElementInner::TextLaidOut(_) | AnyElementInner::TextPainted => panic!("must call prepaint before paint"), AnyElementInner::Div(d) => ElementObject::paint(d.as_mut(), window, cx), AnyElementInner::Other(o) => o.paint(window, cx), };
     }
     /// Lays the element out as its own root in `available_space` and returns its size.
     pub fn layout_as_root(
@@ -492,14 +443,8 @@ pub enum ElementId {
 }
 
 impl fmt::Display for ElementId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::View(id) => write!(f, "view-{id:?}"),
-            Self::Integer(i) => write!(f, "{i}"),
-            Self::Name(name) => write!(f, "{name}"),
-            Self::FocusHandle(id) => write!(f, "focus-{id:?}"),
-            Self::NamedInteger(name, i) => write!(f, "{name}-{i}"),
-        }
+    crate::impl_fns! {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self { Self::View(id) => write!(f, "view-{id:?}"), Self::Integer(i) => write!(f, "{i}"), Self::Name(name) => write!(f, "{name}"), Self::FocusHandle(id) => write!(f, "focus-{id:?}"), Self::NamedInteger(name, i) => write!(f, "{name}-{i}"), };
     }
 }
 

@@ -27,15 +27,8 @@ const TINY_SIZE: f64 = 0.05;
 const TINY_WARN: f64 = 0.1;
 const EMPTY_WARN: f64 = 0.1;
 
-fn share_below(h: &Histogram, limit: f64) -> f64 {
-    let (mut below, mut total) = (0u64, 0u64);
-    for (i, &c) in h.counts.iter().enumerate() {
-        total += c;
-        if h.edges.get(i + 1).is_some_and(|&e| e <= limit + 1e-12) {
-            below += c;
-        }
-    }
-    if total == 0 { 0. } else { below as f64 / total as f64 }
+crate::impl_fns! {
+    fn share_below(h: &Histogram, limit: f64) -> f64 => { let (mut below, mut total) = (0u64, 0u64); for (i, &c) in h.counts.iter().enumerate() { total += c; if h.edges.get(i + 1).is_some_and(|&e| e <= limit + 1e-12) { below += c; } }; if total == 0 { 0. } else { below as f64 / total as f64 } };
 }
 
 /// What `stats.broken_labels` counts and costs (docs/API.md).
@@ -162,23 +155,7 @@ crate::impl_fns! {
     pub fn finding_count(items: &[Finding]) -> usize => items.iter().filter(|f| f.severity != Severity::Ok).count();
     fn words_w(s: &str) -> f32 => { let mut w = 0.; while may_overflow(s, ty::SM.size, w) { w += 4.; } w };
     pub fn findings_text(items: &[Finding]) -> String => items.iter().map(|f| format!("{}: {}", f.short, f.detail)).collect::<Vec<_>>().join(" · ");
-}
-
-pub fn findings_that_fit(items: &[Finding], width: f32) -> usize {
-    let mut room = width - 32. - 64. - 72.;
-    let mut n = 0;
-    for f in items {
-        let need = 14. + 6. + words_w(&f.short) + 16.;
-        if need > room {
-            break;
-        }
-        room -= need;
-        n += 1;
-    }
-    if n + 1 == items.len() && 14. + 6. + words_w(&items[n].short) <= room + 72. {
-        n += 1;
-    }
-    n
+    pub fn findings_that_fit(items: &[Finding], width: f32) -> usize => { let mut room = width - 32. - 64. - 72.; let mut n = 0; for f in items { let need = 14. + 6. + words_w(&f.short) + 16.; if need > room { break; } room -= need; n += 1; }; if n + 1 == items.len() && 14. + 6. + words_w(&items[n].short) <= room + 72. { n += 1; } n };
 }
 
 pub fn health_line(t: &Theme, items: &[Finding], width: f32) -> folo_ui::Div {

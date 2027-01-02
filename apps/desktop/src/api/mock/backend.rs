@@ -103,17 +103,7 @@ impl Backend for MockBackend {
     crate::impl_fns! {
         fn describe(&self) -> String => if self.fail { "127.0.0.1:7878".into() } else { "Built-in demo".into() };
         fn now(&self) -> i64 => self.sim_now();
-    }
-
-    fn health(&self) -> ApiResult<Health> {
-        self.check()?;
-        Ok(Health {
-            status: "ok".into(),
-            version: "0.1.0".into(),
-            api: folo_api::API_VERSION.into(),
-            mock: true,
-            features: vec![FEATURE_INFERENCE_PRESETS.into(), FEATURE_INFERENCE_PROFILE.into()],
-        })
+        fn health(&self) -> ApiResult<Health> => { self.check()?; Ok(Health { status: "ok".into(), version: "0.1.0".into(), api: folo_api::API_VERSION.into(), mock: true, features: vec![FEATURE_INFERENCE_PRESETS.into(), FEATURE_INFERENCE_PROFILE.into()], }) };
     }
 
     fn system(&self) -> ApiResult<SystemResponse> {
@@ -193,30 +183,9 @@ impl Backend for MockBackend {
         })
     }
 
-    fn datasets(&self) -> ApiResult<Vec<Dataset>> {
-        self.list_or_empty("datasets", || {
-            self.datasets
-                .iter()
-                .filter(|d| !self.is_removed(&d.ds.id))
-                .map(|d| Dataset { stats: None, ..d.ds.clone() })
-                .collect()
-        })
-    }
-
-    fn dataset(&self, id: &str) -> ApiResult<Dataset> {
-        let r = (|| {
-            self.check()?;
-            if let Some((code, msg)) = self.faults.broken.lock().unwrap().get(id) {
-                return Err(err(code, msg.clone()));
-            }
-            let mut ds = self.fixture(id)?.ds.clone();
-            if let Some(rev) = self.faults.revisions.lock().unwrap().get(id) {
-                ds.revision = Some(rev.clone());
-            }
-            Ok(ds)
-        })();
-        self.hold_point("dataset");
-        r
+    crate::impl_fns! {
+        fn datasets(&self) -> ApiResult<Vec<Dataset>> => self.list_or_empty("datasets", || { self.datasets .iter() .filter(|d| !self.is_removed(&d.ds.id)) .map(|d| Dataset { stats: None, ..d.ds.clone() }) .collect() });
+        fn dataset(&self, id: &str) -> ApiResult<Dataset> => { let r = (|| { self.check()?; if let Some((code, msg)) = self.faults.broken.lock().unwrap().get(id) { return Err(err(code, msg.clone())); } let mut ds = self.fixture(id)?.ds.clone(); if let Some(rev) = self.faults.revisions.lock().unwrap().get(id) { ds.revision = Some(rev.clone()); } Ok(ds) })(); self.hold_point("dataset"); r };
     }
 
     fn dataset_issues(&self, id: &str) -> ApiResult<IssuePage> {
@@ -292,14 +261,8 @@ impl Backend for MockBackend {
         Ok(ImageData::Rgba { width: w, height: h, pixels })
     }
 
-    fn models(&self) -> ApiResult<Vec<Model>> {
-        self.list_or_empty("models", || {
-            self.models
-                .iter()
-                .filter(|m| !m.run_id.as_ref().is_some_and(|r| self.is_removed(r)))
-                .cloned()
-                .collect()
-        })
+    crate::impl_fns! {
+        fn models(&self) -> ApiResult<Vec<Model>> => self.list_or_empty("models", || { self.models .iter() .filter(|m| !m.run_id.as_ref().is_some_and(|r| self.is_removed(r))) .cloned() .collect() });
     }
 
     fn model_eval(&self, id: &str) -> ApiResult<ModelEval> {
@@ -463,25 +426,7 @@ impl Backend for MockBackend {
         fn model_arch(&self, id: &str) -> ApiResult<Option<String>> => { self.check()?; let arch = self.model_archs.lock().unwrap().get(id).cloned(); self.hold_point(&format!("model_arch {id}")); Ok(arch) };
         fn known_archs(&self) -> (std::collections::HashMap<String, String>, std::collections::HashMap<String, String>) => (self.run_archs.lock().unwrap().clone(), self.model_archs.lock().unwrap().clone());
         fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> => self.export_model_with_options(id, ModelExportOptions::plain(if format == "onnx" { "onnx" } else { "folo-f16" }));
-    }
-    fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> {
-        self.check()?;
-        let m = self.model(id)?;
-        let (suffix, bytes) = match opts.format {
-            "onnx" => (
-                format!(
-                    "{}{}.onnx",
-                    if opts.decode { "-decoded" } else { "" },
-                    if opts.half { "-f16" } else { "" }
-                ),
-                if opts.half { (m.bytes / 2) + 80_000 } else { m.bytes + 120_000 },
-            ),
-            _ => ("-f16.folo".into(), m.bytes / 2),
-        };
-        Ok(ExportResult { path: format!("D:/folo/models/{}{suffix}", m.name), bytes })
-    }
-
-    crate::impl_fns! {
+        fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> => { self.check()?; let m = self.model(id)?; let (suffix, bytes) = match opts.format { "onnx" => ( format!( "{}{}.onnx", if opts.decode { "-decoded" } else { "" }, if opts.half { "-f16" } else { "" } ), if opts.half { (m.bytes / 2) + 80_000 } else { m.bytes + 120_000 }, ), _ => ("-f16.folo".into(), m.bytes / 2), }; Ok(ExportResult { path: format!("D:/folo/models/{}{suffix}", m.name), bytes }) };
         fn runs(&self) -> ApiResult<Vec<Run>> => self.list_or_empty("runs", || self.runs.lock().unwrap().iter().map(Self::snapshot).collect());
         fn run(&self, id: &str) -> ApiResult<Run> => { self.check()?; Ok(Self::snapshot(find_run(&self.runs.lock().unwrap(), id)?)) };
         fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> => { self.check()?; Ok(find_run(&self.runs.lock().unwrap(), id)?.cloud.as_ref().map(|sim| RunPreemption { max_retries: sim.max_retries, retries: u32::from(sim.preempted), recovering: false })) };
@@ -492,18 +437,7 @@ impl Backend for MockBackend {
         fn cloud_connections(&self) -> ApiResult<Vec<CloudConnection>> => { self.check()?; Ok(self.connections.lock().unwrap().clone()) };
         fn profile_model(&self, id: &str, req: &InferenceProfileRequest) -> ApiResult<InferenceProfileReport> => { let r = self.profile_model_impl(id, req); self.hold_point("profile"); r };
         fn bench_catalog(&self) -> ApiResult<BenchCatalog> => { self.check()?; self.benches.catalog() };
-    }
-
-    fn queue_run(&self, id: &str, _req: QueueRequest) -> ApiResult<Run> {
-        self.check()?;
-        let mut runs = self.runs.lock().unwrap();
-        let f = find_run_mut(&mut runs, id)?;
-        ensure!(
-            f.run.status == RunStatus::Queued,
-            err("run_not_queued", "This run is no longer waiting in the queue")
-        );
-        f.run.queue_position = Some(1);
-        Ok(f.run.clone())
+        fn queue_run(&self, id: &str, _req: QueueRequest) -> ApiResult<Run> => { self.check()?; let mut runs = self.runs.lock().unwrap(); let f = find_run_mut(&mut runs, id)?; ensure!( f.run.status == RunStatus::Queued, err("run_not_queued", "This run is no longer waiting in the queue") ); f.run.queue_position = Some(1); Ok(f.run.clone()) };
     }
 
     fn delete_run(&self, id: &str) -> ApiResult<()> {
@@ -524,12 +458,8 @@ impl Backend for MockBackend {
         Ok(())
     }
 
-    fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()> {
-        self.check()?;
-        self.fixture(id)?;
-        ensure!(!files, err("invalid_query", "Only a dataset FOLO generated can go with its files"));
-        self.faults.removed.lock().unwrap().insert(id.into());
-        Ok(())
+    crate::impl_fns! {
+        fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()> => { self.check()?; self.fixture(id)?; ensure!(!files, err("invalid_query", "Only a dataset FOLO generated can go with its files")); self.faults.removed.lock().unwrap().insert(id.into()); Ok(()) };
     }
 
     fn stop_run(&self, id: &str) -> ApiResult<Run> {
@@ -559,20 +489,8 @@ impl Backend for MockBackend {
         Ok(run)
     }
 
-    fn metrics(&self, id: &str) -> ApiResult<RunMetrics> {
-        self.check()?;
-        Self::take_fault(&self.faults.fail_metrics)?;
-        let metrics = {
-            let runs = self.runs.lock().unwrap();
-            let f = find_run(&runs, id)?;
-            let step = Self::current_step(f);
-            RunMetrics {
-                steps: (1..=step).map(|i| f.curve.step(i)).collect(),
-                epochs: (1..=(step / f.run.steps_per_epoch) as u32).map(|e| f.curve.epoch(e)).collect(),
-            }
-        };
-        self.hold_point(&format!("metrics {id}"));
-        Ok(metrics)
+    crate::impl_fns! {
+        fn metrics(&self, id: &str) -> ApiResult<RunMetrics> => { self.check()?; Self::take_fault(&self.faults.fail_metrics)?; let metrics = { let runs = self.runs.lock().unwrap(); let f = find_run(&runs, id)?; let step = Self::current_step(f); RunMetrics { steps: (1..=step).map(|i| f.curve.step(i)).collect(), epochs: (1..=(step / f.run.steps_per_epoch) as u32).map(|e| f.curve.epoch(e)).collect(), } }; self.hold_point(&format!("metrics {id}")); Ok(metrics) };
     }
 
     fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> {
@@ -769,11 +687,8 @@ impl Backend for MockBackend {
         r
     }
 
-    fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> {
-        self.check()?;
-        let cloud_target =
-            req.compute.as_ref().map(|c| self.compute_offer_for_device(c, &req.device)).transpose()?;
-        self.worlds.create_run(req, cloud_target, self.sim_now())
+    crate::impl_fns! {
+        fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> => { self.check()?; let cloud_target = req.compute.as_ref().map(|c| self.compute_offer_for_device(c, &req.device)).transpose()?; self.worlds.create_run(req, cloud_target, self.sim_now()) };
     }
 
     delegate_mock! {

@@ -180,35 +180,13 @@ impl CountingRlBackend {
 impl Backend for CountingRlBackend {
     delegate_backend_core!(@health @system @export @rl);
 
-    fn rl_base_models(&self) -> ApiResult<Vec<RlBaseModel>> {
-        self.base_models_fetches.fetch_add(1, Ordering::SeqCst);
-        self.inner.rl_base_models()
-    }
-    fn rl_runs(&self) -> ApiResult<Vec<RlRun>> {
-        self.runs_fetches.fetch_add(1, Ordering::SeqCst);
-        self.inner.rl_runs()
-    }
-    fn create_rl_run(&self, cfg: &RlRunConfig) -> ApiResult<RlRun> {
-        *self.last_amp.lock().unwrap() = Some(cfg.amp);
-        self.inner.create_rl_run(cfg)
-    }
-    fn rl_run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> {
-        self.metrics_fetches.fetch_add(1, Ordering::SeqCst);
-        CallGate::pause_slot(&self.metrics_gate);
-        if let Some(ov) = self.metrics_override.lock().unwrap().clone() {
-            return Ok(ov);
-        }
-        self.inner.rl_run_metrics(id)
-    }
-    fn rl_run_events(&self, id: &str) -> ApiResult<RlSubscription> {
-        if let Some(sub) = self.next_events.lock().unwrap().take() {
-            return Ok(sub);
-        }
-        self.inner.rl_run_events(id)
-    }
-    fn rl_policies(&self) -> ApiResult<Vec<RlPolicy>> {
-        self.policies_fetches.fetch_add(1, Ordering::SeqCst);
-        self.inner.rl_policies()
+    crate::impl_fns! {
+        fn rl_base_models(&self) -> ApiResult<Vec<RlBaseModel>> => { self.base_models_fetches.fetch_add(1, Ordering::SeqCst); self.inner.rl_base_models() };
+        fn rl_runs(&self) -> ApiResult<Vec<RlRun>> => { self.runs_fetches.fetch_add(1, Ordering::SeqCst); self.inner.rl_runs() };
+        fn create_rl_run(&self, cfg: &RlRunConfig) -> ApiResult<RlRun> => { *self.last_amp.lock().unwrap() = Some(cfg.amp); self.inner.create_rl_run(cfg) };
+        fn rl_run_metrics(&self, id: &str) -> ApiResult<RlRunMetrics> => { self.metrics_fetches.fetch_add(1, Ordering::SeqCst); CallGate::pause_slot(&self.metrics_gate); if let Some(ov) = self.metrics_override.lock().unwrap().clone() { return Ok(ov); } self.inner.rl_run_metrics(id) };
+        fn rl_run_events(&self, id: &str) -> ApiResult<RlSubscription> => { if let Some(sub) = self.next_events.lock().unwrap().take() { return Ok(sub); } self.inner.rl_run_events(id) };
+        fn rl_policies(&self) -> ApiResult<Vec<RlPolicy>> => { self.policies_fetches.fetch_add(1, Ordering::SeqCst); self.inner.rl_policies() };
     }
 }
 
@@ -217,15 +195,7 @@ crate::impl_fns! {
         iteration, total_iterations, actor_loss: 0.2, critic_loss: 0.3, entropy: 0.8, mean_return, elapsed_s: f64::from(iteration),
     };
     fn iter_nums(app: &FoloApp) -> Vec<u32> => app.rl.active_metrics.as_ref().unwrap().iterations.iter().map(|i| i.iteration).collect();
-}
-
-fn open_counted_rl() -> (Arc<CountingRlBackend>, AppHarness, String) {
-    let api = CountingRlBackend::new();
-    let mut h = AppHarness::open_scaled(api.clone(), 1280., 800., 1.0);
-    h.nav(Route::Rl);
-    h.act_settle(FoloApp::rl_start_run);
-    let run_id = h.read(|app| app.rl.active_run_id.clone().expect("active run"));
-    (api, h, run_id)
+    fn open_counted_rl() -> (Arc<CountingRlBackend>, AppHarness, String) => { let api = CountingRlBackend::new(); let mut h = AppHarness::open_scaled(api.clone(), 1280., 800., 1.0); h.nav(Route::Rl); h.act_settle(FoloApp::rl_start_run); let run_id = h.read(|app| app.rl.active_run_id.clone().expect("active run")); (api, h, run_id) };
 }
 
 #[test]

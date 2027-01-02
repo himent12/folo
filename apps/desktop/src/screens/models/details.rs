@@ -11,26 +11,10 @@ use crate::arch::ModelArch;
 /// Maximum classes previewed inline before collapsing behind a "Show all" toggle.
 pub(super) const CLASS_PREVIEW_CAP: usize = 10;
 
-/// Formats the model's classes for the compact Details row (first [`CLASS_PREVIEW_CAP`] plus
-/// `+{more} more` when collapsed; count alone when expanded into the full-width band below).
-pub(super) fn classes_summary(classes: &[String], expanded: bool) -> String {
-    if classes.is_empty() {
-        return "0".into();
-    }
-    let more = classes.len().saturating_sub(CLASS_PREVIEW_CAP);
-    if expanded && more > 0 {
-        return format!("{} classes", int(classes.len() as u64));
-    }
-    let shown: Vec<&str> = classes.iter().take(CLASS_PREVIEW_CAP).map(String::as_str).collect();
-    format!(
-        "{} · {}{}",
-        int(classes.len() as u64),
-        shown.join(", "),
-        if more > 0 { format!(" +{} more", int(more as u64)) } else { String::new() }
-    )
-}
-
 crate::impl_fns! {
+    /// Formats the model's classes for the compact Details row (first [`CLASS_PREVIEW_CAP`] plus
+    /// `+{more} more` when collapsed; count alone when expanded into the full-width band below).
+    pub(super) fn classes_summary(classes: &[String], expanded: bool) -> String => { if classes.is_empty() { return "0".into(); } let more = classes.len().saturating_sub(CLASS_PREVIEW_CAP); if expanded && more > 0 { return format!("{} classes", int(classes.len() as u64)); } let shown: Vec<&str> = classes.iter().take(CLASS_PREVIEW_CAP).map(String::as_str).collect(); format!( "{} · {}{}", int(classes.len() as u64), shown.join(", "), if more > 0 { format!(" +{} more", int(more as u64)) } else { String::new() } ) };
     /// The epochs a run finished, None when not known (Studio's `finishedEpochs`).
     pub(super) fn finished_epochs(status: RunStatus, epoch: u32, history_top: Option<u32>) -> Option<u32> => if matches!(status, RunStatus::Completed | RunStatus::Stopped) { (epoch > 0).then_some(epoch) } else { history_top.filter(|&n| n > 0 && epoch <= n) };
     fn measured_latency<'a>(t: &'a crate::api::ThroughputTable, m: &Model, ma: ModelArch) -> Option<&'a InferThroughput> => (!ma.is_v2()).then(|| t.inference.iter().filter(|r| r.source == ThroughputSource::Measured && r.arch == m.arch && r.imgsz == m.imgsz && r.device == t.device && r.measured_on == t.device_name).max_by_key(|r| r.samples))?;

@@ -16,17 +16,8 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub(crate) fn enabled(&self) -> bool {
-        match self.role {
-            AccessibleRole::Button
-            | AccessibleRole::StatusButton { .. }
-            | AccessibleRole::IndexedButton { .. }
-            | AccessibleRole::Link { .. }
-            | AccessibleRole::StatusLink { .. }
-            | AccessibleRole::Toggle { .. } => self.click.is_some(),
-            AccessibleRole::ComboBox { enabled, .. } | AccessibleRole::Choice { enabled, .. } => enabled,
-            _ => true,
-        }
+    crate::impl_fns! {
+        pub(crate) fn enabled(&self) -> bool => match self.role { AccessibleRole::Button | AccessibleRole::StatusButton { .. } | AccessibleRole::IndexedButton { .. } | AccessibleRole::Link { .. } | AccessibleRole::StatusLink { .. } | AccessibleRole::Toggle { .. } => self.click.is_some(), AccessibleRole::ComboBox { enabled, .. } | AccessibleRole::Choice { enabled, .. } => enabled, _ => true, };
     }
 }
 

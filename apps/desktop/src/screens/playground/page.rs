@@ -7,25 +7,11 @@ use crate::api::{ImageInfo, ModelMetrics, PredictResponse, ScoredBox, Split};
 use crate::screens::page_header;
 use crate::viz::DrawBox;
 
-/// Picks up to `cap` validation images for the Playground sample strip: annotated images first, then
-/// background (0-box) validation images so false-positive checks and background-only val splits still
-/// offer clickable samples.
-pub(crate) fn pick_val_samples(images: &[ImageInfo], cap: usize) -> Vec<ImageInfo> {
-    let mut out: Vec<ImageInfo> =
-        images.iter().filter(|m| m.split == Split::Val && !m.boxes.is_empty()).take(cap).cloned().collect();
-    if out.len() < cap {
-        out.extend(
-            images
-                .iter()
-                .filter(|m| m.split == Split::Val && m.boxes.is_empty())
-                .take(cap - out.len())
-                .cloned(),
-        );
-    }
-    out
-}
-
 crate::impl_fns! {
+    /// Picks up to `cap` validation images for the Playground sample strip: annotated images first, then
+    /// background (0-box) validation images so false-positive checks and background-only val splits still
+    /// offer clickable samples.
+    pub(crate) fn pick_val_samples(images: &[ImageInfo], cap: usize) -> Vec<ImageInfo> => { let mut out: Vec<ImageInfo> = images.iter().filter(|m| m.split == Split::Val && !m.boxes.is_empty()).take(cap).cloned().collect(); if out.len() < cap { out.extend( images .iter() .filter(|m| m.split == Split::Val && m.boxes.is_empty()) .take(cap - out.len()) .cloned(), ); } out };
     /// Tooltip copy for a validation sample tile, calling out background (0-box) images explicitly.
     pub(super) fn sample_tile_tip(m: &ImageInfo) -> String => {
         let file = crate::screens::datasets::file_name(&m.file);
@@ -98,19 +84,9 @@ impl FoloApp {
         pub fn play_active(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> => self.active_det("det", self.play_pred.ready().map_or(0, |p| self.play_filter_a(&p.boxes, self.play_effective_class()).len()), self.play_hover, window, cx);
         /// The Model B detection being inspected in Compare mode.
         pub fn play_active_b(&self, window: &Window, cx: &mut Cx<'_>) -> Option<usize> => self.active_det("det-b", self.play_compare.pred_b.ready().map_or(0, |p| self.filter_detections_b(&p.boxes).len()), self.play_compare.hover_b, window, cx);
-    }
-
-    /// True when batch mode has a non-`All` QA filter active and either zero images match OR the
-    /// currently loaded `play_image` belongs to a batch item outside the filtered set.
-    pub(crate) fn play_stage_excluded_by_qa(&self) -> bool {
-        if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All {
-            return false;
-        }
-        let view = self.batch_view();
-        match self.play_image.as_ref().and_then(|image| image.batch_ref) {
-            Some((id, index)) if id == self.play_batch.batch_id => !view.includes(index),
-            _ => view.indices().next().is_none(),
-        }
+        /// True when batch mode has a non-`All` QA filter active and either zero images match OR the
+        /// currently loaded `play_image` belongs to a batch item outside the filtered set.
+        pub(crate) fn play_stage_excluded_by_qa(&self) -> bool => { if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All { return false; } let view = self.batch_view(); match self.play_image.as_ref().and_then(|image| image.batch_ref) { Some((id, index)) if id == self.play_batch.batch_id => !view.includes(index), _ => view.indices().next().is_none(), } };
     }
 
     /// Resolves the display name of Model A class `cid` from Model A's class list, current pred, or batch.
@@ -131,20 +107,9 @@ impl FoloApp {
             })
     }
 
-    /// Copies the currently filtered Playground detections (Single or Compare A/B) as formatted JSON.
-    pub(crate) fn copy_play_json(&mut self, cx: &mut Cx<'_>) {
-        let Some(built) = self.build_play_export_json() else { return };
-        match built {
-            Ok((json, _, summary)) => {
-                let title = if self.play_compare.enabled {
-                    "Copied A/B compare JSON"
-                } else {
-                    "Copied detection JSON"
-                };
-                self.copy_toast(json, Tone::Success, title, Some(summary.into()), cx);
-            }
-            Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx),
-        }
+    crate::impl_fns! {
+        /// Copies the currently filtered Playground detections (Single or Compare A/B) as formatted JSON.
+        pub(crate) fn copy_play_json(&mut self, cx: &mut Cx<'_>) => { let Some(built) = self.build_play_export_json() else { return }; match built { Ok((json, _, summary)) => { let title = if self.play_compare.enabled { "Copied A/B compare JSON" } else { "Copied detection JSON" }; self.copy_toast(json, Tone::Success, title, Some(summary.into()), cx); } Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx), } };
     }
 
     pub fn playground(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {

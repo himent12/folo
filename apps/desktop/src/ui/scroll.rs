@@ -19,15 +19,8 @@ pub struct ThumbGeo {
 }
 
 impl ThumbGeo {
-    pub fn of(handle: &ScrollHandle) -> Option<Self> {
-        let (b, max) = (handle.bounds(), handle.max_offset().height);
-        let h = b.size.height;
-        if max <= px(0.5) || h <= px(8.) {
-            return None;
-        }
-        let thumb = (h * (h / (h + max))).max(px(28.)).min(h);
-        let off = (-handle.offset().y).clamp(px(0.), max);
-        Some(Self { top: b.top(), right: b.right(), h, thumb, y: b.top() + (h - thumb) * (off / max), max })
+    crate::impl_fns! {
+        pub fn of(handle: &ScrollHandle) -> Option<Self> => { let (b, max) = (handle.bounds(), handle.max_offset().height); let h = b.size.height; if max <= px(0.5) || h <= px(8.) { return None; } let thumb = (h * (h / (h + max))).max(px(28.)).min(h); let off = (-handle.offset().y).clamp(px(0.), max); Some(Self { top: b.top(), right: b.right(), h, thumb, y: b.top() + (h - thumb) * (off / max), max }) };
     }
 }
 
@@ -189,17 +182,9 @@ mod tests {
         }
     }
 
-    fn thumb_shown(frame: &Framebuffer) -> bool {
-        let at = |x: u32, y: u32| frame.pixels[(y * frame.width + x) as usize];
-        let bg = at(136, 20);
-        (40..100).any(|y| at(136, y) != bg)
-    }
-
-    fn step_frames(app: &mut HeadlessApp, window: AnyWindowHandle, count: usize) {
-        for _ in 0..count {
-            app.advance_clock(Duration::from_millis(50));
-            app.frame(window);
-        }
+    crate::impl_fns! {
+        fn thumb_shown(frame: &Framebuffer) -> bool => { let at = |x: u32, y: u32| frame.pixels[(y * frame.width + x) as usize]; let bg = at(136, 20); (40..100).any(|y| at(136, y) != bg) };
+        fn step_frames(app: &mut HeadlessApp, window: AnyWindowHandle, count: usize) => for _ in 0..count { app.advance_clock(Duration::from_millis(50)); app.frame(window); };
     }
 
     #[test]

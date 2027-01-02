@@ -47,23 +47,9 @@ pub const KEYSTROKE_PARSE_EXPECTED_MESSAGE: &str = "Expected a sequence of modif
     followed by a key, separated by `-`.";
 
 impl Keystroke {
-    /// Returns whether this platform keystroke matches `target` (including IME / `key_char` rules).
-    pub fn should_match(&self, target: &KeybindingKeystroke) -> bool {
-        if let Some(key_char) = self.key_char.as_ref().filter(|kc| *kc != &self.key) {
-            let ime_modifiers = if cfg!(target_os = "windows") {
-                Modifiers::none()
-            } else {
-                Modifiers {
-                    control: self.modifiers.control,
-                    platform: self.modifiers.platform,
-                    ..Default::default()
-                }
-            };
-            if &target.inner.key == key_char && target.inner.modifiers == ime_modifiers {
-                return true;
-            }
-        }
-        target.inner.modifiers == self.modifiers && target.inner.key == self.key
+    crate::impl_fns! {
+        /// Returns whether this platform keystroke matches `target` (including IME / `key_char` rules).
+        pub fn should_match(&self, target: &KeybindingKeystroke) -> bool => { if let Some(key_char) = self.key_char.as_ref().filter(|kc| *kc != &self.key) { let ime_modifiers = if cfg!(target_os = "windows") { Modifiers::none() } else { Modifiers { control: self.modifiers.control, platform: self.modifiers.platform, ..Default::default() } }; if &target.inner.key == key_char && target.inner.modifiers == ime_modifiers { return true; } } target.inner.modifiers == self.modifiers && target.inner.key == self.key };
     }
 
     /// Parses `[secondary-][ctrl-][alt-][shift-][cmd-][fn-]key[->key_char]`.
@@ -129,13 +115,8 @@ impl Keystroke {
         /// Produces a representation of this keystroke that [`Keystroke::parse`] understands.
         pub fn unparse(&self) -> String => unparse(&self.modifiers, &self.key);
         fn has_non_shift_modifier(&self) -> bool => self.modifiers.platform || self.modifiers.control || self.modifiers.function || self.modifiers.alt;
-    }
-
-    /// Returns true if this keystroke left the IME system in an incomplete state.
-    pub fn is_ime_in_progress(&self) -> bool {
-        self.key_char.is_none()
-            && (is_printable_key(&self.key) || self.key.is_empty())
-            && !self.has_non_shift_modifier()
+        /// Returns true if this keystroke left the IME system in an incomplete state.
+        pub fn is_ime_in_progress(&self) -> bool => self.key_char.is_none() && (is_printable_key(&self.key) || self.key.is_empty()) && !self.has_non_shift_modifier();
     }
 
     /// Returns a new keystroke with `key_char` populated for simulated typing.
@@ -175,20 +156,8 @@ impl KeybindingKeystroke {
     }
 }
 
-fn is_printable_key(key: &str) -> bool {
-    let is_fn_key = key.strip_prefix('f').is_some_and(|n| {
-        !n.is_empty()
-            && !n.starts_with('0')
-            && n.bytes().all(|b| b.is_ascii_digit())
-            && n.parse::<u8>().is_ok_and(|k| (1..=35).contains(&k))
-    });
-    #[rustfmt::skip]
-    let non_printable = matches!(
-        key,
-        "backspace" | "delete" | "left" | "right" | "up" | "down" | "pageup" | "pagedown"
-            | "insert" | "home" | "end" | "back" | "forward" | "escape"
-    );
-    !is_fn_key && !non_printable
+crate::impl_fns! {
+    fn is_printable_key(key: &str) -> bool => { let is_fn_key = key.strip_prefix('f').is_some_and(|n| { !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u8>().is_ok_and(|k| (1..=35).contains(&k)) }); #[rustfmt::skip] let non_printable = matches!( key, "backspace" | "delete" | "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "insert" | "home" | "end" | "back" | "forward" | "escape" ); !is_fn_key && !non_printable };
 }
 
 impl Display for Keystroke {
@@ -295,28 +264,8 @@ impl AsKeystroke for KeybindingKeystroke {
     crate::impl_fns! { fn as_keystroke(&self) -> &Keystroke => &self.inner; }
 }
 
-fn display_modifiers(m: &Modifiers, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mac = cfg!(target_os = "macos");
-    let platform = if mac {
-        "⌘"
-    } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-        "❖"
-    } else if cfg!(target_os = "windows") {
-        "⊞"
-    } else {
-        ""
-    };
-    for (flag, s) in [
-        (m.control, if mac { "^" } else { "ctrl-" }),
-        (m.alt, if mac { "⌥" } else { "alt-" }),
-        (m.platform, platform),
-        (m.shift, if mac { "⇧" } else { "shift-" }),
-    ] {
-        if flag {
-            f.write_str(s)?;
-        }
-    }
-    Ok(())
+crate::impl_fns! {
+    fn display_modifiers(m: &Modifiers, f: &mut fmt::Formatter<'_>) -> fmt::Result => { let mac = cfg!(target_os = "macos"); let platform = if mac { "⌘" } else if cfg!(any(target_os = "linux", target_os = "freebsd")) { "❖" } else if cfg!(target_os = "windows") { "⊞" } else { "" }; for (flag, s) in [ (m.control, if mac { "^" } else { "ctrl-" }), (m.alt, if mac { "⌥" } else { "alt-" }), (m.platform, platform), (m.shift, if mac { "⇧" } else { "shift-" }), ] { if flag { f.write_str(s)?; } } Ok(()) };
 }
 
 fn display_key(key: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -344,31 +293,9 @@ fn display_key(key: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(key)
 }
 
-#[inline]
-fn unparse(m: &Modifiers, key: &str) -> String {
-    let platform = if cfg!(target_os = "macos") {
-        "cmd-"
-    } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-        "super-"
-    } else if cfg!(target_os = "windows") {
-        "win-"
-    } else {
-        ""
-    };
-    let mut result = String::new();
-    for (flag, prefix) in [
-        (m.function, "fn-"),
-        (m.control, "ctrl-"),
-        (m.alt, "alt-"),
-        (m.platform, platform),
-        (m.shift, "shift-"),
-    ] {
-        if flag {
-            result.push_str(prefix);
-        }
-    }
-    result.push_str(key);
-    result
+crate::impl_fns! {
+    #[inline]
+    fn unparse(m: &Modifiers, key: &str) -> String => { let platform = if cfg!(target_os = "macos") { "cmd-" } else if cfg!(any(target_os = "linux", target_os = "freebsd")) { "super-" } else if cfg!(target_os = "windows") { "win-" } else { "" }; let mut result = String::new(); for (flag, prefix) in [ (m.function, "fn-"), (m.control, "ctrl-"), (m.alt, "alt-"), (m.platform, platform), (m.shift, "shift-"), ] { if flag { result.push_str(prefix); } } result.push_str(key); result };
 }
 
 #[cfg(test)]

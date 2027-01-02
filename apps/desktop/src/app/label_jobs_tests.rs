@@ -55,10 +55,8 @@ fn switching_agents_resets_model_fast_and_effort_in_labeling_and_rl() {
         assert_eq!(h.read(settings), (Some(LabelAgentId::Antigravity), 0, false, effort), "{agent}");
         h.assert_unmounted(&[fast]);
     }
-}
 
-#[test]
-fn validation_routing_palette_job_crud_and_unsupported_backends() {
+    // Validation, routing, palette, job CRUD, and unsupported/failing backends.
     assert_eq!(parse_class_list(" car, person , , bike\ntruck "), ["car", "person", "bike", "truck"]);
     for (n, c) in [("", "car"), ("job", "   ,  "), ("job", "car, Car"), ("job", "bad:class")] {
         assert!(validate_new_job(n, c, "").is_err());
@@ -245,10 +243,8 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
         t.refresh_label_jobs(cx);
     });
     h.check(|t| t.label.class_filter.is_none() && t.label.selected_image.is_some());
-}
 
-#[test]
-fn class_changes_discard_incompatible_redo_after_save_relist_or_event() {
+    // Class changes discard incompatible redo after save, relist, or SSE event.
     use crate::api::{BBox, CreateLabelJob, UpdateLabelJob};
     let api = mock();
     let job = api

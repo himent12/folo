@@ -67,35 +67,8 @@ impl FoloApp {
         pub fn failed_image_page(&self, id: &str) -> Option<&FailedImagePage> => self.failed_pages.get(id);
         pub(crate) fn inspecting(&self, id: &str) -> bool => self.inspector.as_ref().is_some_and(|i| i.dataset == id);
         pub fn images_pending(&self, id: &str) -> bool => self.images_more.contains_key(id);
-    }
-    fn clear_scroll_anchor(&mut self, id: &str, only_pending: bool, check_recheck: bool) {
-        if (!check_recheck || !self.ds_recheck.contains(id))
-            && self
-                .ds_scroll_anchor
-                .as_ref()
-                .is_some_and(|a| a.dataset == id && (!only_pending || a.pending_recheck))
-        {
-            self.ds_scroll_anchor = None;
-        }
-    }
-
-    fn apply_grid_scroll(
-        &self,
-        row: usize,
-        intra_row: f32,
-        row_h: f32,
-        strategy: Option<folo_ui::ScrollStrategy>,
-    ) -> f32 {
-        if let Some(strategy) = strategy {
-            self.grid_scroll.scroll_to_item(row, strategy);
-            (row + 1) as f32 * row_h
-        } else {
-            let target_y = row as f32 * row_h + intra_row.min((row_h - 1.).max(0.));
-            let mut scroll = self.grid_scroll.0.borrow_mut();
-            scroll.deferred_scroll_to_item = None;
-            scroll.base_handle.set_offset(folo_ui::point(folo_ui::px(0.), -folo_ui::px(target_y)));
-            target_y
-        }
+        fn clear_scroll_anchor(&mut self, id: &str, only_pending: bool, check_recheck: bool) => if (!check_recheck || !self.ds_recheck.contains(id)) && self .ds_scroll_anchor .as_ref() .is_some_and(|a| a.dataset == id && (!only_pending || a.pending_recheck)) { self.ds_scroll_anchor = None; };
+        fn apply_grid_scroll(&self, row: usize, intra_row: f32, row_h: f32, strategy: Option<folo_ui::ScrollStrategy>,) -> f32 => if let Some(strategy) = strategy { self.grid_scroll.scroll_to_item(row, strategy); (row + 1) as f32 * row_h } else { let target_y = row as f32 * row_h + intra_row.min((row_h - 1.).max(0.)); let mut scroll = self.grid_scroll.0.borrow_mut(); scroll.deferred_scroll_to_item = None; scroll.base_handle.set_offset(folo_ui::point(folo_ui::px(0.), -folo_ui::px(target_y))); target_y };
     }
 
     /// Ensures dataset `d`'s detail record and card preview images are loaded.
@@ -128,23 +101,9 @@ impl FoloApp {
         );
     }
 
-    /// Returns up to `n` preview images for dataset `id`, prioritizing images with boxes.
-    pub fn card_images(&self, id: &str, n: usize) -> Vec<ImageInfo> {
-        let Some(v) = self
-            .store
-            .images
-            .get(id)
-            .and_then(|l| l.ready())
-            .or_else(|| self.store.previews.get(id).and_then(|l| l.ready()))
-        else {
-            return Vec::new();
-        };
-        v.iter()
-            .filter(|m| !m.boxes.is_empty())
-            .chain(v.iter().filter(|m| m.boxes.is_empty()))
-            .take(n)
-            .cloned()
-            .collect()
+    crate::impl_fns! {
+        /// Returns up to `n` preview images for dataset `id`, prioritizing images with boxes.
+        pub fn card_images(&self, id: &str, n: usize) -> Vec<ImageInfo> => { let Some(v) = self .store .images .get(id) .and_then(|l| l.ready()) .or_else(|| self.store.previews.get(id).and_then(|l| l.ready())) else { return Vec::new(); }; v.iter() .filter(|m| !m.boxes.is_empty()) .chain(v.iter().filter(|m| m.boxes.is_empty())) .take(n) .cloned() .collect() };
     }
 
     /// Fetches label-issue counts for dataset `id` once, dropping stale results if files changed.
@@ -169,16 +128,9 @@ impl FoloApp {
         );
     }
 
-    /// Ensures dataset `id`'s detail record and paged image list are loaded.
-    pub fn ensure_dataset(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.ensure_dataset_record(id, cx);
-        if self.store.images.get(id).is_none_or(|l| l.needs_fetch()) {
-            self.failed_pages.remove(id);
-            self.store.images.insert(id.to_string(), Load::Loading);
-            self.images_seq += 1;
-            self.images_more.insert(id.to_string(), self.images_seq);
-            self.load_images_from(id.to_string(), self.images_seq, 0, 0, cx);
-        }
+    crate::impl_fns! {
+        /// Ensures dataset `id`'s detail record and paged image list are loaded.
+        pub fn ensure_dataset(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ensure_dataset_record(id, cx); if self.store.images.get(id).is_none_or(|l| l.needs_fetch()) { self.failed_pages.remove(id); self.store.images.insert(id.to_string(), Load::Loading); self.images_seq += 1; self.images_more.insert(id.to_string(), self.images_seq); self.load_images_from(id.to_string(), self.images_seq, 0, 0, cx); } };
     }
 
     fn fetch_dataset_record(&mut self, id: &str, in_place: bool, cx: &mut Cx<'_>) {

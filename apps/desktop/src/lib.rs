@@ -45,12 +45,9 @@ mod icons {
 struct Assets;
 
 impl AssetSource for Assets {
-    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        Ok(icons::ICONS.iter().find(|(name, _)| *name == path).map(|(_, bytes)| Cow::Borrowed(*bytes)))
-    }
-
-    fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(icons::ICONS.iter().map(|(name, _)| (*name).into()).collect())
+    crate::impl_fns! {
+        fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> => Ok(icons::ICONS.iter().find(|(name, _)| *name == path).map(|(_, bytes)| Cow::Borrowed(*bytes)));
+        fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> => Ok(icons::ICONS.iter().map(|(name, _)| (*name).into()).collect());
     }
 }
 
@@ -110,15 +107,8 @@ const VALUE_FLAGS: &[&str] = &[
 ];
 const BARE_FLAGS: &[&str] = &["--mock", "--list-scenarios", "-h", "--help", "-V", "--version"];
 
-fn info_text<S: AsRef<str>>(args: &[S]) -> Option<String> {
-    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_ref()));
-    if has(&["-h", "--help"]) {
-        Some(USAGE.to_string())
-    } else if has(&["-V", "--version"]) {
-        Some(format!("folo-desktop {}\n", env!("CARGO_PKG_VERSION")))
-    } else {
-        None
-    }
+crate::impl_fns! {
+    fn info_text[S: AsRef<str>](args: &[S]) -> Option<String> => { let has = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_ref())); if has(&["-h", "--help"]) { Some(USAGE.to_string()) } else if has(&["-V", "--version"]) { Some(format!("folo-desktop {}\n", env!("CARGO_PKG_VERSION"))) } else { None } };
 }
 
 fn parse_window_dim(flag: &str, raw: &str, enforce_max: bool) -> Result<f32, String> {
@@ -188,19 +178,9 @@ fn check_args<S: AsRef<str>>(args: &[S], themes: Option<&Catalog>) -> (Vec<Strin
     (warnings, headless)
 }
 
-fn launch_prefs(cli: Option<&str>, saved: &window_state::State, themes: &Catalog) -> ThemePrefs {
-    let mut prefs = saved.theme_prefs();
-    if let Some(arg) = cli {
-        prefs.apply_arg(arg, themes);
-    }
-    prefs
-}
-
-fn arg_value<'a, S: AsRef<str>>(args: &'a [S], name: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a.as_ref() == name)
-        .and_then(|i| args.get(i + 1).map(AsRef::as_ref))
-        .filter(|v| !v.starts_with("--"))
+crate::impl_fns! {
+    fn launch_prefs(cli: Option<&str>, saved: &window_state::State, themes: &Catalog) -> ThemePrefs => { let mut prefs = saved.theme_prefs(); if let Some(arg) = cli { prefs.apply_arg(arg, themes); } prefs };
+    fn arg_value['a, S: AsRef<str>](args: &'a [S], name: &str) -> Option<&'a str> => args.iter() .position(|a| a.as_ref() == name) .and_then(|i| args.get(i + 1).map(AsRef::as_ref)) .filter(|v| !v.starts_with("--"));
 }
 
 /// Run FOLO Desktop with process arguments.

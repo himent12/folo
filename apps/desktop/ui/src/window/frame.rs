@@ -237,16 +237,8 @@ impl Frame {
         hit_test
     }
 
-    /// The cursor this frame asks for under the mouse (window-wide beats hitbox-scoped).
-    pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
-        let mut style = None;
-        for req in self.cursor_styles.iter().rev() {
-            match req.hitbox_id {
-                None => return Some(req.style),
-                Some(id) if style.is_none() && id.is_hovered(window) => style = Some(req.style),
-                Some(_) => {}
-            }
-        }
-        style
+    crate::impl_fns! {
+        /// The cursor this frame asks for under the mouse (window-wide beats hitbox-scoped).
+        pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> => { let mut style = None; for req in self.cursor_styles.iter().rev() { match req.hitbox_id { None => return Some(req.style), Some(id) if style.is_none() && id.is_hovered(window) => style = Some(req.style), Some(_) => {} } } style };
     }
 }

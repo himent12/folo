@@ -36,16 +36,8 @@ pub fn focus_box_transform(
 }
 
 impl FoloApp {
-    pub(super) fn reset_inspector_view(&mut self, clear_hover: bool) {
-        let mut was_dragging = false;
-        if let Some(i) = self.inspector.as_mut() {
-            (i.zoom, i.pan, i.focused_box) = (1.0, (0., 0.), None);
-            was_dragging = i.drag_from.take().is_some();
-            if clear_hover {
-                (i.hover_box, i.hover_from_stage) = (None, false);
-            }
-        }
-        interrupt_stage_drag(was_dragging);
+    crate::impl_fns! {
+        pub(super) fn reset_inspector_view(&mut self, clear_hover: bool) => { let mut was_dragging = false; if let Some(i) = self.inspector.as_mut() { (i.zoom, i.pan, i.focused_box) = (1.0, (0., 0.), None); was_dragging = i.drag_from.take().is_some(); if clear_hover { (i.hover_box, i.hover_from_stage) = (None, false); } } interrupt_stage_drag(was_dragging); };
     }
 
     fn land_inspector(&mut self, cx: &mut Cx<'_>) {
@@ -470,34 +462,31 @@ mod tests {
     use folo_ui::{Bounds, point, px, size};
 
     #[test]
-    fn focus_box_transform_centers_and_clamps_zoom() {
+    fn focus_box_transform_and_stage_box_click_zoom_vs_drag_pan() {
         let bounds = Bounds::new(point(px(24.), px(24.)), size(px(800.), px(600.)));
         let dims = (640., 480.);
         let (z, pan) = focus_box_transform(bounds, dims, (160., 140., 260., 220.));
-        assert!((1.5..=8.0).contains(&z));
         let center =
             point(bounds.origin.x + bounds.size.width * 0.5, bounds.origin.y + bounds.size.height * 0.5);
         let (ix, iy) = to_image(bounds, dims, Fit::Contain, z, pan, center);
-        assert!((ix - 210.).abs() < 0.5 && (iy - 180.).abs() < 0.5);
+        assert!((1.5..=8.0).contains(&z) && (ix - 210.).abs() < 0.5 && (iy - 180.).abs() < 0.5);
         assert_eq!(focus_box_transform(bounds, dims, (318., 238., 322., 242.)).0, 8.0);
         let (zh, ph) = focus_box_transform(bounds, dims, (0., 0., 640., 480.));
         assert!(zh == 1.5 && ph.0.abs() < 0.01 && ph.1.abs() < 0.01);
         assert_eq!(focus_box_transform(bounds, (0., 480.), (0., 0., 10., 10.)), (1.0, (0., 0.)));
-    }
 
-    #[test]
-    fn clicking_stage_box_zooms_and_toggles_fit_while_drag_pans() {
         let mut h = AppHarness::open();
         let ds_id = h.first_ds();
         h.nav(crate::app::Route::Dataset(ds_id.clone()));
         h.open_inspector(&ds_id, 0);
         let box0_xy = |h: &mut AppHarness, zoom_override: Option<(f32, (f32, f32))>| {
             h.read(|t| {
-                let insp = t.insp();
-                let (z, p) = zoom_override.unwrap_or((insp.zoom, insp.pan));
-                let img = t.filtered_image(&ds_id, 0).unwrap();
-                let (b, view) = (&img.boxes[0], t.insp_view.get().unwrap());
-                let r = image_rect(view, img.width as f32, img.height as f32, Fit::Contain, z, p);
+                let (z, p) = zoom_override.unwrap_or((t.insp().zoom, t.insp().pan));
+                let (img, view) = (t.filtered_image(&ds_id, 0).unwrap(), t.insp_view.get().unwrap());
+                let (b, r) = (
+                    &img.boxes[0],
+                    image_rect(view, img.width as f32, img.height as f32, Fit::Contain, z, p),
+                );
                 let (sx, sy) = (
                     f32::from(r.size.width) / img.width as f32,
                     f32::from(r.size.height) / img.height as f32,
@@ -515,22 +504,16 @@ mod tests {
         let (pt, view) = box0_xy(&mut h, Some((1.0, (0., 0.))));
         h.click_n(pt.0, pt.1, 1);
         let (zoom1, pan1) = h.read(|t| {
-            let i = t.insp();
-            assert!(i.zoom > 1.0 && i.focused_box == Some(0));
-            (i.zoom, i.pan)
+            assert!(t.insp().zoom > 1.0 && t.insp().focused_box == Some(0));
+            (t.insp().zoom, t.insp().pan)
         });
-
         let center =
             (f32::from(view.left() + view.size.width * 0.5), f32::from(view.top() + view.size.height * 0.5));
         h.drag(center, (center.0 + 30., center.1 + 20.));
         h.mouse_up(center.0 + 30., center.1 + 20., 1);
         h.frame();
-        h.check(|t| {
-            let i = t.insp();
-            i.zoom == zoom1 && i.pan != pan1 && i.focused_box.is_none()
-        });
+        h.check(|t| t.insp().zoom == zoom1 && t.insp().pan != pan1 && t.insp().focused_box.is_none());
 
-        // Out-and-back drag cancels focus toggle.
         let (bpt, _) = box0_xy(&mut h, None);
         h.hover(bpt.0, bpt.1);
         h.drag(bpt, (bpt.0 + 24., bpt.1));
@@ -541,16 +524,15 @@ mod tests {
 
         h.click_n(bpt.0, bpt.1, 1);
         h.check(|t| {
-            let i = t.insp();
-            i.focused_box == Some(0) && i.hover_from_stage == i.hover_box.is_some()
+            t.insp().focused_box == Some(0) && t.insp().hover_from_stage == t.insp().hover_box.is_some()
         });
         h.click_n(center.0, center.1, 1);
         h.check(|t| {
-            let i = t.insp();
-            i.zoom == 1.0 && i.focused_box.is_none() && i.hover_from_stage == i.hover_box.is_some()
+            t.insp().zoom == 1.0
+                && t.insp().focused_box.is_none()
+                && t.insp().hover_from_stage == t.insp().hover_box.is_some()
         });
 
-        // Wheel zoom while pressing does not trigger box focus on release.
         h.mouse_down(bpt.0, bpt.1, 1);
         h.wheel_n(bpt.0, bpt.1, 60., 2);
         h.mouse_up(bpt.0, bpt.1, 1);

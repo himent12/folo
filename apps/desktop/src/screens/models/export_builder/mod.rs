@@ -23,18 +23,9 @@ const SPLITS: [Split; 3] = [Split::Val, Split::Train, Split::Test];
 const SPLIT_LABELS: [&str; 3] = ["val", "train", "test"];
 type ChipSpec = (&'static str, &'static str, bool, &'static str, fn(&mut ModelCliState));
 
-fn labeled(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
-    row(8.).pair(muted(t, label), ctl)
-}
-
-fn cli_chips(
-    u: &mut super::ModelCtx<'_, '_, '_, '_>,
-    specs: impl IntoIterator<Item = ChipSpec>,
-) -> Vec<Stateful<Div>> {
-    specs
-        .into_iter()
-        .map(|(k, lbl, on, tip_txt, f)| u.chip_tip(k, lbl, on, tip_txt, move |t, _, _| f(&mut t.model_cli)))
-        .collect()
+crate::impl_fns! {
+    fn labeled(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div => row(8.).pair(muted(t, label), ctl);
+    fn cli_chips(u: &mut super::ModelCtx<'_, '_, '_, '_>, specs: impl IntoIterator<Item = ChipSpec>,) -> Vec<Stateful<Div>> => specs .into_iter() .map(|(k, lbl, on, tip_txt, f)| u.chip_tip(k, lbl, on, tip_txt, move |t, _, _| f(&mut t.model_cli))) .collect();
 }
 
 impl FoloApp {
@@ -307,10 +298,8 @@ impl FoloApp {
         wrap_row(12.).child(labeled(t, "Precision", prec_seg)).children(int8_ctl)
     }
 
-    fn export_cli_split_seg(&self, key: &'static str, w: &Window, cx: &mut Cx<'_>) -> S {
-        self.kit(w, cx).enum_seg(key, &SPLITS, &SPLIT_LABELS, self.model_cli.val_split, |this, v| {
-            this.model_cli.val_split = v
-        })
+    crate::impl_fns! {
+        fn export_cli_split_seg(&self, key: &'static str, w: &Window, cx: &mut Cx<'_>) -> S => self.kit(w, cx).enum_seg(key, &SPLITS, &SPLIT_LABELS, self.model_cli.val_split, |this, v| { this.model_cli.val_split = v });
     }
 
     fn export_cli_validate_controls(&self, t: &Theme, m: &Model, w: &Window, cx: &mut Cx<'_>) -> El {

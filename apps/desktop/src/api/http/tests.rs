@@ -36,22 +36,8 @@ fn tcp_once(f: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, st
     (format!("http://{addr}"), handle)
 }
 
-fn keepalive_server(prelude: &'static [u8], write_failed: std::sync::mpsc::Sender<()>) -> String {
-    tcp_once(move |mut sock| {
-        let _ = sock.read(&mut [0u8; 2048]);
-        let _ = sock.write_all(SSE_HEAD);
-        if !prelude.is_empty() {
-            let _ = sock.write_all(&chunk(prelude));
-        }
-        loop {
-            std::thread::sleep(Duration::from_millis(10));
-            if sock.write_all(&chunk(b": keep-alive\n\n")).and_then(|_| sock.flush()).is_err() {
-                let _ = write_failed.send(());
-                return;
-            }
-        }
-    })
-    .0
+crate::impl_fns! {
+    fn keepalive_server(prelude: &'static [u8], write_failed: std::sync::mpsc::Sender<()>) -> String => tcp_once(move |mut sock| { let _ = sock.read(&mut [0u8; 2048]); let _ = sock.write_all(SSE_HEAD); if !prelude.is_empty() { let _ = sock.write_all(&chunk(prelude)); } loop { std::thread::sleep(Duration::from_millis(10)); if sock.write_all(&chunk(b": keep-alive\n\n")).and_then(|_| sock.flush()).is_err() { let _ = write_failed.send(()); return; } } }) .0;
 }
 
 pub(super) fn canned_server(responses: Vec<Vec<u8>>) -> (String, Receiver<String>) {
@@ -149,37 +135,33 @@ fn image_routes_escape_segments_and_keep_queries_separate() {
 }
 
 #[test]
-fn dropping_a_subscription_closes_a_quiet_stream() {
+fn stream_lifecycle_close_finish_handshake_timeout_and_sse_parsing() {
+    // Dropping a subscription closes a quiet stream.
     let (tx, failed) = std::sync::mpsc::channel();
     let sub = HttpBackend::new(&keepalive_server(b"", tx)).events("run_x").expect("stream opens");
     assert!(failed.recv_timeout(Duration::from_millis(60)).is_err());
     drop(sub);
     assert!(failed.recv_timeout(Duration::from_secs(5)).is_ok(), "reader thread outlived its subscription");
-}
 
-#[test]
-fn a_finished_run_closes_its_stream() {
+    // A finished run closes its stream.
     let (tx, failed) = std::sync::mpsc::channel();
     let base = keepalive_server(b"event: status\ndata: {\"status\":\"completed\",\"error\":null}\n\n", tx);
     let sub = HttpBackend::new(&base).events("run_x").expect("stream opens");
-    let first = sub.recv_timeout(Duration::from_secs(2)).expect("status delivered");
-    assert!(matches!(first, RunEvent::Status(s) if s.status == RunStatus::Completed));
+    assert!(matches!(
+        sub.recv_timeout(Duration::from_secs(2)).expect("status delivered"),
+        RunEvent::Status(s) if s.status == RunStatus::Completed
+    ));
     assert!(failed.recv_timeout(Duration::from_secs(5)).is_ok(), "reader kept a finished stream open");
     drop(sub);
-}
 
-#[test]
-fn a_silent_server_cannot_hang_the_stream_handshake() {
+    // A silent server cannot hang the stream handshake.
     let (url, _srv) = tcp_once(|_sock| std::thread::sleep(Duration::from_secs(10)));
     let t0 = std::time::Instant::now();
     let r = HttpBackend::with_stream_limits(&url, Duration::from_millis(50), Duration::from_secs(45))
         .events("run_x");
-    assert!(r.is_err());
-    assert!(t0.elapsed() < Duration::from_secs(3), "handshake took {:?}", t0.elapsed());
-}
+    assert!(r.is_err() && t0.elapsed() < Duration::from_secs(3), "handshake took {:?}", t0.elapsed());
 
-#[test]
-fn a_stream_that_goes_silent_ends() {
+    // A stream that goes silent ends.
     let (release, held) = std::sync::mpsc::channel::<()>();
     let (url, server) = tcp_once(move |mut sock| {
         let _ = sock.read(&mut [0u8; 2048]);
@@ -192,22 +174,19 @@ fn a_stream_that_goes_silent_ends() {
     let sub = HttpBackend::with_stream_limits(&url, Duration::from_secs(5), Duration::from_millis(300))
         .events("run_x")
         .expect("stream opens");
-    let first = sub.recv_timeout(Duration::from_secs(5)).expect("status delivered");
-    assert!(matches!(first, RunEvent::Status(s) if s.status == RunStatus::Running));
-    let t0 = std::time::Instant::now();
+    assert!(matches!(
+        sub.recv_timeout(Duration::from_secs(5)).expect("status delivered"),
+        RunEvent::Status(s) if s.status == RunStatus::Running
+    ));
     let next = sub.recv_timeout(Duration::from_secs(10));
     assert!(
         matches!(next, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
-        "a silent stream stays open: {:?} after {:?}",
-        next.map(|_| "an event"),
-        t0.elapsed()
+        "silent stream stayed open"
     );
     drop(release);
     server.join().unwrap();
-}
 
-#[test]
-fn sse_frames_split_into_events() {
+    // SSE frames split into events and skip unknown events.
     let stream = "event: status\ndata: {\"status\":\"running\",\"error\":null}\n\n: keep-alive\n\nevent: log\ndata: {\"t\":\"2026-11-08T07:00:00Z\",\"level\":\"info\",\"message\":\"hi\"}\n\nevent: step\ndata: {\"epoch\":12,\"step\":340,\"lr\":0.0098,\"loss\":{\"box\":1.21,\"cls\":0.83,\"dfl\":1.02,\"total\":3.06},\"imgs_per_s\":412.5,\"eta_s\":1840}\n\nevent: future\ndata: {}\n\n";
     let mut seen = Vec::new();
     parse_sse_while(
@@ -218,16 +197,15 @@ fn sse_frames_split_into_events() {
             true
         },
     );
-    let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["status", "log", "step", "future"]);
+    assert_eq!(seen.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["status", "log", "step", "future"]);
     assert!(matches!(seen[0].1, Some(Ok(RunEvent::Status(_)))));
     assert!(matches!(seen[1].1, Some(Ok(RunEvent::Log(_)))));
     assert!(matches!(&seen[2].1, Some(Ok(RunEvent::Step(s))) if s.loss.box_ == 1.21));
-    assert!(seen[3].1.is_none(), "an unknown event is skipped");
+    assert!(seen[3].1.is_none());
 }
 
 #[test]
-fn weights_revalidate_by_etag_and_a_cut_download_is_unreachable() {
+fn weights_etag_cloud_address_validation_not_folo_and_token_probes() {
     let (api, requests) = canned_api(vec![
         http_resp("200 OK", "etag: \"w1\"\r\n", "FOLO"),
         b"HTTP/1.1 304 Not Modified\r\netag: \"w1\"\r\nconnection: close\r\n\r\n".to_vec(),
@@ -243,10 +221,7 @@ fn weights_revalidate_by_etag_and_a_cut_download_is_unreachable() {
     assert!(api.model_weights("m_1", Some("\"w1\"")).unwrap().is_none());
     assert!(requests.recv().unwrap().to_ascii_lowercase().contains("if-none-match: \"w1\""));
     assert_eq!(api.model_weights("m_1", Some("\"w1\"")).err().expect("cut body").code, "server_unreachable");
-}
 
-#[test]
-fn cloud_calls_hit_their_paths_and_decode() {
     let offer = r#"{ "id": "NVIDIA GeForce RTX 4090@secure", "gpu": "RTX 4090", "vram_bytes": 25769803776, "price_per_hour": 0.69, "region": null, "detail": "Secure Cloud", "availability": "high" }"#;
     let conn = r#"{ "id": "cc_1", "provider": "runpod", "name": "RunPod", "created": "2026-11-08T06:00:00Z", "status": "ok", "account": "you@example.com", "balance_usd": 42.17, "error": null, "note": null, "checked": "2026-11-08T07:00:00Z", "values": { "api_key": "••••a1b2" } }"#;
     let instance = format!(
@@ -297,10 +272,7 @@ fn cloud_calls_hit_their_paths_and_decode() {
         (busy.code.as_str(), busy.message.as_str(), busy.hint.as_deref()),
         ("connection_in_use", "This connection has a live instance.", Some("Terminate it first."))
     );
-}
 
-#[test]
-fn address_error_sentences_and_truncated_bodies() {
     for (raw, want) in [
         ("the dataset has no training images", "The dataset has no training images."),
         ("  'D:/x' does not exist. ", "'D:/x' does not exist."),
@@ -314,8 +286,7 @@ fn address_error_sentences_and_truncated_bodies() {
     assert!(HttpBackend::new(&format!(" {url}/\r\n")).cloud_providers().is_ok());
     assert_req(&reqs, "GET /api/cloud/providers ");
     let bare = url.trim_start_matches("http://");
-    assert!(HttpBackend::new(bare).cloud_providers().is_ok());
-    assert_eq!(HttpBackend::new(bare).describe(), bare);
+    assert!(HttpBackend::new(bare).cloud_providers().is_ok() && HttpBackend::new(bare).describe() == bare);
 
     let (api, _) = canned_api(vec![
         Vec::new(),
@@ -339,10 +310,7 @@ fn address_error_sentences_and_truncated_bodies() {
     assert!(
         errors[1].message.starts_with("Unexpected response from folo serve: ") && errors[1].hint.is_none()
     );
-}
 
-#[test]
-fn an_address_that_answers_but_not_as_folo_serve_says_so() {
     let page =
         |s: &str| http_resp(s, "content-type: text/html\r\n", "<!doctype html><title>FOLO Studio</title>");
     let health = |s: &str| format!(r#"{{ "status": "{s}", "version": "0.1.0", "mock": false }}"#);
@@ -384,20 +352,22 @@ fn an_address_that_answers_but_not_as_folo_serve_says_so() {
     assert_eq!(api.health().unwrap().version, "0.1.0");
     for status in [200, 403, 500] {
         let e = api.health().unwrap_err();
-        assert_eq!(e.message, format!("{} answered HTTP {status}, but not as a FOLO server", api.describe()));
-        assert!(e.hint.unwrap().ends_with("base address, like http://127.0.0.1:7878."));
+        assert!(
+            e.message == format!("{} answered HTTP {status}, but not as a FOLO server", api.describe())
+                && e.hint.unwrap().ends_with("base address, like http://127.0.0.1:7878.")
+        );
     }
     let e = api.health().unwrap_err();
     assert_eq!(
         (e.code.as_str(), e.message.as_str(), e.hint.as_deref()),
         ("forbidden_host", "This server listens on loopback.", Some("Reach it as localhost or 127.0.0.1."))
     );
-    assert_eq!(api.health().unwrap_err(), needs_token());
-    assert_eq!(api.health().unwrap_err().code, "internal");
+    assert!(api.health().unwrap_err() == needs_token() && api.health().unwrap_err().code == "internal");
     let e = api.health().unwrap_err();
     assert_eq!((e.code.as_str(), e.message.as_str()), ("http_error", "folo serve answered HTTP 403"));
-    assert_eq!(api.health().unwrap_err(), needs_token());
-    assert_eq!(api.health().unwrap_err().code, "server_unreachable");
+    assert!(
+        api.health().unwrap_err() == needs_token() && api.health().unwrap_err().code == "server_unreachable"
+    );
     let addr = url.trim_start_matches("http://");
     assert!(
         HttpBackend::new(&format!("HTTP://{addr}/x"))
@@ -410,10 +380,7 @@ fn an_address_that_answers_but_not_as_folo_serve_says_so() {
         HttpBackend::new("http://me:pw@127.0.0.1:7865/x?token=s").not_folo_log(403),
         "folo-desktop: http://127.0.0.1:7865 answered HTTP 403, not as a FOLO server"
     );
-}
 
-#[test]
-fn an_address_that_is_not_one_says_so_instead_of_blaming_the_server() {
     for typed in [
         "abc def",
         "http://[::",
@@ -442,13 +409,14 @@ fn an_address_that_is_not_one_says_so_instead_of_blaming_the_server() {
             "{typed:?}"
         );
         let e = api.health().unwrap_err();
-        assert_eq!(e.code, "server_unreachable", "{typed:?}");
         assert!(
-            e.message.ends_with("is not a server address")
+            e.code == "server_unreachable"
+                && e.message.ends_with("is not a server address")
                 && !e.message.contains("reach")
                 && e.is_bad_address()
+                && e.hint.unwrap().contains("http://host:port"),
+            "{typed:?}"
         );
-        assert!(e.hint.unwrap().contains("http://host:port"));
     }
     assert_eq!(
         HttpBackend::new("foo://x:1").health().unwrap_err().message,
@@ -472,10 +440,7 @@ fn an_address_that_is_not_one_says_so_instead_of_blaming_the_server() {
             "{fine:?}"
         );
     }
-}
 
-#[test]
-fn a_token_server_says_what_works_instead_of_asking_for_a_header() {
     let body = r#"{ "error": { "code": "unauthorized", "message": "this server needs a token: send `Authorization: Bearer <token>`", "hint": "send the token the server was started with" } }"#;
     let (url, _) = canned_server(vec![
         ok_json(r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#),
@@ -483,16 +448,20 @@ fn a_token_server_says_what_works_instead_of_asking_for_a_header() {
         http_resp("401 Unauthorized", "", ""),
     ]);
     assert_eq!(probe(&url), Probe::Folo);
-    let (page, _) =
-        canned_server(vec![http_resp("200 OK", "content-type: text/html\r\n", "<html></html>\r\n")]);
-    assert_eq!(probe(&page), Probe::Answered);
-    let (down, _) =
-        canned_server(vec![ok_json(r#"{ "status": "down", "version": "0.1.0", "mock": false }"#)]);
-    assert_eq!(probe(&down), Probe::Answered);
+    assert_eq!(
+        probe(
+            &canned_server(vec![http_resp("200 OK", "content-type: text/html\r\n", "<html></html>\r\n")]).0
+        ),
+        Probe::Answered
+    );
+    assert_eq!(
+        probe(&canned_server(vec![ok_json(r#"{ "status": "down", "version": "0.1.0", "mock": false }"#)]).0),
+        Probe::Answered
+    );
     let api = HttpBackend::new(&url);
     for e in [api.system().unwrap_err(), api.datasets().unwrap_err()] {
-        assert_eq!((e.code.as_str(), e.message.as_str()), ("unauthorized", "This server needs a token"));
         let hint = e.hint.as_deref().unwrap();
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("unauthorized", "This server needs a token"));
         assert!(hint.contains("--token") && !hint.contains("Authorization"));
     }
     let (runs_url, reqs) = canned_server(vec![ok_json(r#"{ "runs": [] }"#), Vec::new()]);
@@ -684,7 +653,7 @@ fn label_calls_hit_their_paths_page_and_decode_sse_and_conflicts() {
 }
 
 #[test]
-fn external_bench_entry_parts_and_finish_hit_their_paths() {
+fn bench_external_generated_predict_profile_and_arch_reprobe_routes() {
     let open = r#"{"id":"be_ext1","bench_id":"bn_1","name":"yolo26n","contestant":{"kind":"external"},"status":"running","created":"2026-01-01T00:00:00Z","finished":null,"progress":{"done":0,"total":2,"condition":null,"severity":null},"images":2,"conditions":false,"scored":true,"fingerprint":"fp1","missing_classes":[],"score":null,"map50_95":null,"ci95":null,"conditions_run":0,"speed":null,"usage":null,"error":null}"#;
     let done = r#"{"id":"be_ext1","bench_id":"bn_1","name":"yolo26n","contestant":{"kind":"external"},"status":"done","created":"2026-01-01T00:00:00Z","finished":"2026-01-01T00:00:01Z","progress":{"done":2,"total":2,"condition":null,"severity":null},"images":2,"conditions":false,"scored":true,"fingerprint":"fp1","missing_classes":[],"score":{"total":64.2,"partial":true,"axes":[]},"map50_95":0.61,"ci95":[0.55,0.67],"conditions_run":0,"speed":null,"usage":null,"error":null}"#;
     let (api, reqs) = canned_api(vec![ok_json(open), ok_json(open), ok_json(done), ok_json(done)]);
@@ -725,10 +694,7 @@ fn external_bench_entry_parts_and_finish_hit_their_paths() {
     assert_req(&reqs, "POST /api/bench/benchmarks/bn_1/entries/be_ext1/finish ");
     assert_eq!(api.bench_entry("bn_1", "be_ext1").unwrap().score.as_ref().unwrap().total, 64.2);
     assert_req(&reqs, "GET /api/bench/benchmarks/bn_1/entries/be_ext1 ");
-}
 
-#[test]
-fn http_create_generated_bench_posts_exact_generated_source_schema() {
     let bench_json = r#"{"id":"bn_gen1","name":"Synth 16","description":"","classes":["circle","square"],"created":"2026-11-27T00:00:00Z","source":{"kind":"dataset","dataset_id":"generated","split":null},"source_name":"generated (16×320px, varied aspect, seed 9)","images":16,"boxes":48,"class_boxes":[24,24],"plan":{"conditions":[],"rationale":null,"designed_by":null},"seed":9,"fingerprint":"abc","entries":0,"best":null,"active":false}"#;
     let (api, reqs) = canned_api(vec![json("201 Created", bench_json)]);
     let created = api
@@ -762,10 +728,7 @@ fn http_create_generated_bench_posts_exact_generated_source_schema() {
     ] {
         assert_eq!(v["source"][k], want, "{k}");
     }
-}
 
-#[test]
-fn prediction_options_match_between_dataset_and_file_requests() {
     let ok = ok_json(
         r#"{"model_id":"m","image":{"width":12,"height":16},"boxes":[],"timing":{"preprocess_ms":1,"inference_ms":2,"postprocess_ms":3,"total_ms":6},"device":"cpu","cold":false}"#,
     );
@@ -789,17 +752,18 @@ fn prediction_options_match_between_dataset_and_file_requests() {
         };
         api.predict(&req).unwrap();
         let body = recv_json(&requests, "POST /api/predict ");
-        assert_eq!(body.get("preset").and_then(|v| v.as_str()), Some("balanced"));
-        assert!(body.get("iou").is_none(), "preset default should omit iou override");
+        assert!(body.get("preset").and_then(|v| v.as_str()) == Some("balanced") && body.get("iou").is_none());
         api.predict(&PredictRequest {
             input: PredictInput::File { name: "image.jpg".into(), bytes: std::sync::Arc::new(vec![1, 2]) },
             ..req.clone()
         })
         .unwrap();
         let multipart = requests.recv().unwrap();
-        assert!(multipart.starts_with("POST /api/predict "));
-        assert!(multipart.contains("name=\"preset\"\r\n\r\nbalanced\r\n"));
-        assert!(!multipart.contains("name=\"iou\"\r\n\r\n"));
+        assert!(
+            multipart.starts_with("POST /api/predict ")
+                && multipart.contains("name=\"preset\"\r\n\r\nbalanced\r\n")
+                && !multipart.contains("name=\"iou\"\r\n\r\n")
+        );
         for (key, present) in [
             ("tile", req.options.tile.is_some()),
             ("tta", req.options.tta.is_some()),
@@ -809,14 +773,10 @@ fn prediction_options_match_between_dataset_and_file_requests() {
             let field = multipart.split_once(&format!("name=\"{key}\"\r\n\r\n")).map(|(_, rest)| {
                 serde_json::from_str::<serde_json::Value>(rest.lines().next().unwrap()).unwrap()
             });
-            assert_eq!(body.get(key).is_some(), present, "{key}");
-            assert_eq!(field.as_ref(), body.get(key), "{key}");
+            assert!(body.get(key).is_some() == present && field.as_ref() == body.get(key), "{key}");
         }
     }
-}
 
-#[test]
-fn profile_model_and_forget_model_arch_reprobe() {
     let report = r#"{"model_id":"m_1","arch":"folo-n","device":"gpu:0","precision":"f32","task":"predict","probe_size":{"width":640,"height":480},"probe_source":"synthetic","warmup":5,"repeats":20,"budget_ms":16.7,"presets":[],"recommended":"balanced","selected":"fast","overridden":true,"meets_budget":true,"reason":"balanced meets budget"}"#;
     let mut fixture = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0);
     (fixture.id, fixture.run_id) = ("m_1".into(), Some("r_1".into()));

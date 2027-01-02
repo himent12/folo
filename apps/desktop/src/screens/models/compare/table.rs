@@ -26,26 +26,9 @@ pub(super) struct Comparison {
     pub warnings: Vec<&'static str>,
 }
 
-fn verified_pair(a: &Evaluation, b: &Evaluation) -> bool {
-    let (x, y) = (&a.report, &b.report);
-    a.revision.as_deref().is_some_and(|v| !v.trim().is_empty())
-        && a.revision == b.revision
-        && x.dataset_id.as_deref().is_some_and(|id| !id.trim().is_empty())
-        && x.dataset_id == y.dataset_id
-        && x.split.is_some()
-        && x.split == y.split
-        && x.images == y.images
-}
-
-fn evaluated_on(e: &ModelEval) -> String {
-    let name = e
-        .dataset_name
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(e.dataset_id.as_deref())
-        .unwrap_or("Unknown dataset");
-    let split = e.split.map_or("unknown split", |s| s.as_str());
-    format!("{name} · {split} · {}", crate::ui::plural(e.images as usize, "image"))
+crate::impl_fns! {
+    fn verified_pair(a: &Evaluation, b: &Evaluation) -> bool => { let (x, y) = (&a.report, &b.report); a.revision.as_deref().is_some_and(|v| !v.trim().is_empty()) && a.revision == b.revision && x.dataset_id.as_deref().is_some_and(|id| !id.trim().is_empty()) && x.dataset_id == y.dataset_id && x.split.is_some() && x.split == y.split && x.images == y.images };
+    fn evaluated_on(e: &ModelEval) -> String => { let name = e .dataset_name .as_deref() .filter(|s| !s.trim().is_empty()) .or(e.dataset_id.as_deref()) .unwrap_or("Unknown dataset"); let split = e.split.map_or("unknown split", |s| s.as_str()); format!("{name} · {split} · {}", crate::ui::plural(e.images as usize, "image")) };
 }
 
 fn align(models: &[&Model], reports: &[Option<&ModelEval>]) -> (Vec<ClassRow>, bool) {

@@ -16,17 +16,13 @@ use crate::controls::tip;
 const CHARTS: [&str; 5] = ["run-map", "run-loss", "run-pr", "run-lr", "run-ips"];
 const FIRST_CHART: &str = CHARTS[0];
 
-/// User display toggles for the run charts and checkpoint CLI quick-copy block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RunChartOpts {
-    pub loss_smooth: bool,
-    pub loss_log_y: bool,
-    pub ckpt_cli_mode: super::export::CheckpointCliMode,
-}
-
-impl Default for RunChartOpts {
-    fn default() -> Self {
-        Self { loss_smooth: true, loss_log_y: true, ckpt_cli_mode: super::export::CheckpointCliMode::Val }
+crate::struct_defaults! {
+    /// User display toggles for the run charts and checkpoint CLI quick-copy block.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RunChartOpts {
+        pub loss_smooth: bool = true,
+        pub loss_log_y: bool = true,
+        pub ckpt_cli_mode: super::export::CheckpointCliMode = super::export::CheckpointCliMode::Val,
     }
 }
 
@@ -476,28 +472,10 @@ impl FoloApp {
     }
 }
 
-/// A hovered legend follows the nearest recorded point. Neighbouring legends
-/// still report their last measurement, even when their x axes are aligned.
-fn inspection_caption(
-    caption: &str,
-    points: &[(f32, f32)],
-    inspecting: bool,
-    cursor_x: Option<f32>,
-    steps_per_epoch: u64,
-) -> String {
-    if !inspecting || points.is_empty() {
-        return caption.into();
-    }
-    match cursor_x {
-        Some(x) => match crate::charts::nearest(points, x) {
-            Some(i) => format!("Epoch {} · {caption}", epoch_at(points[i].0, steps_per_epoch)),
-            None => caption.into(),
-        },
-        None => format!("Latest · {caption}"),
-    }
-}
-
 crate::impl_fns! {
+    /// A hovered legend follows the nearest recorded point. Neighbouring legends
+    /// still report their last measurement, even when their x axes are aligned.
+    fn inspection_caption(caption: &str, points: &[(f32, f32)], inspecting: bool, cursor_x: Option<f32>, steps_per_epoch: u64,) -> String => { if !inspecting || points.is_empty() { return caption.into(); } match cursor_x { Some(x) => match crate::charts::nearest(points, x) { Some(i) => format!("Epoch {} · {caption}", epoch_at(points[i].0, steps_per_epoch)), None => caption.into(), }, None => format!("Latest · {caption}"), } };
     fn cursor_on(cursor: Option<f32>, on: Option<&'static str>, id: &str) -> Option<f32> => cursor.filter(|_| on.unwrap_or(FIRST_CHART) == id);
     fn step_chart(on: Option<&'static str>, by: isize) -> &'static str => { let at = on.and_then(|on| CHARTS.iter().position(|c| *c == on)).unwrap_or(0) as isize; CHARTS[(at + by).clamp(0, CHARTS.len() as isize - 1) as usize] };
     fn series_max(series: &[&[(f32, f32)]]) -> f32 => series.iter().flat_map(|s| s.iter()).map(|p| p.1).filter(|v| v.is_finite()).fold(0., f32::max);

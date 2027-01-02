@@ -19,38 +19,8 @@ crate::impl_fns! {
     fn row_divs(range: Range<usize>, h: f32) -> Vec<Div> => range.map(|ix| div().h(px(h)).w_full().bg(rgb(ix as u32 + 1))).collect();
     fn base_of(h: &UniformListScrollHandle) -> ScrollHandle => h.0.borrow().base_handle.clone();
     fn scroll_box(id: &'static str, w: Option<f32>, h: f32, handle: &ScrollHandle) -> Stateful<Div> => { let d = div().id(id).h(px(h)).overflow_y_scroll().track_scroll(handle); if let Some(w) = w { d.w(px(w)) } else { d.w_full() } };
-}
-
-fn list_app(handle: UniformListScrollHandle) -> (Win, Rc<RefCell<Vec<Range<usize>>>>) {
-    let ranges: Rc<RefCell<Vec<Range<usize>>>> = Rc::default();
-    let r2 = ranges.clone();
-    let win = open(move |_, _| {
-        let r2 = r2.clone();
-        box_div(50., 100.).child(
-            uniform_list("rows", 100, move |r, _, _| {
-                r2.borrow_mut().push(r.clone());
-                row_divs(r, 20.)
-            })
-            .h_full()
-            .track_scroll(handle.clone()),
-        )
-    });
-    (win, ranges)
-}
-
-fn painted_rows(scene: &crate::Scene) -> Vec<(u32, f32)> {
-    quads(scene)
-        .iter()
-        .map(|q| {
-            let c: crate::Rgba = q.background.solid.into();
-            (
-                ((c.r * 255.).round() as u32) << 16
-                    | ((c.g * 255.).round() as u32) << 8
-                    | (c.b * 255.).round() as u32,
-                q.bounds.origin.y.0,
-            )
-        })
-        .collect()
+    fn list_app(handle: UniformListScrollHandle) -> (Win, Rc<RefCell<Vec<Range<usize>>>>) => { let ranges: Rc<RefCell<Vec<Range<usize>>>> = Rc::default(); let r2 = ranges.clone(); let win = open(move |_, _| { let r2 = r2.clone(); box_div(50., 100.).child( uniform_list("rows", 100, move |r, _, _| { r2.borrow_mut().push(r.clone()); row_divs(r, 20.) }) .h_full() .track_scroll(handle.clone()), ) }); (win, ranges) };
+    fn painted_rows(scene: &crate::Scene) -> Vec<(u32, f32)> => quads(scene) .iter() .map(|q| { let c: crate::Rgba = q.background.solid.into(); ( ((c.r * 255.).round() as u32) << 16 | ((c.g * 255.).round() as u32) << 8 | (c.b * 255.).round() as u32, q.bounds.origin.y.0, ) }) .collect();
 }
 
 #[test]

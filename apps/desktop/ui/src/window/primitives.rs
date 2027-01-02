@@ -212,27 +212,8 @@ impl Window {
         Ok(())
     }
 
-    fn push_underline(
-        &mut self,
-        origin: Point<Pixels>,
-        line: Size<Pixels>,
-        color: Hsla,
-        thickness: Pixels,
-        wavy: bool,
-    ) {
-        let scale = self.scale_factor;
-        let bounds = Bounds { origin, size: line }.scale(scale);
-        let clip = self.scaled_clip();
-        if !bounds.intersect(&clip).is_empty() {
-            let color = color.opacity(self.element_opacity);
-            self.next_frame.scene.push_underline(Underline {
-                bounds,
-                clip,
-                color,
-                thickness: thickness.scale(scale),
-                wavy,
-            });
-        }
+    crate::impl_fns! {
+        fn push_underline(&mut self, origin: Point<Pixels>, line: Size<Pixels>, color: Hsla, thickness: Pixels, wavy: bool,) => { let scale = self.scale_factor; let bounds = Bounds { origin, size: line }.scale(scale); let clip = self.scaled_clip(); if !bounds.intersect(&clip).is_empty() { let color = color.opacity(self.element_opacity); self.next_frame.scene.push_underline(Underline { bounds, clip, color, thickness: thickness.scale(scale), wavy, }); } };
     }
 }
 

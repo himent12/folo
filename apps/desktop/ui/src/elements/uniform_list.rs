@@ -84,20 +84,7 @@ impl UniformList {
     crate::impl_fns! {
         /// Reports to (and takes scroll requests from) `handle`.
         pub fn track_scroll(mut self, handle: UniformListScrollHandle) -> Self => { self.interactivity.extras_mut().tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone()); self.scroll_handle = Some(handle); self };
-    }
-
-    fn measure_item(&self, list_width: Option<Pixels>, window: &mut Window, cx: &mut App) -> Size<Pixels> {
-        if self.item_count == 0 {
-            return Size::default();
-        }
-        let mut last = None;
-        (self.render_items)(0..1, &mut |item| last = Some(item), window, cx);
-        let Some(mut item) = last else { return Size::default() };
-        let available = size(
-            list_width.map_or(AvailableSpace::MinContent, AvailableSpace::Definite),
-            AvailableSpace::MinContent,
-        );
-        item.layout_as_root(available, window, cx)
+        fn measure_item(&self, list_width: Option<Pixels>, window: &mut Window, cx: &mut App) -> Size<Pixels> => { if self.item_count == 0 { return Size::default(); } let mut last = None; (self.render_items)(0..1, &mut |item| last = Some(item), window, cx); let Some(mut item) = last else { return Size::default() }; let available = size( list_width.map_or(AvailableSpace::MinContent, AvailableSpace::Definite), AvailableSpace::MinContent, ); item.layout_as_root(available, window, cx) };
     }
 }
 

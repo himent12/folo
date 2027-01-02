@@ -11,17 +11,8 @@ use crate::api::{Head, PredictInput, RunStatus};
 use crate::store::Load;
 use crate::viz::{Fit, clamp_pan};
 
-fn mk_play_img(name: &str, input: PredictInput, encoded: Option<Vec<u8>>) -> PlayImage {
-    let image = Arc::new(folo_ui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]));
-    PlayImage {
-        name: name.to_string().into(),
-        input,
-        encoded: encoded.map(Arc::new),
-        image,
-        width: 1,
-        height: 1,
-        batch_ref: None,
-    }
+crate::impl_fns! {
+    fn mk_play_img(name: &str, input: PredictInput, encoded: Option<Vec<u8>>) -> PlayImage => { let image = Arc::new(folo_ui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))])); PlayImage { name: name.to_string().into(), input, encoded: encoded.map(Arc::new), image, width: 1, height: 1, batch_ref: None, } };
 }
 
 #[test]

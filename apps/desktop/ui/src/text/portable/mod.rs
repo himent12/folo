@@ -38,16 +38,7 @@ impl CosmicTextSystem {
         pub fn new() -> Self => Self { state: Mutex::new(State::new()), system_font_loads: AtomicUsize::new(0) };
         /// How many times system fonts were loaded (0 or 1): 0 until a glyph or family the added fonts lack is needed.
         pub fn system_font_loads(&self) -> usize => self.system_font_loads.load(Ordering::Relaxed);
-    }
-
-    fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        let mut state = self.state.lock();
-        let loaded_before = state.system_fonts_loaded;
-        let result = f(&mut state);
-        if !loaded_before && state.system_fonts_loaded {
-            self.system_font_loads.fetch_add(1, Ordering::Relaxed);
-        }
-        result
+        fn with_state[R](&self, f: impl FnOnce(&mut State) -> R) -> R => { let mut state = self.state.lock(); let loaded_before = state.system_fonts_loaded; let result = f(&mut state); if !loaded_before && state.system_fonts_loaded { self.system_font_loads.fetch_add(1, Ordering::Relaxed); } result };
     }
 }
 
@@ -62,12 +53,9 @@ macro_rules! forward_state {
 }
 
 impl PlatformTextSystem for CosmicTextSystem {
-    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.with_state(|s| s.add_fonts(fonts));
-        Ok(())
-    }
-    fn glyph_blend(&self) -> GlyphBlend {
-        portable_glyph_blend()
+    crate::impl_fns! {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> => { self.with_state(|s| s.add_fonts(fonts)); Ok(()) };
+        fn glyph_blend(&self) -> GlyphBlend => portable_glyph_blend();
     }
     forward_state! {
         fn all_font_names(&self) -> Vec<String> => all_font_names;
@@ -115,26 +103,8 @@ impl State {
         fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> => { let m = self.loaded_fonts[font_id.0].font.as_swash().glyph_metrics(&[]); let g = glyph_id.0 as u16; Ok(size(m.advance_width(g), m.advance_height(g))) };
         fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> => { let g = self.loaded_fonts[font_id.0].font.as_swash().charmap().map(ch); (g != 0).then_some(GlyphId(g.into())) };
         fn layout_one(&mut self, shaped: &ShapeLine, font_size: Pixels) -> Option<LayoutLine> => { let mut lines = Vec::with_capacity(1); shaped.layout_to_buffer(&mut self.scratch, font_size.0, None, Wrap::None, None, &mut lines, None); lines.into_iter().next() };
-    }
-
-    fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) {
-        let db = self.font_system.db_mut();
-        for bytes in fonts {
-            db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
-        }
-        self.font_ids_by_family.clear();
-    }
-
-    fn all_font_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .font_system
-            .db()
-            .faces()
-            .filter_map(|face| face.families.first().map(|f| f.0.clone()))
-            .collect();
-        names.sort();
-        names.dedup();
-        names
+        fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) => { let db = self.font_system.db_mut(); for bytes in fonts { db.load_font_source(fontdb::Source::Binary(Arc::new(bytes))); } self.font_ids_by_family.clear(); };
+        fn all_font_names(&self) -> Vec<String> => { let mut names: Vec<String> = self .font_system .db() .faces() .filter_map(|face| face.families.first().map(|f| f.0.clone())) .collect(); names.sort(); names.dedup(); names };
     }
 
     fn font_id(&mut self, font: &Font) -> Result<FontId> {
@@ -194,28 +164,9 @@ impl State {
         Ok(ids)
     }
 
-    fn font_id_for_cosmic_id(&mut self, id: fontdb::ID) -> FontId {
-        if let Some(index) = self.loaded_fonts.iter().position(|loaded| loaded.font.id() == id) {
-            return FontId(index);
-        }
-        let font = self.font_system.get_font(id).expect("cosmic-text shaped with a face it cannot load");
-        let ps = self.font_system.db().face(id).map(|f| f.post_script_name.clone()).unwrap_or_default();
-        self.push_loaded(font, CosmicFontFeatures::new(), &ps)
-    }
-
-    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        let m = self.loaded_fonts[font_id.0].font.as_swash().metrics(&[]);
-        FontMetrics {
-            units_per_em: m.units_per_em as u32,
-            ascent: m.ascent,
-            descent: -m.descent,
-            line_gap: m.leading,
-            underline_position: m.underline_offset,
-            underline_thickness: m.stroke_size,
-            cap_height: m.cap_height,
-            x_height: m.x_height,
-            bounding_box: Bounds { origin: point(0., 0.), size: size(m.max_width, m.ascent + m.descent) },
-        }
+    crate::impl_fns! {
+        fn font_id_for_cosmic_id(&mut self, id: fontdb::ID) -> FontId => { if let Some(index) = self.loaded_fonts.iter().position(|loaded| loaded.font.id() == id) { return FontId(index); } let font = self.font_system.get_font(id).expect("cosmic-text shaped with a face it cannot load"); let ps = self.font_system.db().face(id).map(|f| f.post_script_name.clone()).unwrap_or_default(); self.push_loaded(font, CosmicFontFeatures::new(), &ps) };
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics => { let m = self.loaded_fonts[font_id.0].font.as_swash().metrics(&[]); FontMetrics { units_per_em: m.units_per_em as u32, ascent: m.ascent, descent: -m.descent, line_gap: m.leading, underline_position: m.underline_offset, underline_thickness: m.stroke_size, cap_height: m.cap_height, x_height: m.x_height, bounding_box: Bounds { origin: point(0., 0.), size: size(m.max_width, m.ascent + m.descent) }, } };
     }
 
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
@@ -313,39 +264,10 @@ impl State {
         attrs_list
     }
 
-    fn cache_key(&self, params: &RenderGlyphParams) -> (CacheKey, i32) {
-        let font = &self.loaded_fonts[params.font_id.0].font;
-        let shift_x = params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor;
-        let shift_y = params.subpixel_variant.y as f32 / self.subpixel_variants_y.max(1) as f32;
-        let (key, _, y) = CacheKey::new(
-            font.id(),
-            params.glyph_id.0 as u16,
-            (params.font_size * params.scale_factor).into(),
-            (shift_x, -shift_y),
-            CacheKeyFlags::empty(),
-        );
-        (key, -y)
-    }
-
-    fn image(&mut self, params: &RenderGlyphParams) -> Result<&SwashImage> {
-        let key = self.cache_key(params).0;
-        if self.images.len() >= IMAGE_CACHE_ENTRIES && !self.images.contains_key(&key) {
-            self.images.clear();
-        }
-        let img = self
-            .images
-            .entry(key)
-            .or_insert_with(|| self.swash.get_image_uncached(&mut self.font_system, key));
-        img.as_ref().with_context(|| format!("no image for {params:?}"))
-    }
-
-    fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let dy = self.cache_key(params).1;
-        let p = self.image(params)?.placement;
-        Ok(Bounds {
-            origin: point(DevicePixels(p.left), DevicePixels(dy - p.top)),
-            size: size(DevicePixels(p.width as i32), DevicePixels(p.height as i32)),
-        })
+    crate::impl_fns! {
+        fn cache_key(&self, params: &RenderGlyphParams) -> (CacheKey, i32) => { let font = &self.loaded_fonts[params.font_id.0].font; let shift_x = params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor; let shift_y = params.subpixel_variant.y as f32 / self.subpixel_variants_y.max(1) as f32; let (key, _, y) = CacheKey::new( font.id(), params.glyph_id.0 as u16, (params.font_size * params.scale_factor).into(), (shift_x, -shift_y), CacheKeyFlags::empty(), ); (key, -y) };
+        fn image(&mut self, params: &RenderGlyphParams) -> Result<&SwashImage> => { let key = self.cache_key(params).0; if self.images.len() >= IMAGE_CACHE_ENTRIES && !self.images.contains_key(&key) { self.images.clear(); } let img = self .images .entry(key) .or_insert_with(|| self.swash.get_image_uncached(&mut self.font_system, key)); img.as_ref().with_context(|| format!("no image for {params:?}")) };
+        fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> => { let dy = self.cache_key(params).1; let p = self.image(params)?.placement; Ok(Bounds { origin: point(DevicePixels(p.left), DevicePixels(dy - p.top)), size: size(DevicePixels(p.width as i32), DevicePixels(p.height as i32)), }) };
     }
 
     fn rasterize_glyph(
@@ -371,26 +293,8 @@ impl State {
 crate::impl_fns! {
     fn is_known_emoji_font(ps: &str) -> bool => matches!(ps, "NotoColorEmoji" | "AppleColorEmoji" | "SegoeUIEmoji");
     fn has_missing_glyphs(text: &str, line: Option<&LayoutLine>) -> bool => line.is_some_and(|l| l.glyphs.iter().any(|g| g.glyph_id == 0 && text.get(g.start..g.end).is_some_and(|s| s.chars().any(|c| !c.is_whitespace() && !c.is_control()))));
-}
-
-fn cosmic_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
-    let mut result = CosmicFontFeatures::new();
-    for (name, value) in features.tag_value_list() {
-        let tag: [u8; 4] = name.as_bytes().try_into().context("Incorrect feature flag format")?;
-        result.set(cosmic_text::FeatureTag::new(&tag), *value);
-    }
-    Ok(result)
-}
-
-fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> {
-    let pixels = rgba.as_chunks::<4>().0;
-    let straight = pixels.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
-    let mut out = Vec::with_capacity(rgba.len());
-    for &[r, g, b, a] in pixels {
-        let mul = |c: u8| if straight { ((c as u32 * a as u32 + 127) / 255) as u8 } else { c };
-        out.extend_from_slice(&[mul(b), mul(g), mul(r), a]);
-    }
-    out
+    fn cosmic_features(features: &FontFeatures) -> Result<CosmicFontFeatures> => { let mut result = CosmicFontFeatures::new(); for (name, value) in features.tag_value_list() { let tag: [u8; 4] = name.as_bytes().try_into().context("Incorrect feature flag format")?; result.set(cosmic_text::FeatureTag::new(&tag), *value); } Ok(result) };
+    fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> => { let pixels = rgba.as_chunks::<4>().0; let straight = pixels.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]); let mut out = Vec::with_capacity(rgba.len()); for &[r, g, b, a] in pixels { let mul = |c: u8| if straight { ((c as u32 * a as u32 + 127) / 255) as u8 } else { c }; out.extend_from_slice(&[mul(b), mul(g), mul(r), a]); } out };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -39,20 +39,8 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn format_session_frame(
-    session_id: &str,
-    size: [u32; 2],
-    index: u64,
-    key: &str,
-    png: &[u8],
-    format: WorldStepFormat,
-) -> WorldStepFrame {
-    let (url, png_base64) = match format {
-        WorldStepFormat::Url => (Some(format!("/api/world/sessions/{session_id}/frames/{key}")), None),
-        WorldStepFormat::Base64 => (None, Some(encode_base64(png))),
-        WorldStepFormat::None => (None, None),
-    };
-    WorldStepFrame { index, width: size[0], height: size[1], url, png_base64 }
+crate::impl_fns! {
+    fn format_session_frame(session_id: &str, size: [u32; 2], index: u64, key: &str, png: &[u8], format: WorldStepFormat,) -> WorldStepFrame => { let (url, png_base64) = match format { WorldStepFormat::Url => (Some(format!("/api/world/sessions/{session_id}/frames/{key}")), None), WorldStepFormat::Base64 => (None, Some(encode_base64(png))), WorldStepFormat::None => (None, None), }; WorldStepFrame { index, width: size[0], height: size[1], url, png_base64 } };
 }
 
 fn resolve_sample_overrides(
@@ -451,26 +439,8 @@ impl MockWorlds {
         Ok(WorldRolloutResponse { session_id, start_step, branches: out_branches, latency_ms })
     }
 
-    pub(in crate::api::mock) fn session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> {
-        let g = self.inner.lock().unwrap();
-        let sess = g.session(id)?;
-        if key == sess.current_key {
-            return Ok(ImageData::Encoded(sess.current_png.clone()));
-        }
-        let bytes =
-            sess.frames.iter().rev().find(|(k, _)| k == key).map(|(_, b)| b.clone()).ok_or_else(|| {
-                err("image_not_found", format!("Frame '{key}' not cached in session '{id}'"))
-            })?;
-        Ok(ImageData::Encoded(bytes))
-    }
-
-    pub(in crate::api::mock) fn delete_session(&self, id: &str) -> ApiResult<()> {
-        self.inner
-            .lock()
-            .unwrap()
-            .sessions
-            .remove(id)
-            .map(|_| ())
-            .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))
+    crate::impl_fns! {
+        pub(in crate::api::mock) fn session_frame(&self, id: &str, key: &str) -> ApiResult<ImageData> => { let g = self.inner.lock().unwrap(); let sess = g.session(id)?; if key == sess.current_key { return Ok(ImageData::Encoded(sess.current_png.clone())); } let bytes = sess.frames.iter().rev().find(|(k, _)| k == key).map(|(_, b)| b.clone()).ok_or_else(|| { err("image_not_found", format!("Frame '{key}' not cached in session '{id}'")) })?; Ok(ImageData::Encoded(bytes)) };
+        pub(in crate::api::mock) fn delete_session(&self, id: &str) -> ApiResult<()> => self.inner .lock() .unwrap() .sessions .remove(id) .map(|_| ()) .ok_or_else(|| err("session_not_found", format!("No world session '{id}'")));
     }
 }

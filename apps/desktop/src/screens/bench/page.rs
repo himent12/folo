@@ -135,7 +135,7 @@ mod tests {
     use crate::store::Load;
 
     #[test]
-    fn routes_round_trip_and_benchmark_opens_on_three_tabs() {
+    fn bench_routes_leaderboard_pin_errors_and_retry_panels() {
         for (raw, want) in [
             ("benchmarks", Some(Route::Benches)),
             ("bench:bn_1", Some(Route::Bench("bn_1".into()))),
@@ -145,18 +145,11 @@ mod tests {
             assert_eq!(Route::parse(raw), want);
         }
         assert_eq!(Route::BenchEntry("b".into(), "e".into()).section(), crate::app::Section::Benchmarks);
-        AppHarness::on(Route::Bench("bn_3c90".into())).assert_keys(&[
-            "bench-tab-0",
-            "bench-tab-1",
-            "bench-tab-2",
-        ]);
-    }
 
-    #[test]
-    fn leaderboard_draws_sort_headers_pin_and_expandable_failed_error() {
         let mut h = AppHarness::open_icons(Arc::new(MockBackend::new(4200, true)), 1280., 800.);
         let bid = "bn_3c90";
         h.nav(Route::Bench(bid.into()));
+        h.assert_keys(&["bench-tab-0", "bench-tab-1", "bench-tab-2"]);
 
         let (done_id, failed_id) = h.act_frame(|this, cx| {
             let list = this.bench.entries.get_mut(bid).and_then(|l| l.ready_mut()).unwrap();
@@ -218,15 +211,10 @@ mod tests {
             &err_toggle,
         ]);
         h.assert_no_keys(&[&err_copy]);
-
         h.tap(pin_pt.0, pin_pt.1);
-        h.read(|t| {
-            assert!(
-                t.route == Route::Bench(bid.into())
-                    && t.bench.pinned_entry == Some((bid.into(), done_id.clone()))
-            )
+        h.check(|t| {
+            t.route == Route::Bench(bid.into()) && t.bench.pinned_entry == Some((bid.into(), done_id.clone()))
         });
-
         h.tap(chevron_pt.0, chevron_pt.1);
         h.notify_frame(|this, _| {
             assert!(this.bench.expanded_errors.contains(&(bid.into(), failed_id.clone())));
@@ -234,13 +222,60 @@ mod tests {
             this.clear_focus();
         });
         h.assert_keys(&["bench-pin-clear", "bench-sort-reset", &err_copy]);
-
         h.tap(chevron_pt.0, chevron_pt.1);
         h.drive(|this, w, cx| {
             assert!(!this.bench.expanded_errors.contains(&(bid.into(), failed_id.clone())));
             this.navigate(Route::Benches, w, cx);
             assert_eq!(this.bench.leaderboard_sort, None);
         });
+
+        // Error panels render and trigger retry across leaderboard, loops, result, and entry images.
+        let err = || ApiError { status: Some(500), ..ApiError::new("internal", "Temporary failure") };
+        h.nav(Route::Bench(bid.into()));
+        h.notify_frame(|t, _| _ = t.bench.entries.insert(bid.into(), Load::Failed(err())));
+        h.focus("bench-board-retry");
+        h.app.simulate_input(
+            h.window.into(),
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke { key: "enter".into(), ..Default::default() },
+                is_held: false,
+            }),
+        );
+        h.frame();
+        assert!(h.is_focused("bench-board-retry"));
+        h.app.run_until_idle();
+        h.frame();
+        let eid = h.drive(|t, w, cx| {
+            assert!(t.fh("bench-board-retry", cx).is_focused(w));
+            w.focus_next();
+            assert!(t.fh("bench-sort-score", cx).is_focused(w));
+            t.bench_done_entry(bid)
+        });
+        h.notify_frame(|t, _| {
+            t.bench.tab = BenchTab::Loops;
+            t.bench.loops.insert(bid.into(), Load::Failed(err()));
+        });
+        h.activate_enter("bench-loops-retry");
+        h.check(|t| t.bench.loops.get(bid).and_then(|l| l.ready()).is_some());
+        h.nav(Route::BenchEntry(bid.into(), eid.clone()));
+        let key = (bid.to_string(), eid);
+        h.notify_frame(|t, _| _ = t.bench.results.insert(key.clone(), Load::Failed(err())));
+        h.activate_enter("bench-result-retry");
+        h.check(|t| t.bench.results.get(&key).and_then(|l| l.ready()).is_some());
+        h.notify_frame(|t, _| {
+            t.bench.entry_images.insert(
+                key.clone(),
+                EntryImages {
+                    sort: ImageSort::Worst,
+                    page: Load::Failed(err()),
+                    more: false,
+                    more_error: None,
+                    seq: 999,
+                },
+            );
+        });
+        h.activate_enter("bench-entry-images-retry");
+        h.check(|t| t.bench.entry_images.get(&key).and_then(|x| x.page.ready()).is_some());
     }
 
     #[test]
@@ -283,75 +318,13 @@ mod tests {
         let sel = |h: &mut AppHarness| h.read(|t| t.bench.selected_entry_image.clone());
         h.activate_enter(&format!("eimg-open-{first_img}"));
         h.frame();
-        assert_eq!(sel(&mut h), Some((bid.into(), eid.clone(), first_img)));
-        assert!(h.is_focused("eimg-prev"));
+        assert!(sel(&mut h) == Some((bid.into(), eid.clone(), first_img)) && h.is_focused("eimg-prev"));
         h.activate_enter("eimg-toggle-truth");
-        assert!(h.read(|t| t.bench.entry_inspect_hide_truth));
+        h.check(|t| t.bench.entry_inspect_hide_truth);
         h.activate_enter("eimg-next");
         assert_eq!(sel(&mut h), Some((bid.into(), eid.clone(), second_img.clone())));
         h.activate_enter("eimg-close");
         h.frame();
-        assert_eq!(sel(&mut h), None);
-        assert!(h.is_focused(&format!("eimg-open-{second_img}")));
-    }
-
-    #[test]
-    fn benchmark_error_panels_render_and_trigger_retry() {
-        let err = || ApiError { status: Some(500), ..ApiError::new("internal", "Temporary failure") };
-        let mut h = AppHarness::open();
-        let bid = "bn_3c90";
-
-        h.nav(Route::Bench(bid.into()));
-        h.notify_frame(|t, _| {
-            t.bench.entries.insert(bid.into(), Load::Failed(err()));
-        });
-        h.focus("bench-board-retry");
-        h.app.simulate_input(
-            h.window.into(),
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke { key: "enter".into(), ..Default::default() },
-                is_held: false,
-            }),
-        );
-        h.frame();
-        assert!(h.is_focused("bench-board-retry"));
-        h.app.run_until_idle();
-        h.frame();
-        let eid = h.drive(|t, w, cx| {
-            assert!(t.fh("bench-board-retry", cx).is_focused(w));
-            w.focus_next();
-            assert!(t.fh("bench-sort-score", cx).is_focused(w));
-            t.bench_done_entry(bid)
-        });
-
-        h.notify_frame(|t, _| {
-            t.bench.tab = BenchTab::Loops;
-            t.bench.loops.insert(bid.into(), Load::Failed(err()));
-        });
-        h.activate_enter("bench-loops-retry");
-        assert!(h.read(|t| t.bench.loops.get(bid).and_then(|l| l.ready()).is_some()));
-
-        h.nav(Route::BenchEntry(bid.into(), eid.clone()));
-        let key = (bid.to_string(), eid);
-        h.notify_frame(|t, _| {
-            t.bench.results.insert(key.clone(), Load::Failed(err()));
-        });
-        h.activate_enter("bench-result-retry");
-        assert!(h.read(|t| t.bench.results.get(&key).and_then(|l| l.ready()).is_some()));
-
-        h.notify_frame(|t, _| {
-            t.bench.entry_images.insert(
-                key.clone(),
-                EntryImages {
-                    sort: ImageSort::Worst,
-                    page: Load::Failed(err()),
-                    more: false,
-                    more_error: None,
-                    seq: 999,
-                },
-            );
-        });
-        h.activate_enter("bench-entry-images-retry");
-        assert!(h.read(|t| t.bench.entry_images.get(&key).and_then(|x| x.page.ready()).is_some()));
+        assert!(sel(&mut h).is_none() && h.is_focused(&format!("eimg-open-{second_img}")));
     }
 }

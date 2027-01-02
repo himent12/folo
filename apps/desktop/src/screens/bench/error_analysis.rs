@@ -268,17 +268,7 @@ mod tests {
     crate::impl_fns! {
         fn gt(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class, x1, y1, x2, y2 };
         fn det(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> BenchDetection => BenchDetection { class, score, x1, y1, x2, y2 };
-    }
-    fn entry_img(id: &str, boxes: Vec<BBox>, detections: Vec<BenchDetection>) -> BenchEntryImage {
-        let mut im = BenchEntryImage {
-            image: BenchImage { id: id.into(), file: format!("{id}.jpg"), width: 640, height: 480, boxes },
-            detections,
-            missed: 0,
-            wrong: 0,
-        };
-        let st = analyze_entry_image(&im);
-        (im.missed, im.wrong) = (st.fn_count, st.fp);
-        im
+        fn entry_img(id: &str, boxes: Vec<BBox>, detections: Vec<BenchDetection>) -> BenchEntryImage => { let mut im = BenchEntryImage { image: BenchImage { id: id.into(), file: format!("{id}.jpg"), width: 640, height: 480, boxes }, detections, missed: 0, wrong: 0, }; let st = analyze_entry_image(&im); (im.missed, im.wrong) = (st.fn_count, st.fp); im };
     }
 
     #[test]

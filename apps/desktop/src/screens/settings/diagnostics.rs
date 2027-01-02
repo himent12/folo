@@ -23,17 +23,8 @@ const TOOLS: &[(&str, &str)] = &[
     (folo_api::FEATURE_RUN_CLI, "Run commands"),
 ];
 
-fn version(raw: &str) -> Option<String> {
-    let mut parts = raw.split('.');
-    let mut number = || {
-        let part = parts.next()?;
-        if part.len() > 5 || !part.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        part.parse::<u16>().ok()
-    };
-    let (major, minor, patch) = (number()?, number()?, number()?);
-    parts.next().is_none().then(|| format!("v{major}.{minor}.{patch}"))
+crate::impl_fns! {
+    fn version(raw: &str) -> Option<String> => { let mut parts = raw.split('.'); let mut number = || { let part = parts.next()?; if part.len() > 5 || !part.bytes().all(|c| c.is_ascii_digit()) { return None; } part.parse::<u16>().ok() }; let (major, minor, patch) = (number()?, number()?, number()?); parts.next().is_none().then(|| format!("v{major}.{minor}.{patch}")) };
 }
 
 struct Snapshot {
@@ -46,26 +37,9 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn tool_summary(&self) -> String {
-        if let Some(state) = self.tools_pending {
-            state.into()
-        } else if self.tools.is_empty() {
-            "No recognized tools reported".into()
-        } else {
-            self.tools.join(" · ")
-        }
-    }
-
-    fn report(&self) -> String {
-        format!(
-            "FOLO Desktop {}\n{}\nServer: {}\nSystem request: {}\nHardware: {}\nTools: {}",
-            env!("CARGO_PKG_VERSION"),
-            self.environment,
-            self.server,
-            self.latency,
-            self.hardware,
-            self.tool_summary(),
-        )
+    crate::impl_fns! {
+        fn tool_summary(&self) -> String => if let Some(state) = self.tools_pending { state.into() } else if self.tools.is_empty() { "No recognized tools reported".into() } else { self.tools.join(" · ") };
+        fn report(&self) -> String => format!( "FOLO Desktop {}\n{}\nServer: {}\nSystem request: {}\nHardware: {}\nTools: {}", env!("CARGO_PKG_VERSION"), self.environment, self.server, self.latency, self.hardware, self.tool_summary(), );
     }
 }
 

@@ -13,53 +13,9 @@ crate::impl_fns! {
     fn new_cloud_run(m: &MockBackend) -> Run => m.create_run(cloud_cfg(RTX4090_OFFER, 12.)).unwrap();
     fn train_cfg(v: serde_json::Value) -> TrainConfig => serde_json::from_value(v).unwrap();
     fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R => f(m.runs.lock().unwrap().iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap());
-}
-
-fn pred_req(
-    model_id: &str,
-    img_id: &str,
-    preset: Option<InferencePreset>,
-    conf: f32,
-    iou: f32,
-    max_det: u32,
-) -> PredictRequest {
-    PredictRequest {
-        model_id: model_id.into(),
-        input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.into() },
-        preset,
-        conf,
-        iou,
-        iou_override: false,
-        max_det,
-        per_class_conf: None,
-        conf_inclusive: false,
-        options: Default::default(),
-    }
-}
-
-fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig {
-    let mut c = MockBackend::new(0, true).run("run_7d1e").unwrap().config;
-    (c.name, c.device) = ("cloudy".into(), "auto".into());
-    c.compute = Some(Compute {
-        connection_id: RUNPOD_CONNECTION.into(),
-        offer_id: offer.into(),
-        max_hours,
-        disk_gb: None,
-        swarm_size: 1,
-    });
-    c
-}
-
-fn drain_until_stopped(rx: &Subscription) -> (Vec<u64>, bool) {
-    let (mut steps, mut saw_ckpt) = (Vec::new(), false);
-    loop {
-        match rx.recv_timeout(Duration::from_secs(5)).expect("stream ends with a status") {
-            RunEvent::Step(s) => steps.push(s.step),
-            RunEvent::Log(l) => saw_ckpt |= l.message.contains("checkpoint"),
-            RunEvent::Status(s) if s.status == RunStatus::Stopped => return (steps, saw_ckpt),
-            _ => {}
-        }
-    }
+    fn pred_req(model_id: &str, img_id: &str, preset: Option<InferencePreset>, conf: f32, iou: f32, max_det: u32,) -> PredictRequest => PredictRequest { model_id: model_id.into(), input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.into() }, preset, conf, iou, iou_override: false, max_det, per_class_conf: None, conf_inclusive: false, options: Default::default(), };
+    fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig => { let mut c = MockBackend::new(0, true).run("run_7d1e").unwrap().config; (c.name, c.device) = ("cloudy".into(), "auto".into()); c.compute = Some(Compute { connection_id: RUNPOD_CONNECTION.into(), offer_id: offer.into(), max_hours, disk_gb: None, swarm_size: 1, }); c };
+    fn drain_until_stopped(rx: &Subscription) -> (Vec<u64>, bool) => { let (mut steps, mut saw_ckpt) = (Vec::new(), false); loop { match rx.recv_timeout(Duration::from_secs(5)).expect("stream ends with a status") { RunEvent::Step(s) => steps.push(s.step), RunEvent::Log(l) => saw_ckpt |= l.message.contains("checkpoint"), RunEvent::Status(s) if s.status == RunStatus::Stopped => return (steps, saw_ckpt), _ => {} } } };
 }
 
 #[test]
@@ -103,10 +59,8 @@ fn resolve_matches_trainer_v1_and_v2_defaults() {
         (cr.lr0 - folo_nn::optim::AUTO_V2_SCRATCH_LR0).abs() < 1e-12
             && (cr.weight_decay - folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY).abs() < 1e-12
     );
-}
 
-#[test]
-fn mock_eval_operating_points_images_and_stream_stop_flush() {
+    // Eval, operating points, images, presets/raw legacy/profile bounds, run_active, and stream stop flush.
     let (m, m2) = (MockBackend::new(4200, true), MockBackend::new(4200, true));
     assert_eq!(
         serde_json::to_string(&m.runs().unwrap()).unwrap(),
@@ -131,7 +85,6 @@ fn mock_eval_operating_points_images_and_stream_stop_flush() {
     assert_eq!(pred_lo.effective.as_ref().and_then(|e| e.preset), Some(InferencePreset::Balanced));
     let (lo, hi) = (pred_lo.boxes, m.predict(&req(0.6)).unwrap().boxes);
     assert!(hi.len() <= lo.len() && lo.iter().all(|b| b.score >= 0.1) && hi.iter().all(|b| b.score >= 0.6));
-    // User-created local run `cm_run` is active, so profiling refuses with 409 run_active until stopped.
     let prof_req = InferenceProfileRequest {
         budget_ms: Some(50.0),
         override_preset: Some(InferencePreset::Fast),
@@ -147,8 +100,7 @@ fn mock_eval_operating_points_images_and_stream_stop_flush() {
         }
     }
     for model in m.models().unwrap() {
-        let ev = m.model_eval(&model.id).unwrap();
-        let run = m.run(model.run_id.as_deref().unwrap()).unwrap();
+        let (ev, run) = (m.model_eval(&model.id).unwrap(), m.run(model.run_id.as_deref().unwrap()).unwrap());
         let ds = m.fixture(&run.config.dataset_id).unwrap();
         assert_eq!(ev.best_f1_conf, model.metrics.unwrap().best_f1_conf, "{}", model.id);
         if let Some(best) = run.best {
@@ -170,8 +122,13 @@ fn mock_eval_operating_points_images_and_stream_stop_flush() {
     }
 
     let q = |split, class, limit| ImageQuery { split, class, limit, offset: 0 };
-    assert_eq!(m.images("ds_8f2c", &q(None, None, 10)).unwrap().total, 1000);
-    assert_eq!(m.images("ds_8f2c", &q(Some(Split::Val), None, 500)).unwrap().total, 200);
+    assert_eq!(
+        (
+            m.images("ds_8f2c", &q(None, None, 10)).unwrap().total,
+            m.images("ds_8f2c", &q(Some(Split::Val), None, 500)).unwrap().total
+        ),
+        (1000, 200)
+    );
     assert!(
         m.images("ds_8f2c", &q(None, Some(1), 5))
             .unwrap()
@@ -183,6 +140,70 @@ fn mock_eval_operating_points_images_and_stream_stop_flush() {
         matches!(m.image("ds_8f2c", "img_00003", Some(128)).unwrap(), ImageData::Rgba { width: 128, height: 128, pixels } if pixels.len() == 128 * 128 * 4)
     );
     assert!(m.image("ds_8f2c", "img_99999", None).is_err());
+
+    // Presets, raw legacy semantics, profile validation bounds, and cloud-vs-local run_active.
+    let m3 = MockBackend::new(0, true);
+    for (id, tier, score, iou) in
+        [("m_31aa", "custom_o2m", "dfl-loop", 0.78), ("m_7c12", "iou_head", "none", 0.70)]
+    {
+        let e = &m3.profile_model(id, &Default::default()).unwrap().presets[2].effective;
+        assert_eq!((e.checkpoint_profile.as_str(), e.score.as_str(), e.iou), (tier, score, iou));
+    }
+    let ov_rep = m3
+        .profile_model(
+            "m_31aa",
+            &InferenceProfileRequest { imgsz: Some(320), rect: Some(false), ..Default::default() },
+        )
+        .unwrap();
+    assert!(
+        ov_rep.presets.len() == 3
+            && ov_rep.presets.iter().all(|p| (p.effective.imgsz, p.effective.rect) == (320, false)
+                && p.effective.overrides == ["imgsz", "rect"])
+    );
+    let raw_eff = m3
+        .predict(&pred_req("m_31aa", &img_id, None, 0.25, 0.70, 300))
+        .unwrap()
+        .effective
+        .expect("raw effective");
+    assert_eq!(
+        (
+            raw_eff.preset,
+            raw_eff.fusion.as_str(),
+            raw_eff.score.as_str(),
+            raw_eff.refine_edges,
+            raw_eff.nms_sigma
+        ),
+        (None, "none", "none", false, None)
+    );
+    for f in [
+        (|r| r.budget_ms = Some(0.0)) as fn(&mut InferenceProfileRequest),
+        |r| r.override_preset = Some(InferencePreset::Unknown),
+        |r| r.task = Some(InferenceTask::Unknown),
+        |r| r.imgsz = Some(2080),
+        |r| r.imgsz = Some(650),
+        |r| r.conf = Some(1.5),
+        |r| r.max_det = Some(0),
+        |r| r.max_det = Some(3001),
+        |r| r.warmup = Some(21),
+        |r| r.repeats = Some(0),
+        |r| r.repeats = Some(101),
+        |r| (r.imgsz, r.warmup, r.repeats) = (Some(2048), Some(10), Some(20)),
+        |r| r.dataset_id = Some("ds_8f2c".into()),
+    ] {
+        let mut r = InferenceProfileRequest::default();
+        f(&mut r);
+        assert_eq!(m3.profile_model("m_31aa", &r).unwrap_err().code, "invalid_body", "{r:?}");
+    }
+    let _cloud = new_cloud_run(&m3);
+    assert!(m3.profile_model("m_31aa", &Default::default()).is_ok());
+    let local_run = m3
+        .create_run(train_cfg(
+            serde_json::json!({ "dataset_id": "ds_8f2c", "name": "local-active", "batch": 8, "epochs": 5 }),
+        ))
+        .unwrap();
+    assert_eq!(m3.profile_model("m_31aa", &Default::default()).unwrap_err().code, "run_active");
+    m3.stop_run(&local_run.id).unwrap();
+    assert!(m3.profile_model("m_31aa", &Default::default()).is_ok());
 
     // Stream stop flushes both after a step and immediately.
     for wait_step in [true, false] {
@@ -351,10 +372,8 @@ fn demo_cloud_providers_defaults_variants_and_request_checks() {
     assert_eq!(trouble.cloud_offers(&tc0.id, false).unwrap_err().code, "cloud_auth_failed");
     let stuck = trouble.cloud_instances().unwrap().into_iter().find(|i| i.error.is_some()).unwrap();
     assert_eq!(stuck.status, CloudInstanceStatus::Terminating);
-}
 
-#[test]
-fn cloud_lifecycle_end_lines_stop_preservation_dedupe_and_phase_stream() {
+    // Lifecycle end lines, stop-time preservation, log dedupe, and monotonic phase streaming.
     for (remote, read_first) in [(true, false), (false, false), (false, true)] {
         let m = MockBackend::new(0, true);
         let run = new_cloud_run(&m);
@@ -380,7 +399,6 @@ fn cloud_lifecycle_end_lines_stop_preservation_dedupe_and_phase_stream() {
         }
     }
 
-    // Terminating a stopped run's instance preserves its stop time.
     let m = MockBackend::new(0, true);
     let run = new_cloud_run(&m);
     let (instance, stop) = edit_sim(&m, &run.id, |s| {
@@ -397,7 +415,6 @@ fn cloud_lifecycle_end_lines_stop_preservation_dedupe_and_phase_stream() {
         (CloudInstanceStatus::Terminated, Some(edit_sim(&m, &run.id, |s| s.at(stop + 0.5))))
     );
 
-    // Log read as a cloud run ends shows each closing line once.
     use crate::store::{Load, Store};
     let m = MockBackend::new(0, false);
     let run = new_cloud_run(&m);
@@ -431,7 +448,6 @@ fn cloud_lifecycle_end_lines_stop_preservation_dedupe_and_phase_stream() {
             && at("copying its weights") < at("terminating the instance")
     );
 
-    // Streaming phases advance monotonically through Syncing -> Training -> Released.
     let m = MockBackend::new(0, false);
     let mut config = cloud_cfg(RTX4090_OFFER, 12.);
     config.epochs = 1;
@@ -468,80 +484,7 @@ fn cloud_lifecycle_end_lines_stop_preservation_dedupe_and_phase_stream() {
             && phases.contains(&CloudPhase::Training)
             && phases.last() == Some(&CloudPhase::Released)
             && uploads > 0
+            && (statuses.first(), statuses.last()) == (Some(&RunStatus::Queued), Some(&RunStatus::Completed))
+            && statuses.contains(&RunStatus::Running)
     );
-    assert_eq!((statuses.first(), statuses.last()), (Some(&RunStatus::Queued), Some(&RunStatus::Completed)));
-    assert!(statuses.contains(&RunStatus::Running));
-}
-
-#[test]
-fn mock_presets_raw_legacy_profile_bounds_and_run_active() {
-    let m = MockBackend::new(0, true);
-    let model_id = "m_31aa"; // custom o2m model
-    let img_id =
-        m.images("ds_8f2c", &ImageQuery { limit: 1, ..Default::default() }).unwrap().images[0].id.clone();
-
-    for (id, tier, score, iou) in
-        [("m_31aa", "custom_o2m", "dfl-loop", 0.78), ("m_7c12", "iou_head", "none", 0.70)]
-    {
-        let report = m.profile_model(id, &Default::default()).unwrap();
-        let e = &report.presets[2].effective;
-        assert_eq!((e.checkpoint_profile.as_str(), e.score.as_str(), e.iou), (tier, score, iou));
-    }
-
-    let req = InferenceProfileRequest { imgsz: Some(320), rect: Some(false), ..Default::default() };
-    let report = m.profile_model(model_id, &req).unwrap();
-    assert_eq!(report.presets.len(), 3);
-    for preset in &report.presets {
-        let e = &preset.effective;
-        assert_eq!((e.imgsz, e.rect), (320, false));
-        assert_eq!(e.overrides, ["imgsz", "rect"]);
-    }
-
-    // Omitting preset with explicit IoU preserves raw legacy semantics (preset: None, fusion: none, score: none).
-    let raw = m.predict(&pred_req(model_id, &img_id, None, 0.25, 0.70, 300)).unwrap();
-    let eff = raw.effective.expect("raw effective");
-    assert_eq!(
-        (eff.preset, eff.fusion.as_str(), eff.score.as_str(), eff.refine_edges, eff.nms_sigma),
-        (None, "none", "none", false, None)
-    );
-
-    // PR 3 profile request and workload bounds.
-    let bad = |f: fn(&mut InferenceProfileRequest)| {
-        let mut r = InferenceProfileRequest::default();
-        f(&mut r);
-        assert_eq!(m.profile_model(model_id, &r).unwrap_err().code, "invalid_body", "{r:?}");
-    };
-    for f in [
-        (|r| r.budget_ms = Some(0.0)) as fn(&mut InferenceProfileRequest),
-        |r| r.override_preset = Some(InferencePreset::Unknown),
-        |r| r.task = Some(InferenceTask::Unknown),
-        |r| r.imgsz = Some(2080),
-        |r| r.imgsz = Some(650),
-        |r| r.conf = Some(1.5),
-        |r| r.max_det = Some(0),
-        |r| r.max_det = Some(3001),
-        |r| r.warmup = Some(21),
-        |r| r.repeats = Some(0),
-        |r| r.repeats = Some(101),
-        |r| (r.imgsz, r.warmup, r.repeats) = (Some(2048), Some(10), Some(20)),
-        |r| r.dataset_id = Some("ds_8f2c".into()),
-    ] {
-        bad(f);
-    }
-
-    // Cloud runs do not block local profiling, whereas an active local user run returns 409 run_active until stopped.
-    let _cloud = new_cloud_run(&m);
-    assert!(m.profile_model(model_id, &InferenceProfileRequest::default()).is_ok());
-
-    let local_run = m
-        .create_run(train_cfg(
-            serde_json::json!({ "dataset_id": "ds_8f2c", "name": "local-active", "batch": 8, "epochs": 5 }),
-        ))
-        .unwrap();
-    assert_eq!(
-        m.profile_model(model_id, &InferenceProfileRequest::default()).unwrap_err().code,
-        "run_active"
-    );
-    m.stop_run(&local_run.id).unwrap();
-    assert!(m.profile_model(model_id, &InferenceProfileRequest::default()).is_ok());
 }

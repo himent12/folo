@@ -10,22 +10,8 @@ use super::{
 use crate::api::*;
 
 impl FoloApp {
-    pub(super) fn label_agent_rail(
-        &self,
-        t: &Theme,
-        job: &LabelJob,
-        stacked: bool,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        let agent = self.label_agent_card(t, job, stacked, w, cx);
-        let details = vstack(12.).pair(self.label_info_card(t, job), self.label_logs_card(t, &job.id, w, cx));
-        if stacked {
-            super::row(16.).items_start().pair(flex_cell(agent), details.grow())
-        } else {
-            vstack(12.).pair(agent, details)
-        }
-        .any()
+    crate::impl_fns! {
+        pub(super) fn label_agent_rail(&self, t: &Theme, job: &LabelJob, stacked: bool, w: &Window, cx: &mut Cx<'_>,) -> El => { let agent = self.label_agent_card(t, job, stacked, w, cx); let details = vstack(12.).pair(self.label_info_card(t, job), self.label_logs_card(t, &job.id, w, cx)); if stacked { super::row(16.).items_start().pair(flex_cell(agent), details.grow()) } else { vstack(12.).pair(agent, details) } .any() };
     }
 
     fn label_agent_card(

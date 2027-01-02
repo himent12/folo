@@ -35,49 +35,18 @@ impl Drop for ServerProcess {
     }
 }
 
-/// Runs on the server at `url` right now (1 s budget for window close); `None` on failure.
-pub fn runs_now(url: &str) -> Option<Vec<Run>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_millis(500)))
-        .timeout_global(Some(Duration::from_secs(1)))
-        .tls_config(super::tls_config())
-        .build()
-        .into();
-    let mut r = agent
-        .get(&super::HttpBackend::new(url).url("/runs"))
-        .call()
-        .ok()
-        .filter(|r| r.status().is_success())?;
-    json::<folo_api::RunList>(r.body_mut(), 64 << 20).ok().map(|l| l.runs)
+crate::impl_fns! {
+    /// Runs on the server at `url` right now (1 s budget for window close); `None` on failure.
+    pub fn runs_now(url: &str) -> Option<Vec<Run>> => { let agent: ureq::Agent = ureq::Agent::config_builder() .http_status_as_error(false) .timeout_connect(Some(Duration::from_millis(500))) .timeout_global(Some(Duration::from_secs(1))) .tls_config(super::tls_config()) .build() .into(); let mut r = agent .get(&super::HttpBackend::new(url).url("/runs")) .call() .ok() .filter(|r| r.status().is_success())?; json::<folo_api::RunList>(r.body_mut(), 64 << 20).ok().map(|l| l.runs) };
 }
 
 /// Arguments for starting a local `folo serve` (real store, free port, JSON Lines startup).
 pub const SERVE_ARGS: &[&str] = &["--json", "serve", "--port", "0"];
 
-/// Locate the `folo` binary via `$FOLO_BIN`, next to this executable, or on `PATH`.
-pub fn find_folo() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("FOLO_BIN").map(PathBuf::from).filter(|p| p.is_file()) {
-        return Some(p);
-    }
-    let exe = if cfg!(windows) { "folo.exe" } else { "folo" };
-    if let Some(p) =
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(exe))).filter(|p| p.is_file())
-    {
-        return Some(p);
-    }
-    std::env::var_os("PATH")
-        .and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(exe)).find(|p| p.is_file()))
-}
-
-fn not_found(fobin: Option<&std::ffi::OsStr>) -> String {
-    match fobin.filter(|p| !p.is_empty()) {
-        Some(p) => format!(
-            "FOLO_BIN names {}, which isn't a file, and there's no folo next to FOLO Desktop or on PATH",
-            Path::new(p).display()
-        ),
-        None => "folo was not found next to FOLO Desktop or on PATH (set FOLO_BIN to it)".into(),
-    }
+crate::impl_fns! {
+    /// Locate the `folo` binary via `$FOLO_BIN`, next to this executable, or on `PATH`.
+    pub fn find_folo() -> Option<PathBuf> => { if let Some(p) = std::env::var_os("FOLO_BIN").map(PathBuf::from).filter(|p| p.is_file()) { return Some(p); } let exe = if cfg!(windows) { "folo.exe" } else { "folo" }; if let Some(p) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(exe))).filter(|p| p.is_file()) { return Some(p); } std::env::var_os("PATH") .and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(exe)).find(|p| p.is_file())) };
+    fn not_found(fobin: Option<&std::ffi::OsStr>) -> String => match fobin.filter(|p| !p.is_empty()) { Some(p) => format!( "FOLO_BIN names {}, which isn't a file, and there's no folo next to FOLO Desktop or on PATH", Path::new(p).display() ), None => "folo was not found next to FOLO Desktop or on PATH (set FOLO_BIN to it)".into(), };
 }
 
 /// Whether `url` targets loopback (`localhost`, `127.x.y.z`, `[::1]`).
@@ -139,19 +108,8 @@ fn probe_with_found(url: &str, health: &str, proxy: Option<ureq::Proxy>, found: 
     }
 }
 
-pub(super) fn ask_health<T>(
-    retry_connect: bool,
-    mut call: impl FnMut() -> Result<T, ureq::Error>,
-) -> (Result<T, ureq::Error>, u32) {
-    let answer = call();
-    if retry_connect
-        && answer.as_ref().is_err_and(|e| {
-            matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect) | ureq::Error::ConnectionFailed)
-        })
-    {
-        return (call(), 2);
-    }
-    (answer, 1)
+crate::impl_fns! {
+    pub(super) fn ask_health[T](retry_connect: bool, mut call: impl FnMut() -> Result<T, ureq::Error>,) -> (Result<T, ureq::Error>, u32) => { let answer = call(); if retry_connect && answer.as_ref().is_err_and(|e| { matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect) | ureq::Error::ConnectionFailed) }) { return (call(), 2); } (answer, 1) };
 }
 
 #[derive(Debug)]
@@ -187,44 +145,15 @@ struct PreconnectedTransport {
 }
 
 impl PreconnectedTransport {
-    fn prepare_timeout(
-        stream: &TcpStream,
-        cached: &mut Option<Duration>,
-        timeout: NextTimeout,
-        setter: fn(&TcpStream, Option<Duration>) -> std::io::Result<()>,
-    ) -> Result<Option<Duration>, ureq::Error> {
-        if timeout.after.is_zero() {
-            return Err(ureq::Error::Timeout(timeout.reason));
-        }
-        let limit = timeout.not_zero().map(|d| *d);
-        if limit != *cached {
-            setter(stream, limit)?;
-            *cached = limit;
-        }
-        Ok(limit)
+    crate::impl_fns! {
+        fn prepare_timeout(stream: &TcpStream, cached: &mut Option<Duration>, timeout: NextTimeout, setter: fn(&TcpStream, Option<Duration>) -> std::io::Result<()>,) -> Result<Option<Duration>, ureq::Error> => { if timeout.after.is_zero() { return Err(ureq::Error::Timeout(timeout.reason)); } let limit = timeout.not_zero().map(|d| *d); if limit != *cached { setter(stream, limit)?; *cached = limit; } Ok(limit) };
     }
 }
 
 impl Transport for PreconnectedTransport {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        &mut self.buffers
-    }
-
-    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        let timeout = timeout.for_write();
-        Self::prepare_timeout(
-            self.stream.stream(),
-            &mut self.timeout_write,
-            timeout,
-            TcpStream::set_write_timeout,
-        )?;
-        match self.stream.stream().write_all(&self.buffers.output()[..amount]) {
-            Ok(()) => Ok(()),
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                Err(ureq::Error::Timeout(timeout.reason))
-            }
-            Err(e) => Err(e.into()),
-        }
+    crate::impl_fns! {
+        fn buffers(&mut self) -> &mut dyn Buffers => &mut self.buffers;
+        fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> => { let timeout = timeout.for_write(); Self::prepare_timeout( self.stream.stream(), &mut self.timeout_write, timeout, TcpStream::set_write_timeout, )?; match self.stream.stream().write_all(&self.buffers.output()[..amount]) { Ok(()) => Ok(()), Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => { Err(ureq::Error::Timeout(timeout.reason)) } Err(e) => Err(e.into()), } };
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
@@ -372,16 +301,8 @@ fn serve_command(bin: &Path) -> Command {
     cmd
 }
 
-fn start_failed(bin: &Path, e: &std::io::Error) -> String {
-    let not_a_program = if cfg!(windows) { [193, 216].as_slice() } else { [8].as_slice() };
-    if e.raw_os_error().is_some_and(|c| not_a_program.contains(&c)) {
-        return format!(
-            "{} isn't a program this PC can run: FOLO_BIN should name FOLO's folo{}",
-            bin.display(),
-            if cfg!(windows) { ".exe" } else { "" }
-        );
-    }
-    format!("could not start {}: {e}", bin.display())
+crate::impl_fns! {
+    fn start_failed(bin: &Path, e: &std::io::Error) -> String => { let not_a_program = if cfg!(windows) { [193, 216].as_slice() } else { [8].as_slice() }; if e.raw_os_error().is_some_and(|c| not_a_program.contains(&c)) { return format!( "{} isn't a program this PC can run: FOLO_BIN should name FOLO's folo{}", bin.display(), if cfg!(windows) { ".exe" } else { "" } ); } format!("could not start {}: {e}", bin.display()) };
 }
 
 fn spawn_server_bin(bin: &Path, timeout: Duration) -> Result<Attempt, String> {
@@ -423,24 +344,7 @@ mod tests {
 
     crate::impl_fns! {
         fn health_ok_response() -> Vec<u8> => super::super::tests::ok_json(r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#);
-    }
-
-    fn serve(listener: &TcpListener, answer: &[u8], stop: &AtomicBool) -> usize {
-        listener.set_nonblocking(true).unwrap();
-        let mut asked = 0;
-        while !stop.load(Ordering::SeqCst) {
-            let Ok((mut sock, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            sock.set_nonblocking(false).unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            if sock.read(&mut [0u8; 4096]).unwrap_or(0) > 0 {
-                asked += 1;
-                let _ = sock.write_all(answer);
-            }
-        }
-        asked
+        fn serve(listener: &TcpListener, answer: &[u8], stop: &AtomicBool) -> usize => { listener.set_nonblocking(true).unwrap(); let mut asked = 0; while !stop.load(Ordering::SeqCst) { let Ok((mut sock, _)) = listener.accept() else { std::thread::sleep(Duration::from_millis(5)); continue; }; sock.set_nonblocking(false).unwrap(); sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap(); if sock.read(&mut [0u8; 4096]).unwrap_or(0) > 0 { asked += 1; let _ = sock.write_all(answer); } } asked };
     }
 
     #[test]

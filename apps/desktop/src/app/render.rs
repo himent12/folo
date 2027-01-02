@@ -168,42 +168,10 @@ impl FoloApp {
         self.set_slider(id, ((ev.position.x - b.left()) / b.size.width).clamp(0.0, 1.0), cx);
     }
 
-    fn on_drag_end(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Cx<'_>) {
-        if self.scroll_drag.take().is_some()
-            | self.play_drag.take().is_some()
-            | self.inspector.as_mut().is_some_and(|i| i.drag_from.take().is_some())
-        {
-            cx.notify();
-        }
-        self.step_label_drag(ev.position, false, true, cx);
-        self.finish_slider_drag(cx);
-    }
-
-    pub fn reload_themes(&mut self, cx: &mut Cx<'_>) {
-        if self.themes_loading {
-            return;
-        }
-        let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::custom_folder);
-        self.themes_loading = true;
-        cx.notify();
-        self.spawn_bg(
-            cx,
-            move || Catalog::load(&folder),
-            |this, catalog, cx| {
-                (this.themes, this.themes_loading) = (catalog, false);
-                this.apply_theme(cx);
-            },
-        );
-    }
-
-    pub(crate) fn sync_frame_appearance(&mut self, window: &Window) {
-        if self.frame_mode != Some(self.mode) {
-            self.frame_mode = Some(self.mode);
-            window.set_frame_appearance(Some(match self.mode {
-                Mode::Dark => WindowAppearance::Dark,
-                Mode::Light => WindowAppearance::Light,
-            }));
-        }
+    crate::impl_fns! {
+        fn on_drag_end(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Cx<'_>) => { if self.scroll_drag.take().is_some() | self.play_drag.take().is_some() | self.inspector.as_mut().is_some_and(|i| i.drag_from.take().is_some()) { cx.notify(); } self.step_label_drag(ev.position, false, true, cx); self.finish_slider_drag(cx); };
+        pub fn reload_themes(&mut self, cx: &mut Cx<'_>) => { if self.themes_loading { return; } let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::custom_folder); self.themes_loading = true; cx.notify(); self.spawn_bg( cx, move || Catalog::load(&folder), |this, catalog, cx| { (this.themes, this.themes_loading) = (catalog, false); this.apply_theme(cx); }, ); };
+        pub(crate) fn sync_frame_appearance(&mut self, window: &Window) => if self.frame_mode != Some(self.mode) { self.frame_mode = Some(self.mode); window.set_frame_appearance(Some(match self.mode { Mode::Dark => WindowAppearance::Dark, Mode::Light => WindowAppearance::Light, })); };
     }
 
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool {
@@ -289,36 +257,9 @@ impl FoloApp {
         }
     }
 
-    fn run_if_clear(
-        &mut self,
-        close_palette: bool,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-        f: impl FnOnce(&mut Self, &mut Window, &mut Cx<'_>),
-    ) {
-        if self.modal_open() || (!close_palette && self.palette.is_some()) {
-            return;
-        }
-        if close_palette && self.palette.is_some() {
-            self.close_palette(w, cx);
-        }
-        f(self, w, cx);
-    }
-
-    fn pan_play(&mut self, dx: f32, dy: f32) {
-        self.play_pan.0 += dx;
-        self.play_pan.1 += dy;
-        self.play_drag = None;
-        if let (Some(b), Some(img)) = (self.play_view.get(), self.play_image.as_ref()) {
-            self.play_pan = crate::viz::clamp_pan(
-                b,
-                img.width as f32,
-                img.height as f32,
-                crate::viz::Fit::Contain,
-                self.play_zoom,
-                self.play_pan,
-            );
-        }
+    crate::impl_fns! {
+        fn run_if_clear(&mut self, close_palette: bool, w: &mut Window, cx: &mut Cx<'_>, f: impl FnOnce(&mut Self, &mut Window, &mut Cx<'_>),) => { if self.modal_open() || (!close_palette && self.palette.is_some()) { return; }; if close_palette && self.palette.is_some() { self.close_palette(w, cx); } f(self, w, cx); };
+        fn pan_play(&mut self, dx: f32, dy: f32) => { self.play_pan.0 += dx; self.play_pan.1 += dy; self.play_drag = None; if let (Some(b), Some(img)) = (self.play_view.get(), self.play_image.as_ref()) { self.play_pan = crate::viz::clamp_pan( b, img.width as f32, img.height as f32, crate::viz::Fit::Contain, self.play_zoom, self.play_pan, ); } };
     }
 
     fn handle_root_key_down(&mut self, ev: &folo_ui::KeyDownEvent, w: &mut Window, cx: &mut Cx<'_>) {
@@ -642,31 +583,7 @@ impl Render for FoloApp {
     }
 }
 
-fn strip_bar(
-    id: &'static str,
-    h: f32,
-    icon_path: &'static str,
-    icon_color: Hsla,
-    text_color: Hsla,
-    msg: impl Into<SharedString>,
-) -> folo_ui::Stateful<folo_ui::Div> {
-    div().id(id).flex_none().h(px(h)).px(px(16.)).overflow_hidden().row().gap(px(8.)).pair(
-        icon(icon_path, 14., icon_color),
-        text(ty::SM, text_color).min_w_0().nw().ellipsis().child(msg.into()),
-    )
-}
-
-fn lost_banner(t: &Theme, reached: bool) -> folo_ui::Stateful<folo_ui::Div> {
-    strip_bar(
-        "lost-connection",
-        30.,
-        "icons/refresh-cw.svg",
-        t.warning_solid,
-        t.warning_text,
-        lost_text(reached),
-    )
-    .justify_center()
-    .bg(t.warning_muted)
-    .border_b_1()
-    .border_color(alpha(t.warning_solid, 0.35))
+crate::impl_fns! {
+    fn strip_bar(id: &'static str, h: f32, icon_path: &'static str, icon_color: Hsla, text_color: Hsla, msg: impl Into<SharedString>,) -> folo_ui::Stateful<folo_ui::Div> => div().id(id).flex_none().h(px(h)).px(px(16.)).overflow_hidden().row().gap(px(8.)).pair( icon(icon_path, 14., icon_color), text(ty::SM, text_color).min_w_0().nw().ellipsis().child(msg.into()), );
+    fn lost_banner(t: &Theme, reached: bool) -> folo_ui::Stateful<folo_ui::Div> => strip_bar( "lost-connection", 30., "icons/refresh-cw.svg", t.warning_solid, t.warning_text, lost_text(reached), ) .justify_center() .bg(t.warning_muted) .border_b_1() .border_color(alpha(t.warning_solid, 0.35));
 }

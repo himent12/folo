@@ -36,28 +36,12 @@ pub(super) use kit::{
     hwrap as wrap_row, sm, vstack as col,
 };
 
-/// Use the same operating point for the chart caption and Playground handoff.
-/// A sweep with no correct predictions can report a cutoff of one, tied at zero F1.
-pub(crate) fn recommended_conf(m: &Model, ev: Option<&ModelEval>) -> Option<f32> {
-    if let Some(ev) = ev {
-        if !ev.per_class.iter().any(|c| c.precision > 0. && c.recall > 0.) {
-            return None;
-        }
-        if let Some(conf) = ev.best_f1_conf {
-            return (0.0..=1.0).contains(&conf).then_some(conf);
-        }
-    }
-    detail::run_metrics(m)
-        .and_then(|mm| crate::ui::operating_conf(mm.best_f1_conf, mm.precision, mm.recall))
-        .filter(|c| (0.0..=1.0).contains(c))
-}
-
-/// A calibration must have measured a useful point before we offer it for inference.
-pub(crate) fn useful_calibration(cal: &folo_vision::ThresholdCalibration) -> bool {
-    (0.0..=1.0).contains(&cal.global.best_conf)
-        && (0.0..=1.0).contains(&cal.global.best_f1)
-        && cal.global.best_f1 > 0.
-        && crate::screens::playground::calibrated_classes(cal).next().is_some()
+crate::impl_fns! {
+    /// Use the same operating point for the chart caption and Playground handoff.
+    /// A sweep with no correct predictions can report a cutoff of one, tied at zero F1.
+    pub(crate) fn recommended_conf(m: &Model, ev: Option<&ModelEval>) -> Option<f32> => { if let Some(ev) = ev { if !ev.per_class.iter().any(|c| c.precision > 0. && c.recall > 0.) { return None; }; if let Some(conf) = ev.best_f1_conf { return (0.0..=1.0).contains(&conf).then_some(conf); } } detail::run_metrics(m) .and_then(|mm| crate::ui::operating_conf(mm.best_f1_conf, mm.precision, mm.recall)) .filter(|c| (0.0..=1.0).contains(c)) };
+    /// A calibration must have measured a useful point before we offer it for inference.
+    pub(crate) fn useful_calibration(cal: &folo_vision::ThresholdCalibration) -> bool => (0.0..=1.0).contains(&cal.global.best_conf) && (0.0..=1.0).contains(&cal.global.best_f1) && cal.global.best_f1 > 0. && crate::screens::playground::calibrated_classes(cal).next().is_some();
 }
 
 pub(super) use kit::panel_col;

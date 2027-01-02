@@ -60,24 +60,10 @@ impl ScreenUi<'_, '_, '_, '_> {
         pub fn tabs(&mut self, key: &str, tabs: Vec<crate::controls::Tab>, selected: usize, f: impl IdxFn) -> Div => self.app.tabs(key, tabs, selected, self.w, self.cx, on_index(f));
         /// Two-option boolean segmented control where index 0 means `true`.
         pub fn seg_bool(&mut self, k: &str, opts: [&str; 2], first: bool, f: impl Fn(&mut FoloApp, bool) + 'static) -> S => self.seg(k, &opts, usize::from(!first), move |this, i, _| f(this, i == 0));
-    }
-    /// Segmented control formatted from numeric values plus a shared suffix.
-    pub fn seg_nums(&mut self, k: &str, v: &[u32], suf: &str, i: usize, f: impl IdxFn) -> S {
-        let labels: Vec<String> = v.iter().map(|n| format!("{n}{suf}")).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.seg(k, &refs, i, f)
-    }
-    /// Segmented control backed by a fixed slice of enum variants.
-    pub fn enum_seg<T: Copy + PartialEq + 'static>(
-        &mut self,
-        k: &str,
-        all: &'static [T],
-        labels: &[&str],
-        cur: T,
-        f: impl Fn(&mut FoloApp, T) + 'static,
-    ) -> S {
-        let sel = all.iter().position(|v| *v == cur).unwrap_or(0);
-        self.seg(k, labels, sel, move |this, i, _| f(this, all[i.min(all.len() - 1)]))
+        /// Segmented control formatted from numeric values plus a shared suffix.
+        pub fn seg_nums(&mut self, k: &str, v: &[u32], suf: &str, i: usize, f: impl IdxFn) -> S => { let labels: Vec<String> = v.iter().map(|n| format!("{n}{suf}")).collect(); let refs: Vec<&str> = labels.iter().map(String::as_str).collect(); self.seg(k, &refs, i, f) };
+        /// Segmented control backed by a fixed slice of enum variants.
+        pub fn enum_seg[T: Copy + PartialEq + 'static](&mut self, k: &str, all: &'static [T], labels: &[&str], cur: T, f: impl Fn(&mut FoloApp, T) + 'static,) -> S => { let sel = all.iter().position(|v| *v == cur).unwrap_or(0); self.seg(k, labels, sel, move |this, i, _| f(this, all[i.min(all.len() - 1)])) };
     }
     /// Keep the labels and corresponding values in the same order without temporary vectors.
     pub fn count_seg<T: Copy + PartialEq + 'static, N: Display, const LEN: usize>(
@@ -103,53 +89,12 @@ impl ScreenUi<'_, '_, '_, '_> {
         pub fn compact_select(&mut self, key: &'static str, label: SharedString, options: SelOpts, selected: usize, classes: &[Option<u32>], f: impl IdxFn) -> El => self.app.select_full(key, label, options, selected, &[], classes, true, self.w, self.cx, on_index(f));
         /// Toggle switch with an app-bound click handler.
         pub fn switch(&mut self, k: &'static str, on: bool, f: impl AppFn) -> S => self.app.switch(k, on, self.w, self.cx, act(f));
-    }
-    /// Select dropdown keyed by string IDs, delivering the chosen ID to `on_pick`.
-    pub fn select_id(
-        &mut self,
-        k: &'static str,
-        cur: SharedString,
-        ids: Vec<String>,
-        opts: SelOpts,
-        sel: usize,
-        on_pick: impl Fn(&mut FoloApp, String, &mut Cx<'_>) + 'static,
-    ) -> El {
-        self.select(k, cur, opts, sel, move |this, i, cx| {
-            if let Some(id) = ids.get(i).cloned() {
-                on_pick(this, id, cx);
-            }
-        })
-    }
-    /// Toggle switch that flips a boolean field on `FoloApp`.
-    pub fn toggle_switch(&mut self, k: &'static str, on: bool, field: fn(&mut FoloApp) -> &mut bool) -> S {
-        self.switch(k, on, move |this, _, _| {
-            let v = field(this);
-            *v = !*v;
-        })
-    }
-    /// Item-scoped action button that switches label and disables while `busy`.
-    pub fn item_action_btn(
-        &mut self,
-        prefix: &str,
-        id: &str,
-        labels: (&'static str, &'static str),
-        kind: Btn,
-        ic: &'static str,
-        busy: bool,
-        reason: &'static str,
-        action: fn(&mut FoloApp, String, &mut Context<FoloApp>),
-    ) -> S {
-        let id = id.to_owned();
-        self.opt(
-            &format!("{prefix}-{id}"),
-            if busy { labels.0 } else { labels.1 },
-            kind,
-            ic,
-            busy.then_some(reason),
-            move |app, _, cx| action(app, id.clone(), cx),
-        )
-    }
-    crate::impl_fns! {
+        /// Select dropdown keyed by string IDs, delivering the chosen ID to `on_pick`.
+        pub fn select_id(&mut self, k: &'static str, cur: SharedString, ids: Vec<String>, opts: SelOpts, sel: usize, on_pick: impl Fn(&mut FoloApp, String, &mut Cx<'_>) + 'static,) -> El => self.select(k, cur, opts, sel, move |this, i, cx| { if let Some(id) = ids.get(i).cloned() { on_pick(this, id, cx); } });
+        /// Toggle switch that flips a boolean field on `FoloApp`.
+        pub fn toggle_switch(&mut self, k: &'static str, on: bool, field: fn(&mut FoloApp) -> &mut bool) -> S => self.switch(k, on, move |this, _, _| { let v = field(this); *v = !*v; });
+        /// Item-scoped action button that switches label and disables while `busy`.
+        pub fn item_action_btn(&mut self, prefix: &str, id: &str, labels: (&'static str, &'static str), kind: Btn, ic: &'static str, busy: bool, reason: &'static str, action: fn(&mut FoloApp, String, &mut Context<FoloApp>),) -> S => { let id = id.to_owned(); self.opt( &format!("{prefix}-{id}"), if busy { labels.0 } else { labels.1 }, kind, ic, busy.then_some(reason), move |app, _, cx| action(app, id.clone(), cx), ) };
         /// Filter/toggle chip with optional class color dot and count badge.
         pub fn chip(&mut self, k: &str, l: impl Str, on: bool, dot: Option<u32>, n: Option<u64>, f: impl AppFn) -> S => self.app.chip(k, l, on, dot, n, self.w, self.cx, act(f));
         /// Text-only chip with its selected state supplied by the screen.
@@ -297,34 +242,10 @@ impl ScreenUi<'_, '_, '_, '_> {
 }
 
 impl FoloApp {
-    pub(crate) fn kit<'a, 'w, 'c, 'b>(
-        &'a self,
-        w: &'w Window,
-        cx: &'c mut Cx<'b>,
-    ) -> ScreenUi<'a, 'w, 'c, 'b> {
-        ScreenUi { app: self, w, cx }
-    }
-
-    pub(crate) fn copy_toast(
-        &mut self,
-        text: impl Into<String>,
-        tone: Tone,
-        title: impl Into<SharedString>,
-        body: Option<SharedString>,
-        cx: &mut Cx<'_>,
-    ) {
-        cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(text.into()));
-        self.toast(tone, title, body, cx);
-    }
-
-    pub(crate) fn on_scroll_close_menus(
-        cx: &Cx<'_>,
-    ) -> impl Fn(&folo_ui::ScrollWheelEvent, &mut Window, &mut folo_ui::App) + 'static {
-        cx.listener(|this, _, window, cx| {
-            if window.default_prevented() && this.close_menus() {
-                cx.notify();
-            }
-        })
+    crate::impl_fns! {
+        pub(crate) fn kit['a, 'w, 'c, 'b](&'a self, w: &'w Window, cx: &'c mut Cx<'b>,) -> ScreenUi<'a, 'w, 'c, 'b> => ScreenUi { app: self, w, cx };
+        pub(crate) fn copy_toast(&mut self, text: impl Into<String>, tone: Tone, title: impl Into<SharedString>, body: Option<SharedString>, cx: &mut Cx<'_>,) => { cx.write_to_clipboard(folo_ui::ClipboardItem::new_string(text.into())); self.toast(tone, title, body, cx); };
+        pub(crate) fn on_scroll_close_menus(cx: &Cx<'_>,) -> impl Fn(&folo_ui::ScrollWheelEvent, &mut Window, &mut folo_ui::App) + 'static => cx.listener(|this, _, window, cx| { if window.default_prevented() && this.close_menus() { cx.notify(); } });
     }
 
     /// `TextInput` container that triggers `on_enter` on plain `Enter` (ignoring `Ctrl+Enter`).

@@ -41,20 +41,9 @@ fn srgb_to_oklab(c: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-#[allow(clippy::excessive_precision)]
-fn oklab_to_srgb(c: [f32; 4]) -> [f32; 4] {
-    let (l, m, s) = (
-        c[0] + 0.3963377774 * c[1] + 0.2158037573 * c[2],
-        c[0] - 0.1055613458 * c[1] - 0.0638541728 * c[2],
-        c[0] - 0.0894841775 * c[1] - 1.2914855480 * c[2],
-    );
-    let (l, m, s) = (l * l * l, m * m * m, s * s * s);
-    [
-        linear_to_srgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
-        linear_to_srgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
-        linear_to_srgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s),
-        c[3],
-    ]
+crate::impl_fns! {
+    #[allow(clippy::excessive_precision)]
+    fn oklab_to_srgb(c: [f32; 4]) -> [f32; 4] => { let (l, m, s) = ( c[0] + 0.3963377774 * c[1] + 0.2158037573 * c[2], c[0] - 0.1055613458 * c[1] - 0.0638541728 * c[2], c[0] - 0.0894841775 * c[1] - 1.2914855480 * c[2], ); let (l, m, s) = (l * l * l, m * m * m, s * s * s); [ linear_to_srgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s), linear_to_srgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s), linear_to_srgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), c[3], ] };
 }
 
 /// A background ready to evaluate at the pixel centres of one primitive's `bounds`.
@@ -164,26 +153,8 @@ impl GradientSpan {
         fn index(u: i64) -> usize => ((u.clamp(0, LUT_STEPS as i64 * FRAC) + FRAC / 2) >> 16) as usize;
         #[inline]
         pub(crate) fn at(&self, x: i32, y: i32) -> &Src => &self.lut[Self::index(self.k0 + self.kx * x as i64 + self.ky * y as i64)];
-    }
-
-    pub fn new(p: &Paint, lut: Arc<[Src]>) -> Self {
-        debug_assert_eq!(lut.len(), LUT_STEPS + 1);
-        let scale = LUT_STEPS as f64 * FRAC as f64 / (p.p1 - p.p0) as f64;
-        let finite = |v: f64| if v.is_finite() { v.round() as i64 } else { 0 };
-        Self {
-            lut,
-            kx: finite(p.ax as f64 * scale),
-            ky: finite(p.ay as f64 * scale),
-            k0: finite(((p.ax + p.ay) as f64 * 0.5 + p.a0 as f64 - p.p0 as f64) * scale),
-        }
-    }
-
-    pub fn draw(&self, span: &mut [u32], x0: i32, y: i32) {
-        let mut u = self.k0 + self.kx * x0 as i64 + self.ky * y as i64;
-        for p in span {
-            *p = self.lut[Self::index(u)].over(*p);
-            u += self.kx;
-        }
+        pub fn new(p: &Paint, lut: Arc<[Src]>) -> Self => { debug_assert_eq!(lut.len(), LUT_STEPS + 1); let scale = LUT_STEPS as f64 * FRAC as f64 / (p.p1 - p.p0) as f64; let finite = |v: f64| if v.is_finite() { v.round() as i64 } else { 0 }; Self { lut, kx: finite(p.ax as f64 * scale), ky: finite(p.ay as f64 * scale), k0: finite(((p.ax + p.ay) as f64 * 0.5 + p.a0 as f64 - p.p0 as f64) * scale), } };
+        pub fn draw(&self, span: &mut [u32], x0: i32, y: i32) => { let mut u = self.k0 + self.kx * x0 as i64 + self.ky * y as i64; for p in span { *p = self.lut[Self::index(u)].over(*p); u += self.kx; } };
     }
 }
 
@@ -220,15 +191,8 @@ pub(crate) struct ShadowShape {
 }
 
 impl ShadowShape {
-    pub fn key(&self) -> ShadowKey {
-        let [hx, hy] = self.half;
-        let [r0, r1, r2, r3] = self.radii;
-        let [ox, oy] = self.offset;
-        ShadowKey {
-            bits: [hx, hy, r0, r1, r2, r3, self.blur, ox, oy].map(f32::to_bits),
-            w: self.w,
-            h: self.h,
-        }
+    crate::impl_fns! {
+        pub fn key(&self) -> ShadowKey => { let [hx, hy] = self.half; let [r0, r1, r2, r3] = self.radii; let [ox, oy] = self.offset; ShadowKey { bits: [hx, hy, r0, r1, r2, r3, self.blur, ox, oy].map(f32::to_bits), w: self.w, h: self.h, } };
     }
 
     pub fn render(&self) -> ShadowMask {

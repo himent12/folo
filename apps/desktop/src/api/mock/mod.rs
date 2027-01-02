@@ -107,20 +107,8 @@ crate::impl_fns! {
     fn unreachable_err() -> ApiError => err("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878");
     fn hist_bin(edges: &[f64], value: f64) -> usize => edges.windows(2).position(|w| value >= w[0] && value < w[1]).unwrap_or(edges.len() - 2);
     fn model_hw(id: &str, arch: Arch, sz: u32) -> (u64, f64, u64) => match (id, arch, sz) { ("m_7c12", _, _) => (1_980_992, 3.5, 4_000_000), ("m_31ab", _, _) => (2_630_000, 6.6, 2_700_000), (_, Arch::S, _) => (9_420_000, 21.5, 18_900_000), (_, _, 320) => (2_630_000, 1.7, 5_400_000), _ => (2_630_000, 6.6, 5_400_000) };
-}
-
-/// Scales `(w, h)` down to fit within `thumb` on the longest edge; returns `(w, h, scale)`.
-pub(super) fn thumb_size(mut w: u32, mut h: u32, thumb: Option<u32>) -> (u32, u32, f32) {
-    let mut scale = 1.0f32;
-    if let Some(t) = thumb {
-        let s = t as f32 / w.max(h) as f32;
-        if s < 1.0 {
-            scale = s;
-            w = ((w as f32 * s).round() as u32).max(1);
-            h = ((h as f32 * s).round() as u32).max(1);
-        }
-    }
-    (w, h, scale)
+    /// Scales `(w, h)` down to fit within `thumb` on the longest edge; returns `(w, h, scale)`.
+    pub(super) fn thumb_size(mut w: u32, mut h: u32, thumb: Option<u32>) -> (u32, u32, f32) => { let mut scale = 1.0f32; if let Some(t) = thumb { let s = t as f32 / w.max(h) as f32; if s < 1.0 { scale = s; w = ((w as f32 * s).round() as u32).max(1); h = ((h as f32 * s).round() as u32).max(1); } } (w, h, scale) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,26 +130,13 @@ pub struct Held(Arc<Gate>);
 
 #[cfg(test)]
 impl Held {
-    /// Blocks until the call was made and its answer is waiting.
-    pub fn wait_held(&self) {
-        let stage = self.0.stage.lock().unwrap();
-        let (stage, timeout) = self
-            .0
-            .moved
-            .wait_timeout_while(stage, std::time::Duration::from_secs(10), |s| *s == Stage::Armed)
-            .unwrap();
-        assert!(!timeout.timed_out() || *stage != Stage::Armed, "the held call was never made");
-    }
-
-    /// Whether the call's answer is still waiting.
-    pub fn is_held(&self) -> bool {
-        *self.0.stage.lock().unwrap() == Stage::Held
-    }
-
-    /// Lets the answer go.
-    pub fn release(&self) {
-        *self.0.stage.lock().unwrap() = Stage::Released;
-        self.0.moved.notify_all();
+    crate::impl_fns! {
+        /// Blocks until the call was made and its answer is waiting.
+        pub fn wait_held(&self) => { let stage = self.0.stage.lock().unwrap(); let (stage, timeout) = self .0 .moved .wait_timeout_while(stage, std::time::Duration::from_secs(10), |s| *s == Stage::Armed) .unwrap(); assert!(!timeout.timed_out() || *stage != Stage::Armed, "the held call was never made"); };
+        /// Whether the call's answer is still waiting.
+        pub fn is_held(&self) -> bool => *self.0.stage.lock().unwrap() == Stage::Held;
+        /// Lets the answer go.
+        pub fn release(&self) => { *self.0.stage.lock().unwrap() = Stage::Released; self.0.moved.notify_all(); };
     }
 }
 
@@ -346,17 +321,7 @@ impl RunSpec {
         fn error(mut self, msg: &'static str) -> Self => { self.error = Some(msg); self };
         fn cpu(mut self) -> Self => { self.config.device = "cpu".into(); self };
         fn o2o_amp(mut self) -> Self => { (self.config.head, self.config.amp) = (Head::O2o, true); self };
-    }
-    fn cloud(mut self, offer: &str, max_hours: f32) -> Self {
-        self.config.device = "auto".into();
-        self.config.compute = Some(Compute {
-            connection_id: RUNPOD_CONNECTION.into(),
-            offer_id: offer.into(),
-            max_hours,
-            disk_gb: None,
-            swarm_size: 1,
-        });
-        self
+        fn cloud(mut self, offer: &str, max_hours: f32) -> Self => { self.config.device = "auto".into(); self.config.compute = Some(Compute { connection_id: RUNPOD_CONNECTION.into(), offer_id: offer.into(), max_hours, disk_gb: None, swarm_size: 1, }); self };
     }
 }
 
@@ -608,33 +573,10 @@ impl MockBackend {
         }
     }
 
-    /// A server whose cloud was never used: no connection, no cloud run, no instance.
-    pub fn without_cloud(self) -> Self {
-        self.connections.lock().unwrap().clear();
-        let mut runs = self.runs.lock().unwrap();
-        runs.retain(|f| f.cloud.as_ref().is_none_or(|s| s.released_at().is_some()));
-        for f in runs.iter_mut().filter(|f| f.cloud.is_some()) {
-            f.cloud = None;
-            f.run.config.compute = None;
-            f.run.config.device = "gpu:0".into();
-            f.run.device = GPU_DEVICE.into();
-            f.logs = initial_logs(
-                f,
-                ModelArch::v1(f.run.config.arch),
-                time::parse(&f.run.created).unwrap_or(MOCK_NOW),
-            );
-        }
-        drop(runs);
-        self
-    }
-
-    fn with_active_cloud(self, mut edit: impl FnMut(&mut RunFixture)) -> Self {
-        for f in self.runs.lock().unwrap().iter_mut() {
-            if f.cloud.as_ref().is_some_and(|s| s.elapsed() >= s.train_at() && s.released_at().is_none()) {
-                edit(f);
-            }
-        }
-        self
+    crate::impl_fns! {
+        /// A server whose cloud was never used: no connection, no cloud run, no instance.
+        pub fn without_cloud(self) -> Self => { self.connections.lock().unwrap().clear(); let mut runs = self.runs.lock().unwrap(); runs.retain(|f| f.cloud.as_ref().is_none_or(|s| s.released_at().is_some())); for f in runs.iter_mut().filter(|f| f.cloud.is_some()) { f.cloud = None; f.run.config.compute = None; f.run.config.device = "gpu:0".into(); f.run.device = GPU_DEVICE.into(); f.logs = initial_logs( f, ModelArch::v1(f.run.config.arch), time::parse(&f.run.created).unwrap_or(MOCK_NOW), ); } drop(runs); self };
+        fn with_active_cloud(self, mut edit: impl FnMut(&mut RunFixture)) -> Self => { for f in self.runs.lock().unwrap().iter_mut() { if f.cloud.as_ref().is_some_and(|s| s.elapsed() >= s.train_at() && s.released_at().is_none()) { edit(f); } } self };
     }
 
     /// The RunPod key revoked, and a training cloud run stopped ten minutes ago with an unconfirmed termination.
@@ -652,29 +594,10 @@ impl MockBackend {
         })
     }
 
-    /// The training cloud run's worker silent for three minutes.
-    pub fn cloud_silent(self) -> Self {
-        self.with_active_cloud(|f| {
-            let sim = f.cloud.as_mut().unwrap();
-            sim.silent_since = Some(sim.elapsed() - 180.);
-        })
-    }
-
-    fn hold_point(&self, call: &str) {
-        let gate = {
-            let mut holds = self.faults.holds.lock().unwrap();
-            let Some(at) = holds.iter().position(|(c, _)| *c == call) else { return };
-            holds.remove(at).1
-        };
-        let mut stage = gate.stage.lock().unwrap();
-        if *stage == Stage::Armed {
-            *stage = Stage::Held;
-            gate.moved.notify_all();
-        }
-        let _released = gate.moved.wait_while(stage, |s| *s == Stage::Held).unwrap();
-    }
-
     crate::impl_fns! {
+        /// The training cloud run's worker silent for three minutes.
+        pub fn cloud_silent(self) -> Self => self.with_active_cloud(|f| { let sim = f.cloud.as_mut().unwrap(); sim.silent_since = Some(sim.elapsed() - 180.); });
+        fn hold_point(&self, call: &str) => { let gate = { let mut holds = self.faults.holds.lock().unwrap(); let Some(at) = holds.iter().position(|(c, _)| *c == call) else { return }; holds.remove(at).1 }; let mut stage = gate.stage.lock().unwrap(); if *stage == Stage::Armed { *stage = Stage::Held; gate.moved.notify_all(); } let _released = gate.moved.wait_while(stage, |s| *s == Stage::Held).unwrap(); };
         fn check(&self) -> ApiResult<()> => if self.fail { Err(unreachable_err().with_hint("Start it with `folo serve`, or choose Built-in demo in Settings.")) } else { Ok(()) };
         fn take_fault(flag: &AtomicBool) -> ApiResult<()> => if flag.swap(false, Ordering::SeqCst) { Err(unreachable_err()) } else { Ok(()) };
         fn fixture(&self, id: &str) -> ApiResult<&DatasetFixture> => self.datasets.iter().find(|d| d.ds.id == id && !self.is_removed(id)).ok_or_else(|| err("dataset_not_found", format!("No dataset with id {id}")));
@@ -682,27 +605,8 @@ impl MockBackend {
         fn pixels_check(&self) -> ApiResult<()> => if self.faults.fail_pixels.load(Ordering::SeqCst) { Err(err("bad_response", "folo serve's answer was cut off")) } else { Ok(()) };
         fn is_removed(&self, id: &str) -> bool => self.faults.removed.lock().unwrap().contains(id);
         fn sim_now(&self) -> i64 => if self.frozen { MOCK_NOW } else { MOCK_NOW + self.started.elapsed().as_secs() as i64 };
-    }
-
-    fn list_or_empty<T>(&self, hold: &str, f: impl FnOnce() -> Vec<T>) -> ApiResult<Vec<T>> {
-        self.check()?;
-        if self.empty {
-            return Ok(Vec::new());
-        }
-        let list = f();
-        self.hold_point(hold);
-        Ok(list)
-    }
-
-    fn current_step(f: &RunFixture) -> u64 {
-        let total = f.run.epochs as u64 * f.run.steps_per_epoch;
-        if let Some(sim) = &f.cloud {
-            return sim.steps().min(total);
-        }
-        match f.live {
-            Some((base, at)) => (base + (at.elapsed().as_secs_f64() / STEP_DT) as u64).min(total),
-            None => f.step.min(total),
-        }
+        fn list_or_empty[T](&self, hold: &str, f: impl FnOnce() -> Vec<T>) -> ApiResult<Vec<T>> => { self.check()?; if self.empty { return Ok(Vec::new()); } let list = f(); self.hold_point(hold); Ok(list) };
+        fn current_step(f: &RunFixture) -> u64 => { let total = f.run.epochs as u64 * f.run.steps_per_epoch; if let Some(sim) = &f.cloud { return sim.steps().min(total); } match f.live { Some((base, at)) => (base + (at.elapsed().as_secs_f64() / STEP_DT) as u64).min(total), None => f.step.min(total), } };
     }
 
     fn snapshot(f: &RunFixture) -> Run {
@@ -727,14 +631,8 @@ impl MockBackend {
         run
     }
 
-    fn val_images(&self, dataset_id: &str) -> Vec<(u32, &ImageInfo)> {
-        let Ok(f) = self.fixture(dataset_id) else { return Vec::new() };
-        f.images
-            .iter()
-            .enumerate()
-            .filter(|(_, im)| im.split == Split::Val && !im.boxes.is_empty())
-            .map(|(i, im)| (i as u32, im))
-            .collect()
+    crate::impl_fns! {
+        fn val_images(&self, dataset_id: &str) -> Vec<(u32, &ImageInfo)> => { let Ok(f) = self.fixture(dataset_id) else { return Vec::new() }; f.images .iter() .enumerate() .filter(|(_, im)| im.split == Split::Val && !im.boxes.is_empty()) .map(|(i, im)| (i as u32, im)) .collect() };
     }
 }
 
@@ -762,35 +660,9 @@ impl MockBackend {
         pub fn break_dataset(&self, id: &str, code: &str, message: &str) => { self.faults.broken.lock().unwrap().insert(id.into(), (code.into(), message.into())); };
         pub fn mend_dataset(&self, id: &str) => { self.faults.broken.lock().unwrap().remove(id); };
         pub fn restore(&self, id: &str) => { self.faults.removed.lock().unwrap().remove(id); };
-    }
-    /// Override or clear the mock's canonical architecture for a model (and its linked run).
-    pub fn with_model_arch(self, id: &str, arch: Option<&str>) -> Self {
-        let run_id = self.models.iter().find(|m| m.id == id).and_then(|m| m.run_id.clone());
-        let (mut models, mut runs) = (self.model_archs.lock().unwrap(), self.run_archs.lock().unwrap());
-        let set = |map: &mut HashMap<String, String>, k: &str| {
-            if let Some(a) = arch {
-                map.insert(k.into(), a.into());
-            } else {
-                map.remove(k);
-            }
-        };
-        set(&mut models, id);
-        if let Some(rid) = run_id {
-            set(&mut runs, &rid);
-        }
-        drop((models, runs));
-        self
-    }
-    pub fn with_more_val_images(mut self, id: &str, n: usize) -> Self {
-        let f = self.dataset_mut(id);
-        let (last, start) = (f.images.last().cloned().expect("an image"), f.images.len());
-        f.images.extend((0..n).map(|i| ImageInfo {
-            id: format!("img_{}", start + i + 1),
-            split: Split::Val,
-            ..last.clone()
-        }));
-        f.ds.splits.val += n as u64;
-        self
+        /// Override or clear the mock's canonical architecture for a model (and its linked run).
+        pub fn with_model_arch(self, id: &str, arch: Option<&str>) -> Self => { let run_id = self.models.iter().find(|m| m.id == id).and_then(|m| m.run_id.clone()); let (mut models, mut runs) = (self.model_archs.lock().unwrap(), self.run_archs.lock().unwrap()); let set = |map: &mut HashMap<String, String>, k: &str| { if let Some(a) = arch { map.insert(k.into(), a.into()); } else { map.remove(k); } }; set(&mut models, id); if let Some(rid) = run_id { set(&mut runs, &rid); } drop((models, runs)); self };
+        pub fn with_more_val_images(mut self, id: &str, n: usize) -> Self => { let f = self.dataset_mut(id); let (last, start) = (f.images.last().cloned().expect("an image"), f.images.len()); f.images.extend((0..n).map(|i| ImageInfo { id: format!("img_{}", start + i + 1), split: Split::Val, ..last.clone() })); f.ds.splits.val += n as u64; self };
     }
     pub fn with_paged_splits(mut self, id: &str, train: usize, val: usize) -> Self {
         let f = self.dataset_mut(id);
@@ -810,12 +682,7 @@ impl MockBackend {
         f.ds.splits = Splits { train: train as u64, val: val as u64, test: 0 };
         self
     }
-    pub fn set_dataset_revision(&self, id: &str, rev: Option<&str>) {
-        let mut map = self.faults.revisions.lock().unwrap();
-        if let Some(r) = rev {
-            map.insert(id.into(), r.into());
-        } else {
-            map.remove(id);
-        }
+    crate::impl_fns! {
+        pub fn set_dataset_revision(&self, id: &str, rev: Option<&str>) => { let mut map = self.faults.revisions.lock().unwrap(); if let Some(r) = rev { map.insert(id.into(), r.into()); } else { map.remove(id); } };
     }
 }

@@ -9,13 +9,8 @@ use super::{has_cmd_mods, tip};
 use crate::app::focus_ring;
 use crate::theme::{radius, size as tsize, theme, ty};
 
-pub(super) fn resolve_disabled(
-    n: usize,
-    disabled: &[Option<SharedString>],
-) -> (Vec<Option<SharedString>>, Vec<usize>) {
-    let off: Vec<Option<SharedString>> = (0..n).map(|i| disabled.get(i).cloned().flatten()).collect();
-    let usable: Vec<usize> = (0..n).filter(|&i| off[i].is_none()).collect();
-    (off, usable)
+crate::impl_fns! {
+    pub(super) fn resolve_disabled(n: usize, disabled: &[Option<SharedString>],) -> (Vec<Option<SharedString>>, Vec<usize>) => { let off: Vec<Option<SharedString>> = (0..n).map(|i| disabled.get(i).cloned().flatten()).collect(); let usable: Vec<usize> = (0..n).filter(|&i| off[i].is_none()).collect(); (off, usable) };
 }
 
 #[derive(Default)]
@@ -87,18 +82,8 @@ impl SelectTypeahead {
     }
 }
 
-fn menu_box(trigger: (f32, f32), viewport_w: f32) -> (f32, f32) {
-    let trig_w = (trigger.1 - trigger.0).max(0.);
-    let w = if viewport_w > 16. { trig_w.max(MENU_MIN_W).min(viewport_w - 16.) } else { trig_w };
-    let max_left = (viewport_w - 8. - w).max(8.);
-    let raw_left = if trigger.0 + w <= viewport_w - 8. {
-        trigger.0
-    } else if trigger.1 - w >= 8. {
-        trigger.1 - w
-    } else {
-        max_left
-    };
-    (w, raw_left.clamp(8., max_left) - trigger.0)
+crate::impl_fns! {
+    fn menu_box(trigger: (f32, f32), viewport_w: f32) -> (f32, f32) => { let trig_w = (trigger.1 - trigger.0).max(0.); let w = if viewport_w > 16. { trig_w.max(MENU_MIN_W).min(viewport_w - 16.) } else { trig_w }; let max_left = (viewport_w - 8. - w).max(8.); let raw_left = if trigger.0 + w <= viewport_w - 8. { trigger.0 } else if trigger.1 - w >= 8. { trigger.1 - w } else { max_left }; (w, raw_left.clamp(8., max_left) - trigger.0) };
 }
 
 pub type OnSelect = std::rc::Rc<dyn Fn(&mut FoloApp, usize, &mut Window, &mut Context<FoloApp>)>;
@@ -111,48 +96,9 @@ impl FoloApp {
         pub(crate) fn menu_trigger_visible(&self) -> bool => self.menu_trigger.get().is_some() && !self.menu_trigger_clipped_out();
         #[allow(clippy::too_many_arguments)]
         pub fn select(&self, key: &'static str, current: SharedString, options: Vec<(SharedString, Option<SharedString>)>, selected: usize, w: &Window, cx: &mut Cx<'_>, on_select: OnSelect) -> El => self.select_full(key, current, options, selected, &[], &[], false, w, cx, on_select);
-    }
-    pub(crate) fn close_menus(&mut self) -> bool {
-        let was_open = self.menu_open.is_some() || self.export_open;
-        if was_open {
-            self.menu_open = None;
-            self.menu_trigger.set(None);
-            self.menu_typeahead.clear();
-            self.menu_typeahead.reset_scroll_anchor();
-            self.export_open = false;
-        }
-        was_open
-    }
-
-    fn set_select_menu(&mut self, open: Option<&'static str>, initial_hl: usize) {
-        self.menu_open = open;
-        self.menu_trigger.set(None);
-        self.menu_typeahead.reset_scroll_anchor();
-        if open.is_some() {
-            self.export_open = false;
-        }
-        self.menu_hl = initial_hl;
-        self.menu_typeahead.clear();
-        self.menu_scroll.scroll_to_item(initial_hl);
-    }
-
-    pub(crate) fn menu_scroll_handle(&self) -> Option<folo_ui::ScrollHandle> {
-        if self.new_run.is_some()
-            || self.register.is_some()
-            || self.synth.is_some()
-            || self.cloud.connect.is_some()
-        {
-            Some(self.dialog_scroll.clone())
-        } else if self.modal_open()
-            || (matches!(self.route, crate::app::Route::Dataset(_))
-                && self.ds_tab == crate::app::DsTab::Images)
-        {
-            None
-        } else if self.route == crate::app::Route::Playground {
-            Some(self.play_side_scroll.clone())
-        } else {
-            Some(self.page_scroll.clone())
-        }
+        pub(crate) fn close_menus(&mut self) -> bool => { let was_open = self.menu_open.is_some() || self.export_open; if was_open { self.menu_open = None; self.menu_trigger.set(None); self.menu_typeahead.clear(); self.menu_typeahead.reset_scroll_anchor(); self.export_open = false; } was_open };
+        fn set_select_menu(&mut self, open: Option<&'static str>, initial_hl: usize) => { self.menu_open = open; self.menu_trigger.set(None); self.menu_typeahead.reset_scroll_anchor(); if open.is_some() { self.export_open = false; } self.menu_hl = initial_hl; self.menu_typeahead.clear(); self.menu_scroll.scroll_to_item(initial_hl); };
+        pub(crate) fn menu_scroll_handle(&self) -> Option<folo_ui::ScrollHandle> => if self.new_run.is_some() || self.register.is_some() || self.synth.is_some() || self.cloud.connect.is_some() { Some(self.dialog_scroll.clone()) } else if self.modal_open() || (matches!(self.route, crate::app::Route::Dataset(_)) && self.ds_tab == crate::app::DsTab::Images) { None } else if self.route == crate::app::Route::Playground { Some(self.play_side_scroll.clone()) } else { Some(self.page_scroll.clone()) };
     }
 
     /// Reveal the trigger before anchoring an open select or model export menu to it.
@@ -194,20 +140,10 @@ impl FoloApp {
         (up, if up { above } else { below }.min(288.))
     }
 
-    /// Advance through enabled choices without wrapping. A disabled current row can sit
-    /// between choices, so arrows use its neighbours and pages use the insertion position.
-    pub(crate) fn menu_step(usable: &[usize], i: usize, delta: isize) -> usize {
-        if usable.is_empty() {
-            return i;
-        }
-        let last = usable.len() - 1;
-        let pos = match usable.binary_search(&i) {
-            Ok(p) => p,
-            Err(p) if delta == 1 => return usable.get(p).copied().unwrap_or(i),
-            Err(p) if delta == -1 => return p.checked_sub(1).map_or(i, |j| usable[j]),
-            Err(p) => p.min(last),
-        };
-        usable[pos.saturating_add_signed(delta).min(last)]
+    crate::impl_fns! {
+        /// Advance through enabled choices without wrapping. A disabled current row can sit
+        /// between choices, so arrows use its neighbours and pages use the insertion position.
+        pub(crate) fn menu_step(usable: &[usize], i: usize, delta: isize) -> usize => { if usable.is_empty() { return i; } let last = usable.len() - 1; let pos = match usable.binary_search(&i) { Ok(p) => p, Err(p) if delta == 1 => return usable.get(p).copied().unwrap_or(i), Err(p) if delta == -1 => return p.checked_sub(1).map_or(i, |j| usable[j]), Err(p) => p.min(last), }; usable[pos.saturating_add_signed(delta).min(last)] };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -457,7 +393,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_narrow_select_opens_a_wider_menu_toward_the_room() {
+    fn menu_box_placement_and_typeahead_matching() {
         assert_eq!(
             (menu_box((1000., 1220.), 1280.), menu_box((600., 820.), 1280.), menu_box((900., 1240.), 1280.)),
             ((300., -80.), (300., 0.), (340., 0.))
@@ -468,12 +404,8 @@ mod tests {
             let (w, off) = menu_box((l, r), 260.);
             assert_eq!((w, l + off, l + off + w), (244., 8., 252.));
         }
-    }
 
-    #[test]
-    fn typeahead_matches_prefix_cycles_repeats_skips_disabled_and_expires() {
-        let labels: Vec<SharedString> =
-            ["Alpha", "Beta", "Bison", "Bravo", "Gamma"].into_iter().map(Into::into).collect();
+        let labels: Vec<SharedString> = ["Alpha", "Beta", "Bison", "Bravo", "Gamma"].map(Into::into).into();
         let disabled = [false, false, true, false, false];
         let (mut ta, t0) = (SelectTypeahead::default(), Instant::now());
         for (ch, ms, cur, want, reset) in [
@@ -493,7 +425,7 @@ mod tests {
                 want
             );
         }
-        let a_labels: Vec<SharedString> = ["Aardvark", "Alpaca", "Ant"].into_iter().map(Into::into).collect();
+        let a_labels: Vec<SharedString> = ["Aardvark", "Alpaca", "Ant"].map(Into::into).into();
         ta.clear();
         for (ms, cur, want) in [(0, 0, Some(1)), (100, 1, Some(2)), (200, 2, Some(0))] {
             assert_eq!(

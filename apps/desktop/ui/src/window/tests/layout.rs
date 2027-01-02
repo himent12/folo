@@ -202,11 +202,8 @@ fn recomputed_bounds_block_remeasure_truncated_text_and_flex_none() {
 
 struct Rng(u64);
 impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
+    crate::impl_fns! {
+        fn below(&mut self, n: u64) -> u64 => { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 % n };
     }
 }
 
@@ -304,11 +301,8 @@ fn build_rand(n: &RandNode, ix: &mut usize) -> AnyElement {
     }
 }
 
-fn rand_win(model: Rc<RefCell<(RandNode, f32)>>) -> Win {
-    Win::open(260., 200., 1.5, move |_, _| {
-        let (node, width) = &*model.borrow();
-        div().w(px(*width)).flex().flex_col().child(build_rand(node, &mut 0))
-    })
+crate::impl_fns! {
+    fn rand_win(model: Rc<RefCell<(RandNode, f32)>>) -> Win => Win::open(260., 200., 1.5, move |_, _| { let (node, width) = &*model.borrow(); div().w(px(*width)).flex().flex_col().child(build_rand(node, &mut 0)) });
 }
 
 #[test]
@@ -616,24 +610,22 @@ fn lazy_caches_and_intrusive_duplicate_sig_matching() {
     let reused_fb = w.frame().clone();
     let mut fresh = Win::open(320., 240., 1.5, render(Rc::new(Cell::new(Some(37)))));
     assert!(fresh.frame() == &reused_fb);
-    // Only the diverged root + changed item should need Taffy caches (far fewer than all 129 nodes).
     let caches = w.tree(LayoutTree::allocated_caches);
     assert!(caches < 16, "expected lazy cache allocation on partial reuse, got {caches}");
-}
 
-#[test]
-fn default_style_none_and_some_default_cross_reuse() {
+    // Swapping Empty (`None` default style) with default-styled `div()` (`Some(LayoutStyle::DEFAULT)`)
+    // produces identical signatures and cross-reuses with zero fresh layout work.
     let flip = Rc::new(Cell::new(false));
     let flip_for_view = flip.clone();
     let mut w = Win::open(160., 80., 1.0, move |_: &mut Window, _: &mut Context<TestView>| {
         let swapped = flip_for_view.get();
-        let a: AnyElement = if swapped { div().into_any_element() } else { Empty.into_any_element() };
-        let b: AnyElement = if swapped { Empty.into_any_element() } else { div().into_any_element() };
+        let (a, b): (AnyElement, AnyElement) = if swapped {
+            (div().into_any_element(), Empty.into_any_element())
+        } else {
+            (Empty.into_any_element(), div().into_any_element())
+        };
         div().size_full().flex().child(a).child(b)
     });
-
-    // Swapping Empty (`None` default style) with default-styled `div()` (`Some(LayoutStyle::DEFAULT)`)
-    // must produce identical signatures and cross-reuse with zero fresh layout work.
     for next in [true, false] {
         flip.set(next);
         w.refresh_frame();

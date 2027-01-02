@@ -49,14 +49,8 @@ struct GraphemeCursor<'a> {
 }
 
 impl<'a> GraphemeCursor<'a> {
-    fn new(text: &'a str) -> Self {
-        if text.is_ascii() {
-            return Self { text, iter: None, cur_start: 0, next_start: None, starts: None };
-        }
-        let mut iter = text.grapheme_indices(true);
-        let cur_start = iter.next().map_or(0, |(i, _)| i);
-        let next_start = iter.next().map(|(i, _)| i);
-        Self { text, iter: Some(iter), cur_start, next_start, starts: None }
+    crate::impl_fns! {
+        fn new(text: &'a str) -> Self => { if text.is_ascii() { return Self { text, iter: None, cur_start: 0, next_start: None, starts: None }; } let mut iter = text.grapheme_indices(true); let cur_start = iter.next().map_or(0, |(i, _)| i); let next_start = iter.next().map(|(i, _)| i); Self { text, iter: Some(iter), cur_start, next_start, starts: None } };
     }
 
     fn cluster_start(&mut self, byte_ix: usize) -> usize {
@@ -147,19 +141,9 @@ impl LineLayout {
         None
     }
 
-    /// The index of the character at `x` (`None` at or past the line's width).
-    pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
-        if x >= self.width {
-            return None;
-        }
-        for run in self.runs.iter().rev() {
-            for glyph in run.glyphs.iter().rev() {
-                if glyph.position.x <= x {
-                    return Some(glyph.index);
-                }
-            }
-        }
-        Some(0)
+    crate::impl_fns! {
+        /// The index of the character at `x` (`None` at or past the line's width).
+        pub fn index_for_x(&self, x: Pixels) -> Option<usize> => { if x >= self.width { return None; } for run in self.runs.iter().rev() { for glyph in run.glyphs.iter().rev() { if glyph.position.x <= x { return Some(glyph.index); } } } Some(0) };
     }
 
     /// The character boundary closest to `x` (e.g. to keep the column on up / down arrow keys).
@@ -271,21 +255,10 @@ impl LineLayout {
             .unwrap_or(self.width)
     }
 
-    /// The font of the glyph at `index`.
-    /// Handles visual-order RTL runs by picking the glyph with the smallest `glyph.index >= index`.
-    pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
-        let mut best: Option<(usize, FontId)> = None;
-        for run in &self.runs {
-            for glyph in &run.glyphs {
-                if glyph.index == index {
-                    return Some(run.font_id);
-                }
-                if glyph.index > index && best.is_none_or(|(best_ix, _)| glyph.index < best_ix) {
-                    best = Some((glyph.index, run.font_id));
-                }
-            }
-        }
-        best.map(|(_, font_id)| font_id)
+    crate::impl_fns! {
+        /// The font of the glyph at `index`.
+        /// Handles visual-order RTL runs by picking the glyph with the smallest `glyph.index >= index`.
+        pub fn font_id_for_index(&self, index: usize) -> Option<FontId> => { let mut best: Option<(usize, FontId)> = None; for run in &self.runs { for glyph in &run.glyphs { if glyph.index == index { return Some(run.font_id); }; if glyph.index > index && best.is_none_or(|(best_ix, _)| glyph.index < best_ix) { best = Some((glyph.index, run.font_id)); } } } best.map(|(_, font_id)| font_id) };
     }
 
     /// Where the line wraps at `wrap_width` (GPUI's rules, kept grapheme-cluster-safe), at most `max_lines` lines.
@@ -495,21 +468,9 @@ pub struct ShapedLine {
 impl_shaped_line_common!(ShapedLine, LineLayout, |l| l.len);
 
 impl ShapedLine {
-    /// Overrides the length (to render text a as text b, e.g. invisibles).
-    pub fn with_len(mut self, len: usize) -> Self {
-        let l = self.layout.as_ref();
-        self.layout = Arc::new(LineLayout {
-            font_size: l.font_size,
-            width: l.width,
-            ascent: l.ascent,
-            descent: l.descent,
-            runs: l.runs.clone(),
-            len,
-        });
-        self
-    }
-
     crate::impl_fns! {
+        /// Overrides the length (to render text a as text b, e.g. invisibles).
+        pub fn with_len(mut self, len: usize) -> Self => { let l = self.layout.as_ref(); self.layout = Arc::new(LineLayout { font_size: l.font_size, width: l.width, ascent: l.ascent, descent: l.descent, runs: l.runs.clone(), len, }); self };
         /// Paints the line's glyphs and decorations, left-aligned, with its top-left at `origin`.
         pub fn paint_with(&self, origin: Point<Pixels>, line_height: Pixels, text_system: &TextSystem, content_mask: Bounds<Pixels>, painter: &mut dyn GlyphPainter) -> Result<()> => paint_line(origin, &self.layout, line_height, TextAlign::default(), None, &self.decoration_runs, &[], text_system, content_mask, painter);
         /// Paints the line's background colours (GPUI's `ShapedLine::paint_background`).

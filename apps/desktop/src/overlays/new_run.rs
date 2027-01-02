@@ -308,59 +308,56 @@ impl FoloApp {
         }
         let name_box =
             self.dialog_input_box(&t, name_input, 32., 10., ty::BASE.size, false, window, cx).any();
-        let ds_ids: Vec<String> = datasets.iter().map(|d| d.id.clone()).collect();
-        let ds_select = self.kit(window, cx).select(
-            "nr-dataset",
-            match &ds {
-                Some(d) => SharedString::from(d.name.clone()),
+        let (ds_select, arch_fam_seg, scale_seg) = {
+            let mut ui = self.kit(window, cx);
+            let ds_ids: Vec<String> = datasets.iter().map(|d| d.id.clone()).collect();
+            let ds_opts = datasets
+                .iter()
+                .map(|d| (d.name.clone().into(), Some(counted(d.splits.total(), "image", "images").into())))
+                .collect();
+            let ds_lbl = match &ds {
+                Some(d) => d.name.clone().into(),
                 None if ds_gone => "Pick a dataset".into(),
                 None => "No datasets".into(),
-            },
-            datasets
-                .iter()
-                .map(|d| {
-                    (
-                        SharedString::from(d.name.clone()),
-                        Some(SharedString::from(counted(d.splits.total(), "image", "images"))),
-                    )
-                })
-                .collect(),
-            ds_i.unwrap_or(datasets.len()),
-            move |this, i, cx| {
-                if let Some(f) = this.new_run.as_mut()
-                    && let Some(id) = ds_ids.get(i)
-                {
-                    f.dataset = id.clone();
-                    this.resuggest_run_name(cx);
-                    this.nr_recheck_dataset(cx);
-                }
-            },
-        );
-        let folo2_supported = self.store.system.ready().is_none() || self.store.supports_folo2();
+            };
+            let folo2_supported = self.store.system.ready().is_none() || self.store.supports_folo2();
+            let fam_off =
+                [None, (!folo2_supported).then(|| "Connected server does not advertise folo2_arch".into())];
+            (
+                ui.select_id(
+                    "nr-dataset",
+                    ds_lbl,
+                    ds_ids,
+                    ds_opts,
+                    ds_i.unwrap_or(datasets.len()),
+                    |this, id, cx| {
+                        if let Some(f) = this.new_run.as_mut() {
+                            f.dataset = id;
+                            this.resuggest_run_name(cx);
+                            this.nr_recheck_dataset(cx);
+                        }
+                    },
+                ),
+                ui.seg_fill(
+                    "nr-arch-fam",
+                    &["FOLO v1", "FOLO v2"],
+                    usize::from(arch_family.is_v2()),
+                    &fam_off,
+                    |this, i, cx| {
+                        this.nr_set_arch_family(
+                            if i == 1 {
+                                crate::arch::ArchFamily::Folo2
+                            } else {
+                                crate::arch::ArchFamily::Folo
+                            },
+                            cx,
+                        );
+                    },
+                ),
+                ui.seg_fill("nr-arch", &["n", "s", "m", "l", "x"], arch, &[], FoloApp::nr_set_arch),
+            )
+        };
         let (arch_probe_pending, folo2_blocked) = (self.nr_arch_probe_pending(), self.nr_folo2_blocked());
-        let fam_off = [
-            None,
-            (!folo2_supported).then(|| SharedString::from("Connected server does not advertise folo2_arch")),
-        ];
-        let arch_fam_seg = self.kit(window, cx).seg_fill(
-            "nr-arch-fam",
-            &["FOLO v1", "FOLO v2"],
-            usize::from(arch_family.is_v2()),
-            &fam_off,
-            |this, i, cx| {
-                this.nr_set_arch_family(
-                    if i == 1 { crate::arch::ArchFamily::Folo2 } else { crate::arch::ArchFamily::Folo },
-                    cx,
-                );
-            },
-        );
-        let scale_seg = self.kit(window, cx).seg_fill(
-            "nr-arch",
-            &["n", "s", "m", "l", "x"],
-            arch,
-            &[],
-            FoloApp::nr_set_arch,
-        );
         let (err_txt, hint_txt) =
             (|msg: SharedString| sm(t.danger_text, msg), |msg: SharedString| sm(t.text_tertiary, msg));
         let arch_seg = vstack(6.)
@@ -606,11 +603,7 @@ impl FoloApp {
                 {
                     let hdr =
                         hstack(8.).id("nr-adv").py(px(4.)).rule_t(&t).pt(px(14.)).cursor_pointer().trio(
-                            icon(
-                                if adv_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                                14.,
-                                t.text_secondary,
-                            ),
+                            icon(chevron_icon(adv_open), 14., t.text_secondary),
                             text(ty::MD, t.text_primary).semi().child("Advanced"),
                             sm(t.text_tertiary, adv_summary).min_w_0().ellipsis(),
                         );

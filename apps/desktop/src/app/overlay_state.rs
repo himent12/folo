@@ -291,31 +291,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn play_det_sig(&self, idx: usize) -> Option<DetSig> {
-        let pred = self.play_pred.ready()?;
-        let b = *crate::screens::playground::filter_detections_with_per_class(
-            &pred.boxes,
-            self.play_conf,
-            &self.play_thresholds.per_class,
-            self.play_effective_class(),
-        )
-        .get(idx)?;
-        Some(DetSig {
-            class: b.class,
-            name: b.name.clone(),
-            score_bits: b.score.to_bits(),
-            coords_bits: [b.x1.to_bits(), b.y1.to_bits(), b.x2.to_bits(), b.y2.to_bits()],
-        })
-    }
-
-    fn focus_mounted_or_root(&mut self, handle: Option<FocusHandle>, window: &mut Window) {
-        if let Some(fh) = handle.filter(|fh| window.is_focus_mounted(fh)) {
-            window.focus(&fh);
-            self.verify_focus = Some(fh);
-        } else {
-            self.verify_focus = None;
-            window.focus(&self.root_focus);
-        }
+    crate::impl_fns! {
+        fn play_det_sig(&self, idx: usize) -> Option<DetSig> => { let pred = self.play_pred.ready()?; let b = *crate::screens::playground::filter_detections_with_per_class( &pred.boxes, self.play_conf, &self.play_thresholds.per_class, self.play_effective_class(), ) .get(idx)?; Some(DetSig { class: b.class, name: b.name.clone(), score_bits: b.score.to_bits(), coords_bits: [b.x1.to_bits(), b.y1.to_bits(), b.x2.to_bits(), b.y2.to_bits()], }) };
+        fn focus_mounted_or_root(&mut self, handle: Option<FocusHandle>, window: &mut Window) => if let Some(fh) = handle.filter(|fh| window.is_focus_mounted(fh)) { window.focus(&fh); self.verify_focus = Some(fh); } else { self.verify_focus = None; window.focus(&self.root_focus); };
     }
 
     pub fn remember_focus(&mut self, window: &Window, cx: &App) {
@@ -336,22 +314,9 @@ impl FoloApp {
         });
     }
 
-    pub fn restore_focus(&mut self, window: &mut Window) {
-        self.close_menus();
-        let target = self.overlay_return.take().and_then(|ret| {
-            let shifted = ret.det_row.as_ref().is_some_and(|(idx, saved)| self.play_det_sig(*idx) != *saved);
-            (ret.route == self.route && !shifted).then_some(ret.handle)
-        });
-        self.focus_mounted_or_root(target, window);
-    }
-
-    pub fn open_inspector(&mut self, dataset: String, index: usize, w: &mut Window, cx: &mut Cx<'_>) {
-        self.ds_scroll_anchor = None;
-        self.close_menus();
-        self.inspector = Some(Inspector::new(dataset, index));
-        self.inspector_return = w.focused(cx);
-        w.focus(&self.inspector_focus);
-        cx.notify();
+    crate::impl_fns! {
+        pub fn restore_focus(&mut self, window: &mut Window) => { self.close_menus(); let target = self.overlay_return.take().and_then(|ret| { let shifted = ret.det_row.as_ref().is_some_and(|(idx, saved)| self.play_det_sig(*idx) != *saved); (ret.route == self.route && !shifted).then_some(ret.handle) }); self.focus_mounted_or_root(target, window); };
+        pub fn open_inspector(&mut self, dataset: String, index: usize, w: &mut Window, cx: &mut Cx<'_>) => { self.ds_scroll_anchor = None; self.close_menus(); self.inspector = Some(Inspector::new(dataset, index)); self.inspector_return = w.focused(cx); w.focus(&self.inspector_focus); cx.notify(); };
     }
 
     pub fn open_sample(
@@ -458,14 +423,8 @@ mod tests {
     use crate::app::{FoloApp, Route};
     use crate::theme::Mode;
 
-    fn complete_running(this: &mut FoloApp) {
-        this.store
-            .runs
-            .ready_mut()
-            .unwrap()
-            .iter_mut()
-            .filter(|r| r.status == RunStatus::Running)
-            .for_each(|r| r.status = RunStatus::Completed);
+    crate::impl_fns! {
+        fn complete_running(this: &mut FoloApp) => { this.store .runs .ready_mut() .unwrap() .iter_mut() .filter(|r| r.status == RunStatus::Running) .for_each(|r| r.status = RunStatus::Completed); };
     }
 
     #[test]

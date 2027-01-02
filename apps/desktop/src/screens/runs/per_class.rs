@@ -30,18 +30,8 @@ pub(super) enum PerClass {
     Rows(u32, Vec<ClassRow>),
 }
 
-pub(super) fn per_class_state(load: Option<&Load<RunData>>) -> PerClass {
-    match load {
-        Some(Load::Ready(d)) => match d.metrics().epochs.last() {
-            None => PerClass::NoEval,
-            Some(last) => match class_rows(&d.metrics().epochs) {
-                rows if rows.is_empty() => PerClass::NoMetrics(last.epoch),
-                rows => PerClass::Rows(last.epoch, rows),
-            },
-        },
-        Some(Load::Failed(e)) => PerClass::Failed(e.message.clone()),
-        _ => PerClass::Loading,
-    }
+crate::impl_fns! {
+    pub(super) fn per_class_state(load: Option<&Load<RunData>>) -> PerClass => match load { Some(Load::Ready(d)) => match d.metrics().epochs.last() { None => PerClass::NoEval, Some(last) => match class_rows(&d.metrics().epochs) { rows if rows.is_empty() => PerClass::NoMetrics(last.epoch), rows => PerClass::Rows(last.epoch, rows), }, }, Some(Load::Failed(e)) => PerClass::Failed(e.message.clone()), _ => PerClass::Loading, };
 }
 
 const AP_W: f32 = 64.;

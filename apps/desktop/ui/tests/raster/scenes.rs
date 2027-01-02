@@ -19,15 +19,7 @@ folo_ui::impl_fns! {
     pub fn fresh_render(s: &Scene, w: u32, h: u32, threads: usize, blend: GlyphBlend) -> Framebuffer => { let mut fb = Framebuffer::new(w, h); fb.fill(0x00de_adbe); Renderer::with_threads(threads).render(s, blend, &mut fb); fb };
     pub fn alpha_mask(w: i32, h: i32, fill: u8) -> Mask => Mask::Alpha(Arc::new(AlphaMask::new(dsize(w, h), vec![fill; (w * h) as usize])));
     fn color(rng: &mut Rng) -> Hsla => hsla(rng.range(0., 1.), rng.range(0., 1.), rng.range(0., 1.), rng.pick(&[1., 1., 0.6, 0.25, 0.05]));
-}
-
-pub fn image(rng: &mut Rng, w: u32, h: u32, alpha: bool) -> Arc<RenderImage> {
-    let mut buf = ::image::RgbaImage::new(w, h);
-    for p in buf.pixels_mut() {
-        let a = if alpha && rng.one_in(3) { rng.int(0, 256) as u8 } else { 255 };
-        *p = ::image::Rgba([rng.int(0, 256) as u8, rng.int(0, 256) as u8, rng.int(0, 256) as u8, a]);
-    }
-    Arc::new(RenderImage::new(vec![::image::Frame::new(buf)]))
+    pub fn image(rng: &mut Rng, w: u32, h: u32, alpha: bool) -> Arc<RenderImage> => { let mut buf = ::image::RgbaImage::new(w, h); for p in buf.pixels_mut() { let a = if alpha && rng.one_in(3) { rng.int(0, 256) as u8 } else { 255 }; *p = ::image::Rgba([rng.int(0, 256) as u8, rng.int(0, 256) as u8, rng.int(0, 256) as u8, a]); } Arc::new(RenderImage::new(vec![::image::Frame::new(buf)])) };
 }
 
 pub struct Assets {
@@ -73,31 +65,9 @@ impl Assets {
     }
 }
 
-fn background(rng: &mut Rng) -> Background {
-    match rng.int(0, 10) {
-        0 => linear_gradient(
-            rng.range(0., 360.),
-            linear_color_stop(color(rng), rng.range(0., 0.4)),
-            linear_color_stop(color(rng), rng.range(0.6, 1.)),
-        ),
-        1 => linear_gradient(
-            rng.range(0., 360.),
-            linear_color_stop(color(rng), 0.),
-            linear_color_stop(color(rng), 1.),
-        )
-        .color_space(ColorSpace::Oklab),
-        2 => pattern_slash(color(rng), rng.range(1., 4.), rng.range(1., 6.)),
-        _ => color(rng).into(),
-    }
-}
-
-fn clip(rng: &mut Rng, w: f32, h: f32) -> Bounds<ScaledPixels> {
-    if rng.one_in(3) {
-        let (x, y) = (rng.range(-20., w * 0.6), rng.range(-20., h * 0.6));
-        rect(x, y, rng.range(10., w), rng.range(10., h))
-    } else {
-        rect(0., 0., w, h)
-    }
+folo_ui::impl_fns! {
+    fn background(rng: &mut Rng) -> Background => match rng.int(0, 10) { 0 => linear_gradient( rng.range(0., 360.), linear_color_stop(color(rng), rng.range(0., 0.4)), linear_color_stop(color(rng), rng.range(0.6, 1.)), ), 1 => linear_gradient( rng.range(0., 360.), linear_color_stop(color(rng), 0.), linear_color_stop(color(rng), 1.), ) .color_space(ColorSpace::Oklab), 2 => pattern_slash(color(rng), rng.range(1., 4.), rng.range(1., 6.)), _ => color(rng).into(), };
+    fn clip(rng: &mut Rng, w: f32, h: f32) -> Bounds<ScaledPixels> => if rng.one_in(3) { let (x, y) = (rng.range(-20., w * 0.6), rng.range(-20., h * 0.6)); rect(x, y, rng.range(10., w), rng.range(10., h)) } else { rect(0., 0., w, h) };
 }
 
 pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
@@ -215,13 +185,8 @@ pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
     }
 }
 
-pub fn scene(rng: &mut Rng, a: &Assets, n: usize, w: f32, h: f32) -> Scene {
-    let mut s = Scene::new();
-    if rng.one_in(2) {
-        s.push_quad(plain_quad(rect(0., 0., w, h), rect(0., 0., w, h), hsla(0.6, 0.1, 0.1, 1.)));
-    }
-    (0..n).for_each(|_| s.push(primitive(rng, a, w, h)));
-    s
+folo_ui::impl_fns! {
+    pub fn scene(rng: &mut Rng, a: &Assets, n: usize, w: f32, h: f32) -> Scene => { let mut s = Scene::new(); if rng.one_in(2) { s.push_quad(plain_quad(rect(0., 0., w, h), rect(0., 0., w, h), hsla(0.6, 0.1, 0.1, 1.))); } (0..n).for_each(|_| s.push(primitive(rng, a, w, h))); s };
 }
 
 pub fn mutate(rng: &mut Rng, a: &Assets, s: &Scene, w: f32, h: f32) -> Scene {

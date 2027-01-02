@@ -15,19 +15,8 @@ pub(crate) const MAX_SCRATCH_WORDS: usize = 16_384;
 const SLOT: usize = std::mem::size_of::<(u64, Entry)>() + 1;
 const ARC_HEADER: usize = std::mem::size_of::<usize>() * 2;
 
-fn table_bytes(n: usize) -> usize {
-    if n == 0 {
-        return 0;
-    }
-    let slots = match n {
-        0..4 => 4,
-        4..8 => 8,
-        _ => (n * 8 / 7).next_power_of_two(),
-    };
-    slots * SLOT + 16
-}
-
 crate::impl_fns! {
+    fn table_bytes(n: usize) -> usize => { if n == 0 { return 0; } let slots = match n { 0..4 => 4, 4..8 => 8, _ => (n * 8 / 7).next_power_of_two(), }; slots * SLOT + 16 };
     fn entry_bytes(key_words: usize, points: usize) -> usize => key_words * std::mem::size_of::<u32>() + ARC_HEADER + points * std::mem::size_of::<Point<Pixels>>();
     fn scaled_bytes(points: usize) -> usize => ARC_HEADER + std::mem::size_of::<PathData>() + points * std::mem::size_of::<Point<ScaledPixels>>();
     fn build_scaled(path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> => Arc::new(PathData::from_triangles(path.triangles.iter().map(|p| p.scale(scale_factor)).collect()));
@@ -75,32 +64,8 @@ thread_local! {
 impl PathCache {
     crate::impl_fns! {
         fn bytes(&self) -> usize => self.heap + table_bytes(self.entries.capacity());
-    }
-
-    fn get(&mut self, key: &[u32]) -> Option<BuiltPath<Pixels>> {
-        self.clock += 1;
-        let entry = self.entries.get_mut(&hash(key)).filter(|e| *e.key == *key)?;
-        entry.last_used = self.clock;
-        self.hits += 1;
-        Some(entry.path.clone())
-    }
-
-    fn insert_slice(&mut self, key: &[u32], path: &mut BuiltPath<Pixels>) {
-        let bytes = entry_bytes(key.len(), path.triangles.len());
-        if bytes + SLOT > MAX_ENTRY {
-            return;
-        }
-        self.clock += 1;
-        let h = hash(key);
-        path.cache_hash = Some(h);
-        let entry = Entry { key: Box::from(key), path: path.clone(), scaled: None, last_used: self.clock };
-        if let Some(old) = self.entries.insert(h, entry) {
-            self.heap -= old.bytes();
-        }
-        self.heap += bytes;
-        if self.bytes() > BUDGET {
-            self.evict();
-        }
+        fn get(&mut self, key: &[u32]) -> Option<BuiltPath<Pixels>> => { self.clock += 1; let entry = self.entries.get_mut(&hash(key)).filter(|e| *e.key == *key)?; entry.last_used = self.clock; self.hits += 1; Some(entry.path.clone()) };
+        fn insert_slice(&mut self, key: &[u32], path: &mut BuiltPath<Pixels>) => { let bytes = entry_bytes(key.len(), path.triangles.len()); if bytes + SLOT > MAX_ENTRY { return; } self.clock += 1; let h = hash(key); path.cache_hash = Some(h); let entry = Entry { key: Box::from(key), path: path.clone(), scaled: None, last_used: self.clock }; if let Some(old) = self.entries.insert(h, entry) { self.heap -= old.bytes(); } self.heap += bytes; if self.bytes() > BUDGET { self.evict(); } };
     }
 
     fn scaled_path_data(&mut self, path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> {
@@ -134,39 +99,16 @@ impl PathCache {
         data
     }
 
-    /// Drops oldest entries until heap + 1.25x table headroom fits in [`LOW_WATER`], then shrinks the table.
-    fn evict(&mut self) {
-        self.evictions += 1;
-        let mut by_age: Vec<(u64, u64)> = self.entries.iter().map(|(&h, e)| (e.last_used, h)).collect();
-        by_age.sort_unstable();
-        let mut left = self.entries.len();
-        for (_, h) in by_age {
-            if self.heap + table_bytes(left + left / 4 + 1) <= LOW_WATER {
-                break;
-            }
-            if let Some(old) = self.entries.remove(&h) {
-                self.heap -= old.bytes();
-                left -= 1;
-            }
-        }
-        self.entries.shrink_to_fit();
+    crate::impl_fns! {
+        /// Drops oldest entries until heap + 1.25x table headroom fits in [`LOW_WATER`], then shrinks the table.
+        fn evict(&mut self) => { self.evictions += 1; let mut by_age: Vec<(u64, u64)> = self.entries.iter().map(|(&h, e)| (e.last_used, h)).collect(); by_age.sort_unstable(); let mut left = self.entries.len(); for (_, h) in by_age { if self.heap + table_bytes(left + left / 4 + 1) <= LOW_WATER { break; }; if let Some(old) = self.entries.remove(&h) { self.heap -= old.bytes(); left -= 1; } } self.entries.shrink_to_fit(); };
     }
 }
 
 struct ScratchGuard(Vec<u32>);
 impl Drop for ScratchGuard {
-    fn drop(&mut self) {
-        if self.0.capacity() > MAX_SCRATCH_WORDS {
-            self.0 = Vec::new();
-            return;
-        }
-        let _ = CACHE.try_with(|c| {
-            if let Ok(mut state) = c.try_borrow_mut()
-                && self.0.capacity() > state.key_scratch.capacity()
-            {
-                state.key_scratch = std::mem::take(&mut self.0);
-            }
-        });
+    crate::impl_fns! {
+        fn drop(&mut self) => { if self.0.capacity() > MAX_SCRATCH_WORDS { self.0 = Vec::new(); return; } let _ = CACHE.try_with(|c| { if let Ok(mut state) = c.try_borrow_mut() && self.0.capacity() > state.key_scratch.capacity() { state.key_scratch = std::mem::take(&mut self.0); } }); };
     }
 }
 
@@ -200,14 +142,8 @@ pub(crate) mod counting {
         static PEAK: Cell<isize> = const { Cell::new(0) };
     }
 
-    fn add(bytes: isize) {
-        let _ = LIVE.try_with(|live| {
-            live.set(live.get() + bytes);
-            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
-        });
-    }
-
     crate::impl_fns! {
+        fn add(bytes: isize) => { let _ = LIVE.try_with(|live| { live.set(live.get() + bytes); let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get()))); }); };
         pub fn live() -> isize => LIVE.with(Cell::get);
         pub fn peak() -> isize => PEAK.with(Cell::get);
         pub fn reset_peak() => PEAK.with(|peak| peak.set(live()));
@@ -249,38 +185,13 @@ mod tests {
     use super::*;
     use crate::{PathBuilder, point, px};
 
-    fn chart_line(n: usize, wiggle: f32, width: f32, dashed: bool) -> PathBuilder {
-        let mut b = PathBuilder::stroke(px(width));
-        if dashed {
-            b = b.dash_array(&[px(4.), px(3.)]);
-        }
-        b.move_to(point(px(0.), px(50.)));
-        for i in 1..n {
-            let x = i as f32 * 3.;
-            b.line_to(point(px(x), px(50. + (x * 0.37).sin() * 20. + wiggle)));
-        }
-        b
-    }
-
     crate::impl_fns! {
+        fn chart_line(n: usize, wiggle: f32, width: f32, dashed: bool) -> PathBuilder => { let mut b = PathBuilder::stroke(px(width)); if dashed { b = b.dash_array(&[px(4.), px(3.)]); } b.move_to(point(px(0.), px(50.))); for i in 1..n { let x = i as f32 * 3.; b.line_to(point(px(x), px(50. + (x * 0.37).sin() * 20. + wiggle))); } b };
         fn triangles(i: u32, n: usize) -> BuiltPath<Pixels> => BuiltPath::new(vec![point(px(i as f32), px(0.)); 3 * n], Default::default());
         fn measure_peak(f: impl FnOnce()) -> usize => { let before = counting::live(); counting::reset_peak(); f(); (counting::peak() - before) as usize };
         fn assert_alloc_matches(c: &PathCache, base: isize, ctx: &str) => { let held = (counting::live() - base) as usize; assert!(held <= c.bytes() && c.bytes() <= BUDGET && c.bytes() - held <= 64, "{held}/{} ({ctx})", c.bytes()); };
         fn assert_heap(c: &PathCache) => assert_eq!(c.heap, c.entries.values().map(Entry::bytes).sum::<usize>());
-    }
-
-    fn fill_near_budget(c: &mut PathCache, margin: usize, tris: usize) -> Vec<BuiltPath<Pixels>> {
-        let mut kept = Vec::new();
-        for i in 0u32.. {
-            if c.bytes() + margin >= BUDGET {
-                break;
-            }
-            let mut path = triangles(i, tris);
-            c.insert_slice(&[i], &mut path);
-            kept.push(path);
-        }
-        assert_eq!(c.evictions, 0);
-        kept
+        fn fill_near_budget(c: &mut PathCache, margin: usize, tris: usize) -> Vec<BuiltPath<Pixels>> => { let mut kept = Vec::new(); for i in 0u32.. { if c.bytes() + margin >= BUDGET { break; } let mut path = triangles(i, tris); c.insert_slice(&[i], &mut path); kept.push(path); } assert_eq!(c.evictions, 0); kept };
     }
 
     #[test]

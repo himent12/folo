@@ -20,28 +20,13 @@ pub enum Corner {
 }
 
 impl Corner {
-    /// Returns the directly opposite corner.
-    #[must_use]
-    pub fn opposite_corner(self) -> Self {
-        match self {
-            Corner::TopLeft => Corner::BottomRight,
-            Corner::TopRight => Corner::BottomLeft,
-            Corner::BottomLeft => Corner::TopRight,
-            Corner::BottomRight => Corner::TopLeft,
-        }
-    }
-
-    /// Returns the corner across from this corner, moving along the specified axis.
-    #[must_use]
-    pub fn other_side_corner_along(self, axis: Axis) -> Self {
-        match (axis, self) {
-            (Axis::Vertical, Corner::TopLeft) | (Axis::Horizontal, Corner::BottomRight) => Corner::BottomLeft,
-            (Axis::Vertical, Corner::TopRight) | (Axis::Horizontal, Corner::BottomLeft) => {
-                Corner::BottomRight
-            }
-            (Axis::Vertical, Corner::BottomLeft) | (Axis::Horizontal, Corner::TopRight) => Corner::TopLeft,
-            (Axis::Vertical, Corner::BottomRight) | (Axis::Horizontal, Corner::TopLeft) => Corner::TopRight,
-        }
+    crate::impl_fns! {
+        /// Returns the directly opposite corner.
+        #[must_use]
+        pub fn opposite_corner(self) -> Self => match self { Corner::TopLeft => Corner::BottomRight, Corner::TopRight => Corner::BottomLeft, Corner::BottomLeft => Corner::TopRight, Corner::BottomRight => Corner::TopLeft, };
+        /// Returns the corner across from this corner, moving along the specified axis.
+        #[must_use]
+        pub fn other_side_corner_along(self, axis: Axis) -> Self => match (axis, self) { (Axis::Vertical, Corner::TopLeft) | (Axis::Horizontal, Corner::BottomRight) => Corner::BottomLeft, (Axis::Vertical, Corner::TopRight) | (Axis::Horizontal, Corner::BottomLeft) => { Corner::BottomRight } (Axis::Vertical, Corner::BottomLeft) | (Axis::Horizontal, Corner::TopRight) => Corner::TopLeft, (Axis::Vertical, Corner::BottomRight) | (Axis::Horizontal, Corner::TopLeft) => Corner::TopRight, };
     }
 }
 

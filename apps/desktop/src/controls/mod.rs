@@ -29,31 +29,13 @@ crate::impl_fns! {
 pub struct Tip(pub SharedString, pub Option<SharedString>);
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut folo_ui::Context<Self>) -> impl IntoElement {
-        let t = theme(cx);
-        div().pad(4.).child(
-            div()
-                .row()
-                .gap(px(8.))
-                .pad_xy(8., 5.)
-                .overlay_box(&t, radius::MD)
-                .shadow(t.shadow_md())
-                .child(text(ty::SM, t.text_primary).max_w(px(280.)).child(self.0.clone()))
-                .child_some(self.1.clone(), |k| text(ty::SM, t.text_tertiary).child(k)),
-        )
+    crate::impl_fns! {
+        fn render(&mut self, _: &mut Window, cx: &mut folo_ui::Context<Self>) -> impl IntoElement => { let t = theme(cx); div().pad(4.).child( div() .row() .gap(px(8.)) .pad_xy(8., 5.) .overlay_box(&t, radius::MD) .shadow(t.shadow_md()) .child(text(ty::SM, t.text_primary).max_w(px(280.)).child(self.0.clone())) .child_some(self.1.clone(), |k| text(ty::SM, t.text_tertiary).child(k)), ) };
     }
 }
 
-pub fn focus_tip(t: &Theme, text_: impl Into<SharedString>, below: f32) -> Div {
-    div().absolute().top(px(below + 6.)).left_0().w(px(320.)).child(overlay_popover(
-        3,
-        div()
-            .pad_xy(8., 4.)
-            .overlay_box(t, radius::SM)
-            .shadow(t.shadow_lg())
-            .max_w(px(320.))
-            .child(text(ty::SM, t.text_secondary).wrap().child(text_.into())),
-    ))
+crate::impl_fns! {
+    pub fn focus_tip(t: &Theme, text_: impl Into<SharedString>, below: f32) -> Div => div().absolute().top(px(below + 6.)).left_0().w(px(320.)).child(overlay_popover( 3, div() .pad_xy(8., 4.) .overlay_box(t, radius::SM) .shadow(t.shadow_lg()) .max_w(px(320.)) .child(text(ty::SM, t.text_secondary).wrap().child(text_.into())), ));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -136,28 +118,9 @@ impl FoloApp {
     crate::impl_fns! {
         /// Make `el` focusable and activatable by click, Enter and Space.
         pub fn bind(&self, el: Stateful<Div>, key: &str, radius_px: f32, w: &Window, cx: &mut Cx<'_>, action: Action) -> S => { let t = theme(cx); self.bind_ring(el, key, radius_px, t.focus, w, cx, action) };
-    }
-
-    /// [`Self::bind`] plus a hover tooltip and matching keyboard focus tip.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn bind_with_tip(
-        &self,
-        el: Stateful<Div>,
-        key: &str,
-        radius_px: f32,
-        tip_text: &'static str,
-        below: f32,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        action: Action,
-    ) -> S {
-        let t = theme(cx);
-        let ring = self.ring(&self.fh(key.to_string(), cx), w);
-        let el = el
-            .accessible(tip_text, AccessibleRole::Button)
-            .tooltip(tip(tip_text, None))
-            .child_if(ring, || focus_tip(&t, tip_text, below));
-        self.bind(el, key, radius_px, w, cx, action)
+        /// [`Self::bind`] plus a hover tooltip and matching keyboard focus tip.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn bind_with_tip(&self, el: Stateful<Div>, key: &str, radius_px: f32, tip_text: &'static str, below: f32, w: &Window, cx: &mut Cx<'_>, action: Action,) -> S => { let t = theme(cx); let ring = self.ring(&self.fh(key.to_string(), cx), w); let el = el .accessible(tip_text, AccessibleRole::Button) .tooltip(tip(tip_text, None)) .child_if(ring, || focus_tip(&t, tip_text, below)); self.bind(el, key, radius_px, w, cx, action) };
     }
 
     /// [`Self::bind`] with a custom focus ring colour.
@@ -227,28 +190,9 @@ impl FoloApp {
         self.bind(el, key, radius::SM, w, cx, std::rc::Rc::new(|_, _, _| {})).any()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn disclose(
-        &self,
-        el: Stateful<Div>,
-        key: &str,
-        full: impl Into<SharedString>,
-        long: bool,
-        below: f32,
-        tab_stop: bool,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> S {
-        if !long {
-            return el;
-        }
-        let (t, full, fh) = (theme(cx), full.into(), self.fh(key.to_string(), cx));
-        let ring = self.ring(&fh, w);
-        el.relative()
-            .tooltip(tip(full.clone(), None))
-            .when(tab_stop, |d| d.track_focus(&fh))
-            .child_if(ring && tab_stop, || focus_ring(&t, radius::SM))
-            .child_if(ring, || focus_tip(&t, full, below))
+    crate::impl_fns! {
+        #[allow(clippy::too_many_arguments)]
+        pub fn disclose(&self, el: Stateful<Div>, key: &str, full: impl Into<SharedString>, long: bool, below: f32, tab_stop: bool, w: &Window, cx: &mut Cx<'_>,) -> S => { if !long { return el; } let (t, full, fh) = (theme(cx), full.into(), self.fh(key.to_string(), cx)); let ring = self.ring(&fh, w); el.relative() .tooltip(tip(full.clone(), None)) .when(tab_stop, |d| d.track_focus(&fh)) .child_if(ring && tab_stop, || focus_ring(&t, radius::SM)) .child_if(ring, || focus_tip(&t, full, below)) };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -302,27 +246,8 @@ impl FoloApp {
             .when(ring, |d| d.pair(focus_ring(&t, radius::MD), focus_tip(&t, reason, tsize::CONTROL_MD)))
     }
 
-    pub fn icon_button(
-        &self,
-        key: &str,
-        icon_path: &'static str,
-        tooltip: &'static str,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        action: Action,
-    ) -> S {
-        let t = theme(cx);
-        let el = div()
-            .id(key.to_string())
-            .size(px(tsize::CONTROL_MD))
-            .center()
-            .flex_none()
-            .rad(radius::MD)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.bg_hover))
-            .active(move |s| s.bg(t.bg_active))
-            .child(icon(icon_path, 16., t.text_secondary));
-        self.bind_with_tip(el, key, radius::MD, tooltip, tsize::CONTROL_MD, w, cx, action)
+    crate::impl_fns! {
+        pub fn icon_button(&self, key: &str, icon_path: &'static str, tooltip: &'static str, w: &Window, cx: &mut Cx<'_>, action: Action,) -> S => { let t = theme(cx); let el = div() .id(key.to_string()) .size(px(tsize::CONTROL_MD)) .center() .flex_none() .rad(radius::MD) .cursor_pointer() .hover(move |s| s.bg(t.bg_hover)) .active(move |s| s.bg(t.bg_active)) .child(icon(icon_path, 16., t.text_secondary)); self.bind_with_tip(el, key, radius::MD, tooltip, tsize::CONTROL_MD, w, cx, action) };
     }
 
     pub fn zoom_readout(&self, key: &str, zoom: f32, w: &Window, cx: &mut Cx<'_>, action: Action) -> S {
@@ -461,12 +386,7 @@ impl FoloApp {
         )
     }
 
-    pub fn switch_disabled(&self, key: &str, cx: &mut Cx<'_>) -> S {
-        let t = theme(cx);
-        switch_box(format!("{key}-disabled")).child(
-            switch_track().bg(t.bg_inset).border_col(t.line_default).child(
-                div().absolute().top(px(1.)).left(px(1.)).size(px(14.)).rounded_full().bg(t.text_tertiary),
-            ),
-        )
+    crate::impl_fns! {
+        pub fn switch_disabled(&self, key: &str, cx: &mut Cx<'_>) -> S => { let t = theme(cx); switch_box(format!("{key}-disabled")).child( switch_track().bg(t.bg_inset).border_col(t.line_default).child( div().absolute().top(px(1.)).left(px(1.)).size(px(14.)).rounded_full().bg(t.text_tertiary), ), ) };
     }
 }

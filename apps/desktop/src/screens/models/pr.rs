@@ -20,33 +20,12 @@ crate::impl_fns! {
     /// A curve without its zero tail: evaluators pad it with precision 0 up to recall 1, which no
     /// detector reached.
     pub(super) fn trim_tail(mut pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> => { let end = pts.iter().rposition(|p| p.1 > 0.).map_or(0, |i| i + 1); pts.truncate(end); pts };
-}
-
-/// The mean precision-recall curve over every class: at each recall step of the shared grid, the
-/// classes' mean precision (as Studio computes it from `/eval`).
-pub(super) fn mean_curve(pr: &[PrCurve]) -> Vec<(f32, f32)> {
-    let Some(first) = pr.first() else { return Vec::new() };
-    let n = pr.len() as f32;
-    let pts = first
-        .recall
-        .iter()
-        .enumerate()
-        .map(|(i, &x)| (x, pr.iter().map(|c| c.precision.get(i).copied().unwrap_or(0.)).sum::<f32>() / n))
-        .collect();
-    trim_tail(pts)
-}
-
-/// The operating points on the chart as (recall, precision, class; None for the whole model): each
-/// lit class's from this evaluation, else the whole model's from its run's stored metrics.
-pub(super) fn operating_dots(m: &Model, ev: &ModelEval, lit: &[u32]) -> Vec<(f32, f32, Option<u32>)> {
-    let whole =
-        super::detail::run_metrics(m).filter(|_| lit.is_empty()).map(|mm| (mm.recall, mm.precision, None));
-    let classes = ev
-        .per_class
-        .iter()
-        .filter(|c| lit.contains(&c.class))
-        .map(|c| (c.recall, c.precision, Some(c.class)));
-    whole.into_iter().chain(classes).collect()
+    /// The mean precision-recall curve over every class: at each recall step of the shared grid, the
+    /// classes' mean precision (as Studio computes it from `/eval`).
+    pub(super) fn mean_curve(pr: &[PrCurve]) -> Vec<(f32, f32)> => { let Some(first) = pr.first() else { return Vec::new() }; let n = pr.len() as f32; let pts = first .recall .iter() .enumerate() .map(|(i, &x)| (x, pr.iter().map(|c| c.precision.get(i).copied().unwrap_or(0.)).sum::<f32>() / n)) .collect(); trim_tail(pts) };
+    /// The operating points on the chart as (recall, precision, class; None for the whole model): each
+    /// lit class's from this evaluation, else the whole model's from its run's stored metrics.
+    pub(super) fn operating_dots(m: &Model, ev: &ModelEval, lit: &[u32]) -> Vec<(f32, f32, Option<u32>)> => { let whole = super::detail::run_metrics(m).filter(|_| lit.is_empty()).map(|mm| (mm.recall, mm.precision, None)); let classes = ev .per_class .iter() .filter(|c| lit.contains(&c.class)) .map(|c| (c.recall, c.precision, Some(c.class))); whole.into_iter().chain(classes).collect() };
 }
 
 // Describe the same values as the plotted legend without publishing private class names.

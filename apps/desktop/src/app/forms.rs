@@ -73,67 +73,19 @@ pub enum ParsedDevice {
     Unknown(String),
 }
 
-/// Parses a device string (`auto`/`""`, `cpu`, `gpu`/`cuda`, `gpu:<n>`/`cuda:<n>`).
-pub fn parse_device(raw: &str) -> ParsedDevice {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" | "" => ParsedDevice::Preset(0),
-        "gpu" | "cuda" => ParsedDevice::Preset(1),
-        "cpu" => ParsedDevice::Preset(2),
-        other => match other
-            .strip_prefix("gpu:")
-            .or_else(|| other.strip_prefix("cuda:"))
-            .and_then(|n| n.parse::<usize>().ok())
-        {
-            Some(0) => ParsedDevice::Preset(1),
-            Some(i) => ParsedDevice::Gpu(i),
-            None => ParsedDevice::Unknown(raw.trim().to_string()),
-        },
-    }
-}
-
-/// GPU adapter index for a device string (`"gpu"`, `"cuda"`, `"gpu:1"`, `"CUDA:0"`).
-pub fn gpu_index(device: &str) -> Option<usize> {
-    match parse_device(device) {
-        ParsedDevice::Preset(1) => Some(0),
-        ParsedDevice::Gpu(i) => Some(i),
-        _ => None,
-    }
-}
-
-/// Human-readable label for a device string (`"auto"` -> `"Auto"`, `"gpu:1"` -> `"GPU 1"`).
-pub fn device_label(device: &str) -> String {
-    match parse_device(device) {
-        ParsedDevice::Preset(0) => "Auto".into(),
-        ParsedDevice::Preset(1) => "GPU 0".into(),
-        ParsedDevice::Preset(2) => "CPU".into(),
-        ParsedDevice::Preset(_) => device.to_string(),
-        ParsedDevice::Gpu(i) => format!("GPU {i}"),
-        ParsedDevice::Unknown(s) => s,
-    }
-}
-
-/// Strips surrounding whitespace and at most one leading `+`, returning `None` if empty or `++`.
-pub(crate) fn trim_optional_plus(s: &str) -> Option<&str> {
-    let t = s.trim();
-    let t = t.strip_prefix('+').unwrap_or(t);
-    (!t.is_empty() && !t.starts_with('+')).then_some(t)
-}
-
-/// Parses an unsigned integer in `min..=max` (plain or grouped by thousands via `,`, `_`, ` `).
-pub(crate) fn parse_grouped_u64(s: &str, min: u64, max: u64) -> Option<u64> {
-    let groups: Vec<&str> = trim_optional_plus(s)?.split([',', '_', ' ']).collect();
-    if let [head, rest @ ..] = groups.as_slice()
-        && !rest.is_empty()
-        && !((1..=3).contains(&head.len()) && rest.iter().all(|g| g.len() == 3))
-    {
-        return None;
-    }
-    groups.concat().parse::<u64>().ok().filter(|v| (min..=max).contains(v))
-}
-
-/// Parses a synthetic image count in `1..=100_000` (plain or grouped by thousands via `,`, `_`, ` `).
-pub fn parse_images(s: &str) -> Option<u64> {
-    parse_grouped_u64(s, 1, 100_000)
+crate::impl_fns! {
+    /// Parses a device string (`auto`/`""`, `cpu`, `gpu`/`cuda`, `gpu:<n>`/`cuda:<n>`).
+    pub fn parse_device(raw: &str) -> ParsedDevice => match raw.trim().to_ascii_lowercase().as_str() { "auto" | "" => ParsedDevice::Preset(0), "gpu" | "cuda" => ParsedDevice::Preset(1), "cpu" => ParsedDevice::Preset(2), other => match other .strip_prefix("gpu:") .or_else(|| other.strip_prefix("cuda:")) .and_then(|n| n.parse::<usize>().ok()) { Some(0) => ParsedDevice::Preset(1), Some(i) => ParsedDevice::Gpu(i), None => ParsedDevice::Unknown(raw.trim().to_string()), }, };
+    /// GPU adapter index for a device string (`"gpu"`, `"cuda"`, `"gpu:1"`, `"CUDA:0"`).
+    pub fn gpu_index(device: &str) -> Option<usize> => match parse_device(device) { ParsedDevice::Preset(1) => Some(0), ParsedDevice::Gpu(i) => Some(i), _ => None, };
+    /// Human-readable label for a device string (`"auto"` -> `"Auto"`, `"gpu:1"` -> `"GPU 1"`).
+    pub fn device_label(device: &str) -> String => match parse_device(device) { ParsedDevice::Preset(0) => "Auto".into(), ParsedDevice::Preset(1) => "GPU 0".into(), ParsedDevice::Preset(2) => "CPU".into(), ParsedDevice::Preset(_) => device.to_string(), ParsedDevice::Gpu(i) => format!("GPU {i}"), ParsedDevice::Unknown(s) => s, };
+    /// Strips surrounding whitespace and at most one leading `+`, returning `None` if empty or `++`.
+    pub(crate) fn trim_optional_plus(s: &str) -> Option<&str> => { let t = s.trim(); let t = t.strip_prefix('+').unwrap_or(t); (!t.is_empty() && !t.starts_with('+')).then_some(t) };
+    /// Parses an unsigned integer in `min..=max` (plain or grouped by thousands via `,`, `_`, ` `).
+    pub(crate) fn parse_grouped_u64(s: &str, min: u64, max: u64) -> Option<u64> => { let groups: Vec<&str> = trim_optional_plus(s)?.split([',', '_', ' ']).collect(); if let [head, rest @ ..] = groups.as_slice() && !rest.is_empty() && !((1..=3).contains(&head.len()) && rest.iter().all(|g| g.len() == 3)) { return None; } groups.concat().parse::<u64>().ok().filter(|v| (min..=max).contains(v)) };
+    /// Parses a synthetic image count in `1..=100_000` (plain or grouped by thousands via `,`, `_`, ` `).
+    pub fn parse_images(s: &str) -> Option<u64> => parse_grouped_u64(s, 1, 100_000);
 }
 
 crate::struct_defaults! {
@@ -150,16 +102,9 @@ pub struct SynthForm => pub(super) fn new(id: u64, name: Entity<TextInput>, imag
 }
 }
 
-/// Validation message for a typed run name.
-pub fn run_name_error(name: &str) -> Option<String> {
-    let n = name.trim().chars().count();
-    if n == 0 {
-        Some("Give the run a name.".into())
-    } else if n > MAX_RUN_NAME {
-        Some(format!("At most {MAX_RUN_NAME} characters (this one has {n})."))
-    } else {
-        None
-    }
+crate::impl_fns! {
+    /// Validation message for a typed run name.
+    pub fn run_name_error(name: &str) -> Option<String> => { let n = name.trim().chars().count(); if n == 0 { Some("Give the run a name.".into()) } else if n > MAX_RUN_NAME { Some(format!("At most {MAX_RUN_NAME} characters (this one has {n}).")) } else { None } };
 }
 
 crate::struct_defaults! {
@@ -223,32 +168,11 @@ pub struct NewRunForm => pub(super) fn new(
 }
 
 impl NewRunForm {
-    /// Updates `close_mosaic` to follow `epochs` while `close_auto` is active, returning new text if changed.
-    pub fn follow_epochs(&mut self) -> Option<String> {
-        if !self.close_auto || self.epochs_invalid {
-            return None;
-        }
-        let v = auto_close_mosaic(self.epochs.round() as u32);
-        self.close_invalid = false;
-        if self.close_mosaic.round() as u32 == v {
-            return None;
-        }
-        self.close_mosaic = v as f32;
-        Some(v.to_string())
-    }
-
-    /// Validates close-mosaic text against the current epoch count.
-    pub fn check_close(&mut self, s: &str) {
-        match parse_close(s, self.epochs) {
-            Some(v) => {
-                self.close_mosaic = v as f32;
-                self.close_invalid = false;
-            }
-            None => self.close_invalid = true,
-        }
-    }
-
     crate::impl_fns! {
+        /// Updates `close_mosaic` to follow `epochs` while `close_auto` is active, returning new text if changed.
+        pub fn follow_epochs(&mut self) -> Option<String> => { if !self.close_auto || self.epochs_invalid { return None; } let v = auto_close_mosaic(self.epochs.round() as u32); self.close_invalid = false; if self.close_mosaic.round() as u32 == v { return None; } self.close_mosaic = v as f32; Some(v.to_string()) };
+        /// Validates close-mosaic text against the current epoch count.
+        pub fn check_close(&mut self, s: &str) => match parse_close(s, self.epochs) { Some(v) => { self.close_mosaic = v as f32; self.close_invalid = false; } None => self.close_invalid = true, };
         /// Picks optimizer `i` of [`OPTIMIZERS`] (clearing any unknown prefilled state).
         pub fn pick_optimizer(&mut self, i: usize) => (self.optimizer, self.optimizer_unknown) = (i, false);
         /// Why the form cannot start for its optimizer, if it cannot.
@@ -263,29 +187,14 @@ impl NewRunForm {
         pub fn pick_device(&mut self, i: usize) => (self.device, self.custom_device) = (i, None);
         /// Canonical architecture selected in the New run form (`folo-*` or `folo2-*`).
         pub fn model_arch(&self) -> ModelArch => ModelArch::new(self.arch_family, ARCHS[self.arch.min(ARCHS.len() - 1)]);
-    }
-
-    /// Prefills the optimizer from a run's config; unknown optimizers block Start until replaced.
-    pub fn prefill_optimizer(&mut self, o: Optimizer) {
-        match optimizer_index(o) {
-            Some(i) => self.pick_optimizer(i),
-            None => (self.optimizer, self.optimizer_unknown) = (0, true),
-        }
+        /// Prefills the optimizer from a run's config; unknown optimizers block Start until replaced.
+        pub fn prefill_optimizer(&mut self, o: Optimizer) => match optimizer_index(o) { Some(i) => self.pick_optimizer(i), None => (self.optimizer, self.optimizer_unknown) = (0, true), };
     }
 }
 
-/// Carries hidden settings (`seed`, `hsv`, `translate`, `cos_lr`, `patience`, `lrf`, `warmup_epochs`) from `base` into `c`.
-pub fn carry_over(base: Option<&TrainConfig>, mut c: TrainConfig) -> TrainConfig {
-    if let Some(b) = base {
-        c.seed = b.seed;
-        c.augment.hsv = b.augment.hsv;
-        c.augment.translate = b.augment.translate;
-        c.cos_lr = b.cos_lr;
-        c.patience = b.patience;
-        c.lrf = b.lrf;
-        c.warmup_epochs = b.warmup_epochs;
-    }
-    c
+crate::impl_fns! {
+    /// Carries hidden settings (`seed`, `hsv`, `translate`, `cos_lr`, `patience`, `lrf`, `warmup_epochs`) from `base` into `c`.
+    pub fn carry_over(base: Option<&TrainConfig>, mut c: TrainConfig) -> TrainConfig => { if let Some(b) = base { c.seed = b.seed; c.augment.hsv = b.augment.hsv; c.augment.translate = b.augment.translate; c.cos_lr = b.cos_lr; c.patience = b.patience; c.lrf = b.lrf; c.warmup_epochs = b.warmup_epochs; } c };
 }
 
 // ---- Start from weights selection ----
@@ -300,14 +209,8 @@ pub struct StartChoice {
     pub family: Option<ArchFamily>,
 }
 
-fn model_choice(m: &Model, ma: ModelArch, detail: Option<String>) -> StartChoice {
-    StartChoice {
-        id: Some(m.id.clone()),
-        label: m.name.clone(),
-        detail,
-        arch: ARCHS.iter().position(|a| *a == ma.scale),
-        family: Some(ma.family),
-    }
+crate::impl_fns! {
+    fn model_choice(m: &Model, ma: ModelArch, detail: Option<String>) -> StartChoice => StartChoice { id: Some(m.id.clone()), label: m.name.clone(), detail, arch: ARCHS.iter().position(|a| *a == ma.scale), family: Some(ma.family), };
 }
 
 /// Ordered Start from options for `target`, preserving `current` when it matches `base` weights.
@@ -359,108 +262,27 @@ pub fn start_choices_with_arch(
     out
 }
 
-fn pretrained_on(about: &str) -> Option<&str> {
-    about.match_indices("on ").find_map(|(i, _)| {
-        let before_ok = i == 0 || about[..i].ends_with(' ');
-        let rest = &about[i + 3..];
-        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(rest.len());
-        let word = rest[..end].trim_end_matches('-');
-        (before_ok && word.starts_with(|c: char| c.is_ascii_uppercase())).then_some(word)
-    })
-}
-
-fn published_summary(m: &Model) -> String {
-    let on = m
-        .about
-        .as_deref()
-        .and_then(pretrained_on)
-        .map_or("Pretrained".to_string(), |d| format!("Pretrained on {d}"));
-    let n = m.classes.len();
-    format!("{on} ({n} {}) · good for fine-tuning", if n == 1 { "class" } else { "classes" })
+crate::impl_fns! {
+    fn pretrained_on(about: &str) -> Option<&str> => about.match_indices("on ").find_map(|(i, _)| { let before_ok = i == 0 || about[..i].ends_with(' '); let rest = &about[i + 3..]; let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(rest.len()); let word = rest[..end].trim_end_matches('-'); (before_ok && word.starts_with(|c: char| c.is_ascii_uppercase())).then_some(word) });
+    fn published_summary(m: &Model) -> String => { let on = m .about .as_deref() .and_then(pretrained_on) .map_or("Pretrained".to_string(), |d| format!("Pretrained on {d}")); let n = m.classes.len(); format!("{on} ({n} {}) · good for fine-tuning", if n == 1 { "class" } else { "classes" }) };
 }
 
 impl FoloApp {
-    /// Start from options for the open New run form.
-    pub fn nr_start_choices(&self) -> Vec<StartChoice> {
-        let Some(f) = self.new_run.as_ref() else { return Vec::new() };
-        let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
-        start_choices_with_arch(
-            models,
-            f.model_arch(),
-            f.weights.as_deref(),
-            f.base.as_ref().and_then(|b| b.weights.as_deref()),
-            |m| self.store.model_arch(m),
-        )
-    }
-
-    /// Error message when picked weights were deleted while selected.
-    pub fn nr_weights_gone(&self) -> Option<String> {
-        let f = self.new_run.as_ref()?;
-        let w = f.weights.as_deref()?;
-        let models = self.store.models.ready()?;
-        let from_base = f.base.as_ref().and_then(|b| b.weights.as_deref()) == Some(w);
-        (!models.iter().any(|m| m.id == w) && !from_base).then(|| {
-            let name = f.weights_name.clone().unwrap_or_else(|| w.to_string());
-            format!("{name} was deleted. Pick other weights, or From scratch.")
-        })
-    }
-
-    /// Picks a Start from option, switching architecture family/scale to match.
-    pub fn pick_start(&mut self, c: &StartChoice, cx: &mut Cx<'_>) {
-        let Some(f) = self.new_run.as_mut() else { return };
-        f.weights = c.id.clone();
-        f.weights_name = c.id.as_ref().map(|_| c.label.clone());
-        f.arch_touched = true;
-        if let Some(a) = c.arch {
-            f.arch = a;
-        }
-        if let Some(fam) = c.family {
-            f.arch_family = fam;
-        }
-        if let Some(wid) = c.id.as_deref() {
-            self.probe_model_arch(wid, cx);
-        }
-        self.resuggest_run_name(cx);
-        cx.notify();
-    }
-
-    /// Index of the form's currently selected weights in `choices`, or `None` if gone.
-    pub fn nr_start_selected(&self, choices: &[StartChoice]) -> Option<usize> {
-        let current = self.new_run.as_ref()?.weights.as_deref();
-        choices.iter().position(|c| c.id.as_deref() == current)
-    }
-
-    /// Sets the scale index by hand (no-op if unchanged).
-    pub fn nr_set_arch(&mut self, arch: usize, cx: &mut Cx<'_>) {
-        let Some(f) = self.new_run.as_mut().filter(|f| f.arch != arch) else { return };
-        f.arch = arch;
-        f.arch_touched = true;
-        self.nr_arch_changed(cx);
-    }
-
-    /// Sets the architecture family (`FOLO v1` / `FOLO v2`) by hand.
-    pub fn nr_set_arch_family(&mut self, family: ArchFamily, cx: &mut Cx<'_>) {
-        let Some(f) = self.new_run.as_mut().filter(|f| f.arch_family != family) else { return };
-        f.arch_family = family;
-        f.arch_touched = true;
-        self.nr_arch_changed(cx);
-    }
-
-    /// Clears incompatible weights after a manual architecture change and updates the suggested name.
-    pub fn nr_arch_changed(&mut self, cx: &mut Cx<'_>) {
-        let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
-        if let Some(f) = self.new_run.as_ref()
-            && let Some(w) = f.weights.as_deref()
-        {
-            let target = f.model_arch();
-            let incompatible =
-                models.iter().find(|m| m.id == w).is_none_or(|m| self.store.model_arch(m) != target);
-            if incompatible && let Some(f) = self.new_run.as_mut() {
-                f.weights = None;
-                f.weights_name = None;
-            }
-        }
-        self.resuggest_run_name(cx);
+    crate::impl_fns! {
+        /// Start from options for the open New run form.
+        pub fn nr_start_choices(&self) -> Vec<StartChoice> => { let Some(f) = self.new_run.as_ref() else { return Vec::new() }; let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default(); start_choices_with_arch( models, f.model_arch(), f.weights.as_deref(), f.base.as_ref().and_then(|b| b.weights.as_deref()), |m| self.store.model_arch(m), ) };
+        /// Error message when picked weights were deleted while selected.
+        pub fn nr_weights_gone(&self) -> Option<String> => { let f = self.new_run.as_ref()?; let w = f.weights.as_deref()?; let models = self.store.models.ready()?; let from_base = f.base.as_ref().and_then(|b| b.weights.as_deref()) == Some(w); (!models.iter().any(|m| m.id == w) && !from_base).then(|| { let name = f.weights_name.clone().unwrap_or_else(|| w.to_string()); format!("{name} was deleted. Pick other weights, or From scratch.") }) };
+        /// Picks a Start from option, switching architecture family/scale to match.
+        pub fn pick_start(&mut self, c: &StartChoice, cx: &mut Cx<'_>) => { let Some(f) = self.new_run.as_mut() else { return }; f.weights = c.id.clone(); f.weights_name = c.id.as_ref().map(|_| c.label.clone()); f.arch_touched = true; if let Some(a) = c.arch { f.arch = a; }; if let Some(fam) = c.family { f.arch_family = fam; }; if let Some(wid) = c.id.as_deref() { self.probe_model_arch(wid, cx); } self.resuggest_run_name(cx); cx.notify(); };
+        /// Index of the form's currently selected weights in `choices`, or `None` if gone.
+        pub fn nr_start_selected(&self, choices: &[StartChoice]) -> Option<usize> => { let current = self.new_run.as_ref()?.weights.as_deref(); choices.iter().position(|c| c.id.as_deref() == current) };
+        /// Sets the scale index by hand (no-op if unchanged).
+        pub fn nr_set_arch(&mut self, arch: usize, cx: &mut Cx<'_>) => { let Some(f) = self.new_run.as_mut().filter(|f| f.arch != arch) else { return }; f.arch = arch; f.arch_touched = true; self.nr_arch_changed(cx); };
+        /// Sets the architecture family (`FOLO v1` / `FOLO v2`) by hand.
+        pub fn nr_set_arch_family(&mut self, family: ArchFamily, cx: &mut Cx<'_>) => { let Some(f) = self.new_run.as_mut().filter(|f| f.arch_family != family) else { return }; f.arch_family = family; f.arch_touched = true; self.nr_arch_changed(cx); };
+        /// Clears incompatible weights after a manual architecture change and updates the suggested name.
+        pub fn nr_arch_changed(&mut self, cx: &mut Cx<'_>) => { let models = self.store.models.ready().map(Vec::as_slice).unwrap_or_default(); if let Some(f) = self.new_run.as_ref() && let Some(w) = f.weights.as_deref() { let target = f.model_arch(); let incompatible = models.iter().find(|m| m.id == w).is_none_or(|m| self.store.model_arch(m) != target); if incompatible && let Some(f) = self.new_run.as_mut() { f.weights = None; f.weights_name = None; } } self.resuggest_run_name(cx); };
     }
 
     /// Hint text shown under Start from.

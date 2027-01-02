@@ -107,16 +107,8 @@ pub(crate) fn window_attributes(
     attrs
 }
 
-pub(crate) fn offscreen_origin(
-    monitors: impl Iterator<Item = ::winit::monitor::MonitorHandle>,
-) -> PhysicalPosition<i32> {
-    let (mut x, mut y) = (0i32, 0i32);
-    for monitor in monitors {
-        let (p, s) = (monitor.position(), monitor.size());
-        x = x.max(p.x.saturating_add(s.width as i32));
-        y = y.max(p.y.saturating_add(s.height as i32));
-    }
-    PhysicalPosition::new(x.saturating_add(200), y.saturating_add(200))
+crate::impl_fns! {
+    pub(crate) fn offscreen_origin(monitors: impl Iterator<Item = ::winit::monitor::MonitorHandle>,) -> PhysicalPosition<i32> => { let (mut x, mut y) = (0i32, 0i32); for monitor in monitors { let (p, s) = (monitor.position(), monitor.size()); x = x.max(p.x.saturating_add(s.width as i32)); y = y.max(p.y.saturating_add(s.height as i32)); } PhysicalPosition::new(x.saturating_add(200), y.saturating_add(200)) };
 }
 
 impl WindowInner {
@@ -152,93 +144,13 @@ impl WindowInner {
         pub fn dispatch(&self, input: PlatformInput) -> DispatchEventResult => self.call_cb(|c| &mut c.input, |cb| cb(input)).unwrap_or(DispatchEventResult { propagate: true, default_prevented: false });
         pub fn with_input_handler[R, F: FnOnce(&mut dyn PlatformInputHandler) -> R](&self, f: F) -> Option<R> => with_slot(&self.input_handler, |s| s, |h| f(h.as_mut()));
         pub fn set_ime_area(&self, bounds: Bounds<Pixels>) => self.window.set_ime_cursor_area(LogicalPosition::new(f32::from(bounds.origin.x), f32::from(bounds.origin.y)), LogicalSize::new(f32::from(bounds.size.width), f32::from(bounds.size.height)));
-    }
-
-    pub fn update_frame_interval(&self) {
-        let mhz = self
-            .window
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz())
-            .filter(|&mhz| mhz >= 1000)
-            .unwrap_or(60_000);
-        self.state.borrow_mut().frame_interval = Duration::from_secs_f64(1000.0 / mhz as f64);
-    }
-
-    pub fn outer_bounds(&self) -> Bounds<Pixels> {
-        let scale = self.window.scale_factor() as f32;
-        let origin = self.window.outer_position().map_or_else(
-            |_| self.state.borrow().origin,
-            |p| point(px(p.x as f32 / scale), px(p.y as f32 / scale)),
-        );
-        let outer = self.window.outer_size();
-        Bounds::new(origin, size(px(outer.width as f32 / scale), px(outer.height as f32 / scale)))
-    }
-
-    pub fn track_restore_bounds(&self) {
-        let bounds = self.outer_bounds();
-        let mut state = self.state.borrow_mut();
-        state.origin = bounds.origin;
-        if !self.window.is_maximized()
-            && self.window.fullscreen().is_none()
-            && !self.window.is_minimized().unwrap_or(false)
-        {
-            state.restore_bounds = bounds;
-        }
-    }
-
-    pub fn draw(&self, options: RequestFrameOptions) {
-        let size = self.window.inner_size();
-        if self.state.borrow().closed || size.width == 0 || size.height == 0 {
-            return;
-        }
-        self.state.borrow_mut().last_frame = Some(Instant::now());
-        self.call_cb(|c| &mut c.request_frame, |cb| cb(options));
-    }
-
-    pub fn schedule_frame(&self, now: Instant) -> Option<Instant> {
-        let mut state = self.state.borrow_mut();
-        if !state.frame_requested || state.redraw_pending || state.closed {
-            return None;
-        }
-        let due = state.last_frame.map_or(now, |last| last + state.frame_interval);
-        if due <= now {
-            state.redraw_pending = true;
-            drop(state);
-            self.window.request_redraw();
-            None
-        } else {
-            Some(due)
-        }
-    }
-
-    pub fn apply_cursor(&self, style: CursorStyle) {
-        let mut state = self.state.borrow_mut();
-        if state.cursor == Some(style) {
-            return;
-        }
-        state.cursor = Some(style);
-        drop(state);
-        match cursor_icon(style) {
-            Some(icon) => {
-                self.window.set_cursor_visible(true);
-                self.window.set_cursor(icon);
-            }
-            None => self.window.set_cursor_visible(false),
-        }
-    }
-
-    pub fn close(&self) {
-        if std::mem::replace(&mut self.state.borrow_mut().closed, true) {
-            return;
-        }
-        self.window.set_visible(false);
-        let close = self.callbacks.borrow_mut().close.take();
-        if let Some(cb) = close {
-            cb();
-        }
-        if let Some(cb) = self.on_closed.take() {
-            cb();
-        }
+        pub fn update_frame_interval(&self) => { let mhz = self .window .current_monitor() .and_then(|m| m.refresh_rate_millihertz()) .filter(|&mhz| mhz >= 1000) .unwrap_or(60_000); self.state.borrow_mut().frame_interval = Duration::from_secs_f64(1000.0 / mhz as f64); };
+        pub fn outer_bounds(&self) -> Bounds<Pixels> => { let scale = self.window.scale_factor() as f32; let origin = self.window.outer_position().map_or_else( |_| self.state.borrow().origin, |p| point(px(p.x as f32 / scale), px(p.y as f32 / scale)), ); let outer = self.window.outer_size(); Bounds::new(origin, size(px(outer.width as f32 / scale), px(outer.height as f32 / scale))) };
+        pub fn track_restore_bounds(&self) => { let bounds = self.outer_bounds(); let mut state = self.state.borrow_mut(); state.origin = bounds.origin; if !self.window.is_maximized() && self.window.fullscreen().is_none() && !self.window.is_minimized().unwrap_or(false) { state.restore_bounds = bounds; } };
+        pub fn draw(&self, options: RequestFrameOptions) => { let size = self.window.inner_size(); if self.state.borrow().closed || size.width == 0 || size.height == 0 { return; } self.state.borrow_mut().last_frame = Some(Instant::now()); self.call_cb(|c| &mut c.request_frame, |cb| cb(options)); };
+        pub fn schedule_frame(&self, now: Instant) -> Option<Instant> => { let mut state = self.state.borrow_mut(); if !state.frame_requested || state.redraw_pending || state.closed { return None; } let due = state.last_frame.map_or(now, |last| last + state.frame_interval); if due <= now { state.redraw_pending = true; drop(state); self.window.request_redraw(); None } else { Some(due) } };
+        pub fn apply_cursor(&self, style: CursorStyle) => { let mut state = self.state.borrow_mut(); if state.cursor == Some(style) { return; } state.cursor = Some(style); drop(state); match cursor_icon(style) { Some(icon) => { self.window.set_cursor_visible(true); self.window.set_cursor(icon); } None => self.window.set_cursor_visible(false), } };
+        pub fn close(&self) => { if std::mem::replace(&mut self.state.borrow_mut().closed, true) { return; } self.window.set_visible(false); let close = self.callbacks.borrow_mut().close.take(); if let Some(cb) = close { cb(); }; if let Some(cb) = self.on_closed.take() { cb(); } };
     }
 
     fn present(&self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>]) {
@@ -306,28 +218,21 @@ impl Drop for WinitWindow {
 impl PlatformWindow for WinitWindow {
     fn bounds(&self) -> Bounds<Pixels> { self.inner.outer_bounds() }
     fn is_maximized(&self) -> bool { self.inner.window.is_maximized() }
-    fn window_bounds(&self) -> WindowBounds {
-        let restore = self.inner.state.borrow().restore_bounds;
-        if self.inner.window.fullscreen().is_some() { WindowBounds::Fullscreen(restore) }
-        else if self.inner.window.is_maximized() { WindowBounds::Maximized(restore) }
-        else { WindowBounds::Windowed(self.inner.outer_bounds()) }
+    crate::impl_fns! {
+        fn window_bounds(&self) -> WindowBounds => { let restore = self.inner.state.borrow().restore_bounds; if self.inner.window.fullscreen().is_some() { WindowBounds::Fullscreen(restore) } else if self.inner.window.is_maximized() { WindowBounds::Maximized(restore) } else { WindowBounds::Windowed(self.inner.outer_bounds()) } };
     }
     fn content_size(&self) -> Size<Pixels> { self.inner.content_size() }
     fn resize(&mut self, s: Size<Pixels>) { let _ = self.inner.window.request_inner_size(LogicalSize::new(f32::from(s.width), f32::from(s.height))); }
     fn scale_factor(&self) -> f32 { self.inner.scale_factor() }
     fn appearance(&self) -> WindowAppearance { appearance(self.inner.window.theme()) }
-    fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        let cur = self.inner.window.current_monitor()?;
-        let ix = self.inner.window.available_monitors().position(|m| m == cur).unwrap_or(0);
-        Some(Rc::new(WinitDisplay::new(ix, cur)))
+    crate::impl_fns! {
+        fn display(&self) -> Option<Rc<dyn PlatformDisplay>> => { let cur = self.inner.window.current_monitor()?; let ix = self.inner.window.available_monitors().position(|m| m == cur).unwrap_or(0); Some(Rc::new(WinitDisplay::new(ix, cur))) };
     }
     fn mouse_position(&self) -> Point<Pixels> { self.inner.state.borrow().mouse_position }
     fn modifiers(&self) -> Modifiers { self.inner.state.borrow().modifiers }
     fn capslock(&self) -> Capslock { self.inner.state.borrow().capslock }
-    fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) {
-        let prev = self.inner.input_handler.borrow_mut().replace(h);
-        drop(prev);
-        if !std::mem::replace(&mut self.inner.state.borrow_mut().ime_allowed, true) { self.inner.window.set_ime_allowed(true); }
+    crate::impl_fns! {
+        fn set_input_handler(&mut self, h: Box<dyn PlatformInputHandler>) => { let prev = self.inner.input_handler.borrow_mut().replace(h); drop(prev); if !std::mem::replace(&mut self.inner.state.borrow_mut().ime_allowed, true) { self.inner.window.set_ime_allowed(true); } };
     }
     fn take_input_handler(&mut self) -> Option<Box<dyn PlatformInputHandler>> { self.inner.input_handler.borrow_mut().take() }
     fn activate(&self) { if !self.inner.offscreen { self.inner.window.focus_window(); } }
@@ -336,13 +241,8 @@ impl PlatformWindow for WinitWindow {
     fn set_title(&mut self, title: &str) { self.inner.window.set_title(title); }
     fn minimize(&self) { self.inner.window.set_minimized(true); }
     fn zoom(&self) { self.inner.window.set_maximized(!self.inner.window.is_maximized()); }
-    fn toggle_fullscreen(&self) {
-        if self.inner.window.fullscreen().is_some() {
-            self.inner.window.set_fullscreen(None);
-        } else {
-            self.inner.track_restore_bounds();
-            self.inner.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
+    crate::impl_fns! {
+        fn toggle_fullscreen(&self) => if self.inner.window.fullscreen().is_some() { self.inner.window.set_fullscreen(None); } else { self.inner.track_restore_bounds(); self.inner.window.set_fullscreen(Some(Fullscreen::Borderless(None))); };
     }
     fn is_fullscreen(&self) -> bool { self.inner.window.fullscreen().is_some() }
     fn request_frame(&self) { self.inner.state.borrow_mut().frame_requested = true; }

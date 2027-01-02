@@ -36,26 +36,11 @@ pub mod debug {
     use anyhow::{Context, Result};
     use std::path::Path;
 
-    /// Writes `frame` as an RGB PNG.
-    pub fn write_png(frame: &Framebuffer, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let mut bytes = Vec::with_capacity(frame.pixels.len() * 3);
-        for &p in &frame.pixels {
-            bytes.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
-        }
-        let img =
-            ::image::RgbImage::from_raw(frame.width, frame.height, bytes).context("framebuffer size")?;
-        img.save_with_format(path, ::image::ImageFormat::Png)
-            .with_context(|| format!("write {}", path.display()))
-    }
-
-    /// Reads a PNG (any colour type) into a framebuffer; alpha is dropped.
-    pub fn read_png(path: impl AsRef<Path>) -> Result<Framebuffer> {
-        let path = path.as_ref();
-        let img = ::image::open(path).with_context(|| format!("read {}", path.display()))?.to_rgb8();
-        let (width, height) = img.dimensions();
-        let pixels = img.pixels().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
-        Ok(Framebuffer { width, height, pixels })
+    crate::impl_fns! {
+        /// Writes `frame` as an RGB PNG.
+        pub fn write_png(frame: &Framebuffer, path: impl AsRef<Path>) -> Result<()> => { let path = path.as_ref(); let mut bytes = Vec::with_capacity(frame.pixels.len() * 3); for &p in &frame.pixels { bytes.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); } let img = ::image::RgbImage::from_raw(frame.width, frame.height, bytes).context("framebuffer size")?; img.save_with_format(path, ::image::ImageFormat::Png) .with_context(|| format!("write {}", path.display())) };
+        /// Reads a PNG (any colour type) into a framebuffer; alpha is dropped.
+        pub fn read_png(path: impl AsRef<Path>) -> Result<Framebuffer> => { let path = path.as_ref(); let img = ::image::open(path).with_context(|| format!("read {}", path.display()))?.to_rgb8(); let (width, height) = img.dimensions(); let pixels = img.pixels().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect(); Ok(Framebuffer { width, height, pixels }) };
     }
 }
 
@@ -460,25 +445,8 @@ impl TileCtx<'_> {
     }
 }
 
-fn cut(mut r: IRect, c: &IRect) -> IRect {
-    let trim = |lo: &mut i32, hi: &mut i32, clo: i32, chi: i32| {
-        if clo <= *lo {
-            *lo = (*lo).max(chi);
-        }
-        if chi >= *hi {
-            *hi = (*hi).min(clo);
-        }
-    };
-    if c.x0 <= r.x0 && c.x1 >= r.x1 {
-        trim(&mut r.y0, &mut r.y1, c.y0, c.y1);
-    }
-    if c.y0 <= r.y0 && c.y1 >= r.y1 {
-        trim(&mut r.x0, &mut r.x1, c.x0, c.x1);
-    }
-    r
-}
-
 crate::impl_fns! {
+    fn cut(mut r: IRect, c: &IRect) -> IRect => { let trim = |lo: &mut i32, hi: &mut i32, clo: i32, chi: i32| { if clo <= *lo { *lo = (*lo).max(chi); }; if chi >= *hi { *hi = (*hi).min(clo); } }; if c.x0 <= r.x0 && c.x1 >= r.x1 { trim(&mut r.y0, &mut r.y1, c.y0, c.y1); }; if c.y0 <= r.y0 && c.y1 >= r.y1 { trim(&mut r.x0, &mut r.x1, c.x0, c.x1); } r };
     fn blend_salt(b: &GlyphBlend) -> u64 => {
         let g = b.gamma_ratios;
         finish(mix(mix_f4(mix(0x7a11, b.apply as u64), g[0], g[1], g[2], g[3]), b.grayscale_enhanced_contrast.to_bits() as u64))

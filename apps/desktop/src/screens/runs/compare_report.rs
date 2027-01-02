@@ -21,25 +21,7 @@ crate::impl_fns! {
     fn metric(value: Option<f32>) -> String => value.filter(|v| v.is_finite()).map(|v| v.to_string()).unwrap_or_default();
     // Brackets stay escaped, so parentheses in plain text and batch notes are safe.
     fn report_cell(s: &str) -> String => escape_md_cell(s).replace(r"\(", "(").replace(r"\)", ")");
-}
-
-fn column_names(runs: &[Run]) -> Vec<String> {
-    runs.iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let mut name = if runs.iter().any(|other| other.id != r.id && other.name == r.name) {
-                format!("{} ({})", r.name, r.id)
-            } else if r.name.trim().is_empty() {
-                r.id.clone()
-            } else {
-                r.name.clone()
-            };
-            if i == 0 {
-                name.push_str(" (baseline)");
-            }
-            name
-        })
-        .collect()
+    fn column_names(runs: &[Run]) -> Vec<String> => runs.iter() .enumerate() .map(|(i, r)| { let mut name = if runs.iter().any(|other| other.id != r.id && other.name == r.name) { format!("{} ({})", r.name, r.id) } else if r.name.trim().is_empty() { r.id.clone() } else { r.name.clone() }; if i == 0 { name.push_str(" (baseline)"); } name }) .collect();
 }
 
 impl FoloApp {
@@ -116,49 +98,14 @@ impl FoloApp {
     }
 }
 
-fn csv_row(out: &mut String, lead: [&str; 3], values: &[String]) {
-    for s in lead {
-        push_csv_safe_text(out, s);
-        out.push(',');
-    }
-    for (i, v) in values.iter().enumerate() {
-        if i != 0 {
-            out.push(',');
-        }
-        push_csv_safe_text(out, v);
-    }
-    out.push_str("\r\n");
-}
-
-fn md_row(out: &mut String, label: &str, values: &[String], highlight: &[bool]) {
-    out.push_str("| ");
-    out.push_str(label);
-    out.push_str(" |");
-    for (i, v) in values.iter().enumerate() {
-        let bold = highlight.get(i) == Some(&true);
-        let mark = if bold { "**" } else { "" };
-        out.push(' ');
-        out.push_str(mark);
-        out.push_str(&if v.is_empty() { "—".to_string() } else { report_cell(v) });
-        out.push_str(mark);
-        out.push_str(" |");
-    }
-    out.push('\n');
+crate::impl_fns! {
+    fn csv_row(out: &mut String, lead: [&str; 3], values: &[String]) => { for s in lead { push_csv_safe_text(out, s); out.push(','); } for (i, v) in values.iter().enumerate() { if i != 0 { out.push(','); } push_csv_safe_text(out, v); } out.push_str("\r\n"); };
+    fn md_row(out: &mut String, label: &str, values: &[String], highlight: &[bool]) => { out.push_str("| "); out.push_str(label); out.push_str(" |"); for (i, v) in values.iter().enumerate() { let bold = highlight.get(i) == Some(&true); let mark = if bold { "**" } else { "" }; out.push(' '); out.push_str(mark); out.push_str(&if v.is_empty() { "—".to_string() } else { report_cell(v) }); out.push_str(mark); out.push_str(" |"); } out.push('\n'); };
 }
 
 impl Report {
-    fn csv(&self) -> String {
-        let mut out = String::new();
-        csv_row(&mut out, ["section", "measure", "differs"], &self.columns);
-        let flag = |diff| if diff { "yes" } else { "no" };
-        for (name, values) in &self.results {
-            let differs = values.windows(2).any(|v| v[0] != v[1]);
-            csv_row(&mut out, ["result", name, flag(differs)], values);
-        }
-        for row in &self.settings {
-            csv_row(&mut out, ["setting", row.label, flag(row.differs)], &row.values);
-        }
-        out
+    crate::impl_fns! {
+        fn csv(&self) -> String => { let mut out = String::new(); csv_row(&mut out, ["section", "measure", "differs"], &self.columns); let flag = |diff| if diff { "yes" } else { "no" }; for (name, values) in &self.results { let differs = values.windows(2).any(|v| v[0] != v[1]); csv_row(&mut out, ["result", name, flag(differs)], values); } for row in &self.settings { csv_row(&mut out, ["setting", row.label, flag(row.differs)], &row.values); } out };
     }
 
     fn markdown(&self) -> String {

@@ -13,13 +13,7 @@ impl Rng {
         pub fn range(&mut self, lo: f32, hi: f32) -> f32 => lo + (hi - lo) * self.f32();
         pub fn below(&mut self, n: u32) -> u32 => (self.next_u64() % n.max(1) as u64) as u32;
         pub fn normal(&mut self) -> f32 => (0..4).map(|_| self.f32()).sum::<f32>() * 1.732 - 3.464;
-    }
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        pub fn next_u64(&mut self) -> u64 => { self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15); let mut z = self.0; z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9); z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB); z ^ (z >> 31) };
     }
 }
 
@@ -61,19 +55,8 @@ pub struct Scene {
     pub shapes: Vec<Shape>,
 }
 
-fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let i = h.floor();
-    let f = h - i;
-    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
-    match i as i32 {
-        0 => [v, t, p],
-        1 => [q, v, p],
-        2 => [p, v, t],
-        3 => [p, q, v],
-        4 => [t, p, v],
-        _ => [v, p, q],
-    }
+crate::impl_fns! {
+    fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] => { let h = h.rem_euclid(1.0) * 6.0; let i = h.floor(); let f = h - i; let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f))); match i as i32 { 0 => [v, t, p], 1 => [q, v, p], 2 => [p, v, t], 3 => [p, q, v], 4 => [t, p, v], _ => [v, p, q], } };
 }
 
 impl Scene {
@@ -101,22 +84,8 @@ impl Scene {
         Scene { seed, bg_a, bg_b, grain: rng.range(0.02, 0.07), shapes }
     }
 
-    pub fn boxes(&self, w: u32, h: u32) -> Vec<BBox> {
-        let s = w.min(h) as f32;
-        self.shapes
-            .iter()
-            .map(|sh| {
-                let (ex, ey) = extent_of(sh.kind, &outline(sh));
-                let (cx, cy) = (sh.cx * w as f32, sh.cy * h as f32);
-                BBox {
-                    class: sh.class,
-                    x1: (cx - ex * sh.r * s).max(0.0).round(),
-                    y1: (cy - ey * sh.r * s).max(0.0).round(),
-                    x2: (cx + ex * sh.r * s).min(w as f32).round(),
-                    y2: (cy + ey * sh.r * s).min(h as f32).round(),
-                }
-            })
-            .collect()
+    crate::impl_fns! {
+        pub fn boxes(&self, w: u32, h: u32) -> Vec<BBox> => { let s = w.min(h) as f32; self.shapes .iter() .map(|sh| { let (ex, ey) = extent_of(sh.kind, &outline(sh)); let (cx, cy) = (sh.cx * w as f32, sh.cy * h as f32); BBox { class: sh.class, x1: (cx - ex * sh.r * s).max(0.0).round(), y1: (cy - ey * sh.r * s).max(0.0).round(), x2: (cx + ex * sh.r * s).min(w as f32).round(), y2: (cy + ey * sh.r * s).min(h as f32).round(), } }) .collect() };
     }
 
     pub fn render(&self, w: u32, h: u32) -> Vec<u8> {
@@ -212,21 +181,8 @@ fn outline(sh: &Shape) -> Vec<(f32, f32)> {
     }
 }
 
-fn inside(kind: Kind, pts: &[(f32, f32)], x: f32, y: f32) -> bool {
-    match kind {
-        Kind::Circle => x * x + y * y <= 1.0,
-        _ => {
-            let (mut odd, mut j) = (false, pts.len() - 1);
-            for i in 0..pts.len() {
-                let ((xi, yi), (xj, yj)) = (pts[i], pts[j]);
-                if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                    odd = !odd;
-                }
-                j = i;
-            }
-            odd
-        }
-    }
+crate::impl_fns! {
+    fn inside(kind: Kind, pts: &[(f32, f32)], x: f32, y: f32) -> bool => match kind { Kind::Circle => x * x + y * y <= 1.0, _ => { let (mut odd, mut j) = (false, pts.len() - 1); for i in 0..pts.len() { let ((xi, yi), (xj, yj)) = (pts[i], pts[j]); if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi { odd = !odd; } j = i; } odd } };
 }
 
 #[cfg(test)]

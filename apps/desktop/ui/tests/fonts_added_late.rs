@@ -11,19 +11,8 @@ use std::borrow::Cow;
 
 struct View;
 impl Render for View {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0xffffff))
-            .font_family("Geist")
-            .text_color(rgb(0x000000))
-            .child(
-                div().flex().child("alpha beta gamma WWW 01234").child(div().size(px(8.)).bg(rgb(0xff0000))),
-            )
-            .child(div().w(px(120.)).bg(rgb(0xddeeff)).child("wrapped words in a narrow box"))
-            .child(div().w(px(90.)).truncate().child("a truncated line of text"))
+    folo_ui::impl_fns! {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement => div() .size_full() .flex() .flex_col() .bg(rgb(0xffffff)) .font_family("Geist") .text_color(rgb(0x000000)) .child( div().flex().child("alpha beta gamma WWW 01234").child(div().size(px(8.)).bg(rgb(0xff0000))), ) .child(div().w(px(120.)).bg(rgb(0xddeeff)).child("wrapped words in a narrow box")) .child(div().w(px(90.)).truncate().child("a truncated line of text"));
     }
 }
 

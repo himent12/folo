@@ -66,20 +66,11 @@ pub fn detail_header(
 }
 
 impl FoloApp {
-    /// A dataset image painted with optional boxes, at a fixed tile size. `labels` puts class chips
-    /// on the boxes; catalogue previews leave them off (a montage of chips reads as a label wall).
-    #[allow(clippy::too_many_arguments)]
-    pub fn tile(
-        &mut self,
-        dataset: &str,
-        meta: &ImageInfo,
-        boxes: bool,
-        labels: bool,
-        fit: Fit,
-        reveal: bool,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        self.tile_with_classes(dataset, meta, None, boxes, labels, fit, reveal, cx)
+    crate::impl_fns! {
+        /// A dataset image painted with optional boxes, at a fixed tile size. `labels` puts class chips
+        /// on the boxes; catalogue previews leave them off (a montage of chips reads as a label wall).
+        #[allow(clippy::too_many_arguments)]
+        pub fn tile(&mut self, dataset: &str, meta: &ImageInfo, boxes: bool, labels: bool, fit: Fit, reveal: bool, cx: &mut Cx<'_>,) -> El => self.tile_with_classes(dataset, meta, None, boxes, labels, fit, reveal, cx);
     }
 
     /// Same as [`Self::tile`], reusing a pre-interned slice of class names when provided so visible
@@ -248,19 +239,10 @@ impl FoloApp {
     }
 }
 
-/// The mark of [`unavailable_over`] alone, laid over its positioned parent: for a frame whose size
-/// comes from an aspect ratio, where a full-size wrapper inside it would have no height.
-pub fn unavailable_mark(t: &Theme, words: bool) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .col()
-        .items_center()
-        .justify_center()
-        .gap(px(4.))
-        .px(px(6.))
-        .child(icon("icons/image.svg", 16., t.text_tertiary))
-        .child_if(words, || xs(t.text_tertiary, TILE_UNAVAILABLE).text_center())
+crate::impl_fns! {
+    /// The mark of [`unavailable_over`] alone, laid over its positioned parent: for a frame whose size
+    /// comes from an aspect ratio, where a full-size wrapper inside it would have no height.
+    pub fn unavailable_mark(t: &Theme, words: bool) -> Div => div() .absolute() .inset_0() .col() .items_center() .justify_center() .gap(px(4.)) .px(px(6.)) .child(icon("icons/image.svg", 16., t.text_tertiary)) .child_if(words, || xs(t.text_tertiary, TILE_UNAVAILABLE).text_center());
 }
 
 /// Paint an image with boxes filling its parent.

@@ -72,17 +72,8 @@ impl ModelCompareState {
 }
 
 impl FoloApp {
-    pub(super) fn ensure_comparison(&mut self, models: &[Model], cx: &mut Cx<'_>) {
-        if models.len() < 2 {
-            self.model_compare.clear_reports();
-            return;
-        }
-        if !self.model_compare.keep_selection(&self.store, models) {
-            return;
-        }
-        for model in models {
-            self.read_comparison(model, cx);
-        }
+    crate::impl_fns! {
+        pub(super) fn ensure_comparison(&mut self, models: &[Model], cx: &mut Cx<'_>) => { if models.len() < 2 { self.model_compare.clear_reports(); return; }; if !self.model_compare.keep_selection(&self.store, models) { return; } for model in models { self.read_comparison(model, cx); } };
     }
 
     pub(super) fn read_comparison(&mut self, model: &Model, cx: &mut Cx<'_>) {

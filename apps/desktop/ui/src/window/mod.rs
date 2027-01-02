@@ -85,33 +85,10 @@ impl<V: 'static> WindowHandle<V> {
         pub(crate) fn new(id: WindowId) -> Self => Self { any_handle: AnyWindowHandle { id, state_type: TypeId::of::<V>() }, state_type: PhantomData };
         /// The window's id.
         pub fn window_id(&self) -> WindowId => self.any_handle.id;
-    }
-
-    /// Updates the root view with the window (`Err` when the window has closed).
-    pub fn update<C: AppContext, R>(
-        &self,
-        cx: &mut C,
-        update: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R,
-    ) -> anyhow::Result<R> {
-        cx.update_window(self.any_handle, |root, window, cx| {
-            let view = root.downcast::<V>().map_err(|_| {
-                anyhow::anyhow!("the window's root view is not a {}", std::any::type_name::<V>())
-            })?;
-            Ok(view.update(cx, |view, cx| update(view, window, cx)))
-        })?
-    }
-
-    /// The root view's entity.
-    pub fn entity(&self, cx: &App) -> anyhow::Result<Entity<V>> {
-        let window = cx
-            .windows
-            .get(&self.any_handle.id)
-            .ok_or_else(|| anyhow::anyhow!("window closed"))?
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("window is being updated"))?;
-        let root = window.root.clone().ok_or_else(|| anyhow::anyhow!("window has no root view"))?;
-        root.downcast::<V>()
-            .map_err(|_| anyhow::anyhow!("the window's root view is not a {}", std::any::type_name::<V>()))
+        /// Updates the root view with the window (`Err` when the window has closed).
+        pub fn update[C: AppContext, R](&self, cx: &mut C, update: impl FnOnce(&mut V, &mut Window, &mut Context<V>) -> R,) -> anyhow::Result<R> => cx.update_window(self.any_handle, |root, window, cx| { let view = root.downcast::<V>().map_err(|_| { anyhow::anyhow!("the window's root view is not a {}", std::any::type_name::<V>()) })?; Ok(view.update(cx, |view, cx| update(view, window, cx))) })?;
+        /// The root view's entity.
+        pub fn entity(&self, cx: &App) -> anyhow::Result<Entity<V>> => { let window = cx .windows .get(&self.any_handle.id) .ok_or_else(|| anyhow::anyhow!("window closed"))? .as_ref() .ok_or_else(|| anyhow::anyhow!("window is being updated"))?; let root = window.root.clone().ok_or_else(|| anyhow::anyhow!("window has no root view"))?; root.downcast::<V>() .map_err(|_| anyhow::anyhow!("the window's root view is not a {}", std::any::type_name::<V>())) };
     }
 }
 
@@ -288,6 +265,8 @@ impl Window {
         pub fn remove_window(&mut self) => { self.removed = true; };
         /// The text style's line height at the current font size.
         pub fn line_height(&self) -> Pixels => { let rem = self.rem_size(); self.text_style_ref().map_or_else(|| crate::phi().to_pixels(crate::rems(1.).into(), rem).round(), |s| s.line_height_in_pixels(rem)) };
+        /// Sizes the framebuffer to the viewport in device pixels.
+        pub(crate) fn resize_framebuffer(&mut self) => { let width = (self.viewport_size.width.0 * self.scale_factor).round().max(0.) as u32; let height = (self.viewport_size.height.0 * self.scale_factor).round().max(0.) as u32; if self.framebuffer.width != width || self.framebuffer.height != height { self.framebuffer.resize(width, height); self.renderer.invalidate(); } };
     }
 
     /// Whether a native assistive client requested this window's control tree.
@@ -299,16 +278,6 @@ impl Window {
         #[cfg(not(windows))]
         {
             false
-        }
-    }
-
-    /// Sizes the framebuffer to the viewport in device pixels.
-    pub(crate) fn resize_framebuffer(&mut self) {
-        let width = (self.viewport_size.width.0 * self.scale_factor).round().max(0.) as u32;
-        let height = (self.viewport_size.height.0 * self.scale_factor).round().max(0.) as u32;
-        if self.framebuffer.width != width || self.framebuffer.height != height {
-            self.framebuffer.resize(width, height);
-            self.renderer.invalidate();
         }
     }
 }
@@ -366,15 +335,9 @@ impl Window {
     }
 }
 
-/// Leases window `handle` out of the app for `f`, inside an app update (effects flush after it).
-pub(crate) fn update_window<R>(
-    app: &Weak<AppCell>,
-    handle: AnyWindowHandle,
-    f: impl FnOnce(&mut Window, &mut App) -> R,
-) -> Option<R> {
-    let app = app.upgrade()?;
-    let mut cx = app.borrow_mut();
-    cx.update(|cx| cx.update_window_id(handle, |_, window, cx| f(window, cx)).ok())
+crate::impl_fns! {
+    /// Leases window `handle` out of the app for `f`, inside an app update (effects flush after it).
+    pub(crate) fn update_window[R](app: &Weak<AppCell>, handle: AnyWindowHandle, f: impl FnOnce(&mut Window, &mut App) -> R,) -> Option<R> => { let app = app.upgrade()?; let mut cx = app.borrow_mut(); cx.update(|cx| cx.update_window_id(handle, |_, window, cx| f(window, cx)).ok()) };
 }
 
 /// Registers the window's platform callbacks: each leases the window for its call.

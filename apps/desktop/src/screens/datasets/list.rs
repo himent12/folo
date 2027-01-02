@@ -21,25 +21,10 @@ impl DatasetSort {
     }
 }
 
-/// Filters `list` by optional format and case-insensitive substring query across name, path
-/// (normalizing `\` and `/`), format label, and id.
-pub fn filter_datasets<'a>(
-    list: &'a [Dataset],
-    format: Option<DatasetFormat>,
-    query: &str,
-) -> Vec<&'a Dataset> {
-    let q = query.trim().to_lowercase();
-    let q_slash = q.contains('\\').then(|| q.replace('\\', "/"));
-    list.iter()
-        .filter(|d| format.is_none_or(|f| d.format == f))
-        .filter(|d| {
-            q.is_empty()
-                || contains_query(&d.name, &q)
-                || contains_query(d.format.label(), &q)
-                || contains_query(&d.id, &q)
-                || path_contains_ci(&d.path, &q, q_slash.as_deref())
-        })
-        .collect()
+crate::impl_fns! {
+    /// Filters `list` by optional format and case-insensitive substring query across name, path
+    /// (normalizing `\` and `/`), format label, and id.
+    pub fn filter_datasets['a](list: &'a [Dataset], format: Option<DatasetFormat>, query: &str,) -> Vec<&'a Dataset> => { let q = query.trim().to_lowercase(); let q_slash = q.contains('\\').then(|| q.replace('\\', "/")); list.iter() .filter(|d| format.is_none_or(|f| d.format == f)) .filter(|d| { q.is_empty() || contains_query(&d.name, &q) || contains_query(d.format.label(), &q) || contains_query(&d.id, &q) || path_contains_ci(&d.path, &q, q_slash.as_deref()) }) .collect() };
 }
 
 /// Sorts `list` by `sort` and `desc`. Missing/unscanned box counts always sort LAST in both
@@ -70,14 +55,9 @@ pub fn sort_datasets(list: &mut [Dataset], sort: DatasetSort, desc: bool) {
 }
 
 impl FoloApp {
-    /// The Datasets header's facts, "2 datasets · 1,240 images", excluding unreadable datasets.
-    pub(crate) fn datasets_subtitle(&self, l: &[Dataset]) -> String {
-        let images = l
-            .iter()
-            .filter(|d| !self.dataset_unreadable(&d.id))
-            .map(|d| self.effective_dataset(d).splits.total())
-            .sum();
-        format!("{} · {}", plural(l.len(), "dataset"), counted(images, "image", "images"))
+    crate::impl_fns! {
+        /// The Datasets header's facts, "2 datasets · 1,240 images", excluding unreadable datasets.
+        pub(crate) fn datasets_subtitle(&self, l: &[Dataset]) -> String => { let images = l .iter() .filter(|d| !self.dataset_unreadable(&d.id)) .map(|d| self.effective_dataset(d).splits.total()) .sum(); format!("{} · {}", plural(l.len(), "dataset"), counted(images, "image", "images")) };
     }
 
     pub fn datasets(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -213,25 +193,11 @@ impl FoloApp {
     }
 }
 
-/// How many dataset cards share a row `width` px wide (at least 300 px wide with 16 px gaps).
-pub fn card_columns(width: f32) -> usize {
-    (((width + 16.) / (300. + 16.)).floor() as usize).max(1)
-}
-
-/// Class names that fit in about `budget` characters, then "+N" ("circle, square +3").
-pub fn names_summary(names: &[String], budget: usize) -> String {
-    let mut out = String::new();
-    for (i, n) in names.iter().enumerate() {
-        let sep = if out.is_empty() { "" } else { ", " };
-        let rest = names.len() - i;
-        let tail = if rest > 1 { 4 } else { 0 };
-        if !out.is_empty() && out.len() + sep.len() + n.len() + tail > budget {
-            return format!("{out} +{rest}");
-        }
-        out.push_str(sep);
-        out.push_str(n);
-    }
-    out
+crate::impl_fns! {
+    /// How many dataset cards share a row `width` px wide (at least 300 px wide with 16 px gaps).
+    pub fn card_columns(width: f32) -> usize => (((width + 16.) / (300. + 16.)).floor() as usize).max(1);
+    /// Class names that fit in about `budget` characters, then "+N" ("circle, square +3").
+    pub fn names_summary(names: &[String], budget: usize) -> String => { let mut out = String::new(); for (i, n) in names.iter().enumerate() { let sep = if out.is_empty() { "" } else { ", " }; let rest = names.len() - i; let tail = if rest > 1 { 4 } else { 0 }; if !out.is_empty() && out.len() + sep.len() + n.len() + tail > budget { return format!("{out} +{rest}"); } out.push_str(sep); out.push_str(n); } out };
 }
 
 #[cfg(test)]
@@ -239,18 +205,8 @@ mod tests {
     use super::{DatasetSort, filter_datasets, names_summary, sort_datasets};
     use crate::api::{Dataset, DatasetFormat, DatasetStats, Histogram, Splits};
 
-    fn sample(id: &str, name: &str, path: &str, format: DatasetFormat) -> Dataset {
-        Dataset {
-            id: id.into(),
-            name: name.into(),
-            path: path.into(),
-            format,
-            classes: vec!["a".into()],
-            created: "2026-11-01T00:00:00Z".into(),
-            splits: Splits { train: 10, val: 2, test: 0 },
-            stats: None,
-            revision: None,
-        }
+    crate::impl_fns! {
+        fn sample(id: &str, name: &str, path: &str, format: DatasetFormat) -> Dataset => Dataset { id: id.into(), name: name.into(), path: path.into(), format, classes: vec!["a".into()], created: "2026-11-01T00:00:00Z".into(), splits: Splits { train: 10, val: 2, test: 0 }, stats: None, revision: None, };
     }
 
     #[test]

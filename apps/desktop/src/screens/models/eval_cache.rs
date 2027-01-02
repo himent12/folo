@@ -100,20 +100,9 @@ pub(crate) struct ModelEvalCache {
 }
 
 impl ModelEvalCache {
-    /// Returns the cached [`PreparedEval`] for `ev`, building it once per `Arc<ModelEval>`.
-    pub(super) fn get_or_build(&mut self, ev: &Arc<ModelEval>) -> Arc<PreparedEval> {
-        if let Some(cached) = &self.prepared
-            && cached.matches(ev)
-        {
-            return cached.clone();
-        }
-        let built = Arc::new(PreparedEval::build(ev.clone()));
-        self.prepared = Some(built.clone());
-        #[cfg(test)]
-        {
-            self.build_count += 1;
-        }
-        built
+    crate::impl_fns! {
+        /// Returns the cached [`PreparedEval`] for `ev`, building it once per `Arc<ModelEval>`.
+        pub(super) fn get_or_build(&mut self, ev: &Arc<ModelEval>) -> Arc<PreparedEval> => { if let Some(cached) = &self.prepared && cached.matches(ev) { return cached.clone(); } let built = Arc::new(PreparedEval::build(ev.clone())); self.prepared = Some(built.clone()); #[cfg(test)] { self.build_count += 1; } built };
     }
 
     /// Returns cached row indices into `ev.per_class` ordered by `sort`.
@@ -138,21 +127,9 @@ impl ModelEvalCache {
         self.sorted_indices.clone()
     }
 
-    /// Returns cached `SharedString` labels for `0..classes_len` plus trailing `"Missed"`.
-    pub(super) fn confusion_labels(&mut self, classes: &[String], classes_len: usize) -> Arc<[SharedString]> {
-        let hit =
-            self.labels_key.as_ref().is_some_and(|(cls, n)| *n == classes_len && cls.as_slice() == classes);
-        if !hit {
-            let mut labels: Vec<SharedString> =
-                (0..classes_len).map(|i| SharedString::from(class_name(classes, i))).collect();
-            labels.push(SharedString::from("Missed"));
-            self.cm_labels = labels.into();
-            self.labels_key = Some((classes.to_vec(), classes_len));
-        }
-        self.cm_labels.clone()
-    }
-
     crate::impl_fns! {
+        /// Returns cached `SharedString` labels for `0..classes_len` plus trailing `"Missed"`.
+        pub(super) fn confusion_labels(&mut self, classes: &[String], classes_len: usize) -> Arc<[SharedString]> => { let hit = self.labels_key.as_ref().is_some_and(|(cls, n)| *n == classes_len && cls.as_slice() == classes); if !hit { let mut labels: Vec<SharedString> = (0..classes_len).map(|i| SharedString::from(class_name(classes, i))).collect(); labels.push(SharedString::from("Missed")); self.cm_labels = labels.into(); self.labels_key = Some((classes.to_vec(), classes_len)); } self.cm_labels.clone() };
         /// Drops cached entries when model evaluations are cleared or replaced.
         pub(crate) fn clear(&mut self) => { (self.prepared, self.sorted_key, self.sorted_indices, self.labels_key, self.cm_labels) = (None, None, Arc::default(), None, Arc::default()); };
     }

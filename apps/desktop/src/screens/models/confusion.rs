@@ -33,21 +33,8 @@ impl Page {
     crate::impl_fns! {
         pub(super) fn end(self) -> usize => (self.start + self.size).min(self.classes);
         pub(super) fn indices(self) -> impl Iterator<Item = usize> => (self.start..self.end()).chain(std::iter::once(self.classes));
-    }
-
-    pub(super) fn new(classes: usize, capacity: usize, anchor: usize) -> Self {
-        let size = capacity.max(1).min(classes.max(1));
-        Self { start: anchor.min(classes.saturating_sub(1)) / size * size, size, classes }
-    }
-
-    fn step(self, next: bool) -> usize {
-        if next {
-            if self.end() < self.classes { self.end() } else { 0 }
-        } else if self.start > 0 {
-            self.start - self.size
-        } else {
-            self.classes.saturating_sub(1) / self.size * self.size
-        }
+        pub(super) fn new(classes: usize, capacity: usize, anchor: usize) -> Self => { let size = capacity.max(1).min(classes.max(1)); Self { start: anchor.min(classes.saturating_sub(1)) / size * size, size, classes } };
+        fn step(self, next: bool) -> usize => if next { if self.end() < self.classes { self.end() } else { 0 } } else if self.start > 0 { self.start - self.size } else { self.classes.saturating_sub(1) / self.size * self.size };
     }
 }
 
@@ -561,15 +548,15 @@ mod tests {
     }
 
     #[test]
-    fn matrix_keyboard_follows_the_global_class_across_both_pages_at_minimum_size() {
-        let mut h = AppHarness::settled_at(960., 620.);
+    fn matrix_keyboard_hover_counts_toggle_and_missed_column_layout() {
+        // Keyboard navigation across pages at minimum size + canvas hover/counts/theme toggle.
         let spec = crate::scenario::Spec::parse("model+matrix-focus+many-classes");
+        let mut h = AppHarness::settled_at(960., 620.);
         h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
         assert_eq!(h.read(|t| t.cm_cell), Some((72, 74)));
         h.activate_settle("cm-next-cols");
         let next_col = h.read(|t| t.cm_anchor.1);
-        assert_ne!(next_col, 74);
-        assert_eq!(h.read(|t| (t.cm_cell, t.cm_anchor.0)), (None, 72));
+        assert!(next_col != 74 && h.read(|t| (t.cm_cell, t.cm_anchor.0)) == (None, 72));
         h.activate_settle("cm-prev-rows");
         let next_row = h.read(|t| t.cm_anchor.0);
         assert!(next_row < 72);
@@ -582,16 +569,47 @@ mod tests {
         assert_eq!(h.read(|t| t.cm_anchor), (next_row, 79));
         h.press_settle("home");
         assert_eq!(h.read(|t| t.cm_anchor), (next_row, 0));
-    }
 
-    #[test]
-    fn many_class_confusion_matrix_keeps_missed_column_width_and_fill() {
+        // Keyboard-selected cell survives pointer outside; Row % <-> Counts & Light <-> Dark; pointer hover/leave.
+        let mut h = AppHarness::settled_at(1280., 1200.);
+        h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| t.cm_cell), Some((72, 74)));
+        h.focus("cm-norm");
+        h.press_settle("right");
+        assert!(!h.read(|t| t.confusion_norm) && !quads_in(h.scene(), |_| true).is_empty());
+        h.act_settle(|this, cx| this.set_mode(crate::theme::ModePref::Light, cx));
+        assert!(!quads_in(h.scene(), |_| true).is_empty());
+        h.focus("cm-norm");
+        h.press_settle("left");
+        assert!(h.read(|t| t.confusion_norm));
+
+        let cell_quad = quads_in(h.scene(), |q| {
+            q.corner_radii.top_left == px(3.).scale(1.)
+                && q.bounds.size.height == px(30.).scale(1.)
+                && q.border_widths.top == px(2.).scale(1.)
+        })
+        .into_iter()
+        .next()
+        .expect("visible selected confusion cell quad")
+        .bounds;
+        let (cx_pt, cy_pt) = (f64::from(cell_quad.center().x) as f32, f64::from(cell_quad.center().y) as f32);
+        h.hover(cx_pt, cy_pt);
+        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (Some((72, 74)), true));
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (None, false));
+        h.hover(cx_pt, cy_pt);
+        h.focus("cm-grid");
+        h.press_settle("right");
+        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (Some((72, 75)), false));
+        h.hover(10., 10.);
+        assert_eq!(h.read(|t| t.cm_cell), Some((72, 75)));
+
+        // Many-class confusion matrix keeps Missed column width, fill, and aligned heading.
         let mut h = AppHarness::settled_at(960., 2400.);
         let n_classes = 25usize;
         let mut conf = vec![vec![0u32; n_classes + 1]; n_classes + 1];
-        for row in conf.iter_mut().take(n_classes) {
-            row[n_classes] = 4;
-        }
+        conf.iter_mut().take(n_classes).for_each(|row| row[n_classes] = 4);
         let mid = h.drive_settle(|this, w, cx| {
             let mut m = this.model_list()[0].clone();
             m.classes = (0..n_classes).map(|i| format!("cls{i:02}")).collect();
@@ -613,13 +631,9 @@ mod tests {
                 && q.bounds.size.height >= px(24.).scale(1.)
                 && q.bounds.size.width >= px(35.).scale(1.)
         });
-        assert!(
-            missed_quads.len() >= n_classes,
-            "expected >= {n_classes} wide filled Missed cells for {mid}, got {}",
-            missed_quads.len()
-        );
+        assert!(missed_quads.len() >= n_classes, "expected >= {n_classes} Missed cells for {mid}");
         let (col_left, col_right) = (missed_quads[0].bounds.origin.x, missed_quads[0].bounds.right());
-        assert!(col_right <= px(960.).scale(1.), "Missed column stayed inside 960 px viewport");
+        assert!(col_right <= px(960.).scale(1.));
         let first_row_top =
             missed_quads.iter().map(|q| q.bounds.origin.y).min_by(|a, b| a.partial_cmp(b).unwrap()).unwrap();
         let header_glyphs = sprites_in(scene, |s| {
@@ -629,58 +643,6 @@ mod tests {
                 && s.bounds.right() <= col_right + px(4.).scale(1.)
         })
         .len();
-        assert!(
-            header_glyphs >= 6,
-            "Missed heading (6 glyphs) must align above the Missed column (got {header_glyphs})"
-        );
-    }
-
-    #[test]
-    fn canvas_cells_support_counts_toggle_theme_switch_and_pointer_hover_leave() {
-        let mut h = AppHarness::settled_at(1280., 1200.);
-        let spec = crate::scenario::Spec::parse("model+matrix-focus+many-classes");
-        h.drive_settle(|this, w, cx| crate::scenario::apply(this, &spec, w, cx));
-
-        // Keyboard-selected cell (72, 74) must survive moving the pointer outside the matrix.
-        h.hover(10., 10.);
-        assert_eq!(h.read(|t| t.cm_cell), Some((72, 74)));
-
-        // Toggle Row % -> Counts via the segmented control and switch Light <-> Dark themes cleanly.
-        h.focus("cm-norm");
-        h.press_settle("right");
-        assert!(!h.read(|t| t.confusion_norm));
-        let dark_quads = quads_in(h.scene(), |_| true).len();
-        assert!(dark_quads > 0);
-        h.act_settle(|this, cx| this.set_mode(crate::theme::ModePref::Light, cx));
-        let light_quads = quads_in(h.scene(), |_| true).len();
-        assert!(light_quads > 0);
-        h.focus("cm-norm");
-        h.press_settle("left");
-        assert!(h.read(|t| t.confusion_norm));
-
-        // Moving over the already-selected cell transfers control to the pointer.
-        let cell_quad = quads_in(h.scene(), |q| {
-            q.corner_radii.top_left == px(3.).scale(1.)
-                && q.bounds.size.height == px(30.).scale(1.)
-                && q.border_widths.top == px(2.).scale(1.)
-        })
-        .into_iter()
-        .next()
-        .expect("visible selected confusion cell quad")
-        .bounds;
-        let cx_pt = f64::from(cell_quad.center().x) as f32;
-        let cy_pt = f64::from(cell_quad.center().y) as f32;
-        h.hover(cx_pt, cy_pt);
-        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (Some((72, 74)), true));
-        // Moving the pointer out of the matrix clears the hovered cell.
-        h.hover(10., 10.);
-        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (None, false));
-        // Hovering again then navigating with keyboard hands ownership back to keyboard selection.
-        h.hover(cx_pt, cy_pt);
-        h.focus("cm-grid");
-        h.press_settle("right");
-        assert_eq!(h.read(|t| (t.cm_cell, t.cm_hovered)), (Some((72, 75)), false));
-        h.hover(10., 10.);
-        assert_eq!(h.read(|t| t.cm_cell), Some((72, 75)));
+        assert!(header_glyphs >= 6, "Missed heading aligned above Missed column (got {header_glyphs})");
     }
 }

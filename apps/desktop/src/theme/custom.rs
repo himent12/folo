@@ -23,13 +23,9 @@ pub const RESERVED_ID: &str = "system";
 
 const KEYS: [&str; 7] = ["folo_theme", "id", "name", "mode", "base", "description", "color"];
 
-/// Parse and validate theme file bytes (strips one leading UTF-8 BOM, checks UTF-8 and JSON).
-pub fn parse_bytes(bytes: &[u8]) -> Result<CustomTheme, String> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| "(file): not UTF-8 text".to_string())?;
-    let v: Value = serde_json::from_str(text)
-        .map_err(|e| format!("(file): not valid JSON (line {}, column {})", e.line(), e.column()))?;
-    parse_value(&v)
+crate::impl_fns! {
+    /// Parse and validate theme file bytes (strips one leading UTF-8 BOM, checks UTF-8 and JSON).
+    pub fn parse_bytes(bytes: &[u8]) -> Result<CustomTheme, String> => { let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes); let text = std::str::from_utf8(bytes).map_err(|_| "(file): not UTF-8 text".to_string())?; let v: Value = serde_json::from_str(text) .map_err(|e| format!("(file): not valid JSON (line {}, column {})", e.line(), e.column()))?; parse_value(&v) };
 }
 
 #[cfg(test)]
@@ -110,10 +106,8 @@ pub fn parse_value(v: &Value) -> Result<CustomTheme, String> {
     })
 }
 
-fn within(table: &[(u32, u32)], c: char) -> bool {
-    let c = c as u32;
-    let i = table.partition_point(|&(_, hi)| hi < c);
-    table.get(i).is_some_and(|&(lo, _)| lo <= c)
+crate::impl_fns! {
+    fn within(table: &[(u32, u32)], c: char) -> bool => { let c = c as u32; let i = table.partition_point(|&(_, hi)| hi < c); table.get(i).is_some_and(|&(lo, _)| lo <= c) };
 }
 
 fn name_problem(name: &str) -> Option<&'static str> {
@@ -194,14 +188,9 @@ fn not_colour(at: &str) -> String {
     format!("{at}: not a #RRGGBB or #RRGGBBAA colour")
 }
 
-/// Parse `#RRGGBB` or `#RRGGBBAA` (either case).
-fn colour(v: &Value) -> Option<folo_ui::Hsla> {
-    let hex = v.as_str()?.strip_prefix('#')?;
-    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let n = u32::from_str_radix(hex, 16).ok()?;
-    Some(rgba32(if hex.len() == 6 { n << 8 | 0xFF } else { n }))
+crate::impl_fns! {
+    /// Parse `#RRGGBB` or `#RRGGBBAA` (either case).
+    fn colour(v: &Value) -> Option<folo_ui::Hsla> => { let hex = v.as_str()?.strip_prefix('#')?; if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; } let n = u32::from_str_radix(hex, 16).ok()?; Some(rgba32(if hex.len() == 6 { n << 8 | 0xFF } else { n })) };
 }
 
 #[cfg(test)]
@@ -222,14 +211,8 @@ mod tests {
         }
     }"##;
 
-    fn case_bytes(case: &Value) -> Option<Vec<u8>> {
-        if let Some(hex) = case.get("hex") {
-            let d = |c: u8| (c as char).to_digit(16).unwrap() as u8;
-            return Some(
-                hex.as_str().unwrap().as_bytes().chunks(2).map(|p| d(p[0]) << 4 | d(p[1])).collect(),
-            );
-        }
-        case.get("text").map(|t| t.as_str().unwrap().as_bytes().to_vec())
+    crate::impl_fns! {
+        fn case_bytes(case: &Value) -> Option<Vec<u8>> => { if let Some(hex) = case.get("hex") { let d = |c: u8| (c as char).to_digit(16).unwrap() as u8; return Some( hex.as_str().unwrap().as_bytes().chunks(2).map(|p| d(p[0]) << 4 | d(p[1])).collect(), ); } case.get("text").map(|t| t.as_str().unwrap().as_bytes().to_vec()) };
     }
 
     #[test]

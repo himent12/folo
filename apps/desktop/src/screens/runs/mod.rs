@@ -65,72 +65,14 @@ crate::impl_fns! {
     /// Linear y-axis ceiling for non-negative values: a nice tick ≥5% above `hi`, or `1.0`.
     pub(super) fn linear_top(hi: f32, ticks: usize) -> f32 => if !hi.is_finite() || hi <= 0. { 1.0 } else { let top = hi * 1.05; let step = crate::charts::nice_step(top, ticks); if !step.is_finite() || step <= 0. { top } else { (top / step).ceil() * step } };
     pub(super) fn two_col(a: AnyElement, b: AnyElement, fa: f32, fb: f32, stack: bool, wrap_stack: bool) -> Div => if stack { if wrap_stack { vstack(16.).pair(div().flex().child(a), div().flex().child(b)) } else { vstack(16.).pair(a, b) } } else { let cell = |e: AnyElement, f: f32| div().flex().min_w_0().flex_grow().flex_basis(folo_ui::relative(f)).child(e); div().flex().gap(px(16.)).pair(cell(a, fa), cell(b, fb)) };
-}
-
-/// A log axis over positive values `lo..=hi` (5 % headroom, at least one doubling tall).
-pub(super) fn log_range(lo: f32, hi: f32) -> (f32, f32) {
-    if !lo.is_finite() || hi.is_nan() || hi <= 0. {
-        return (0.5, 4.);
-    }
-    let lo = lo.max(1e-6);
-    let y0 = 2f32.powi(lo.log2().floor() as i32);
-    let y1 = 2f32.powi((hi.max(lo) * 1.05).log2().ceil() as i32).max(y0 * 2.);
-    (y0, y1)
-}
-
-/// Builds a `HoverFn` that updates a chart hover slot `(Option<f32>, Option<&'static str>)` via `chart_hovered`.
-pub(super) fn hover_cb(
-    view: folo_ui::WeakEntity<FoloApp>,
-    id: &'static str,
-    slot: fn(&mut FoloApp) -> (&mut Option<f32>, &mut Option<&'static str>),
-) -> HoverFn {
-    Rc::new(move |f, _, cx| {
-        view.update(cx, |this, cx| {
-            let (hv, ho) = slot(this);
-            if let Some(next) = chart_hovered(*ho, id, f)
-                && (*hv, *ho) != next
-            {
-                (*hv, *ho) = next;
-                cx.notify();
-            }
-        })
-        .ok();
-    })
-}
-
-/// Shared panel frame for Run Detail and Multi-Run Compare custom chart cards.
-pub(super) fn chart_card(
-    t: &Theme,
-    head: Div,
-    legend_row: Div,
-    plot: AnyElement,
-    plot_pb: f32,
-    footer: Option<Div>,
-) -> Div {
-    let mut inner =
-        div().w_full().col().min_w_0().trio(head, legend_row, div().px(px(12.)).pb(px(plot_pb)).child(plot));
-    if let Some(f) = footer {
-        inner = inner.child(div().px(px(16.)).pb(px(8.)).child(f));
-    }
-    panel(t).grow().child(inner)
-}
-
-/// Applies Up/Down/PageUp/PageDown/Home/End scrolling on `s`, returning `(new_y, max_y)`.
-pub(super) fn scroll_key_offset(s: &ScrollHandle, step: f32, key: &str) -> Option<(Pixels, Pixels)> {
-    let (y, max) = (-s.offset().y, s.max_offset().height);
-    let page = (s.bounds().size.height - px(step)).max(px(step));
-    let to = match key {
-        "up" => y - px(step),
-        "down" => y + px(step),
-        "pageup" => y - page,
-        "pagedown" => y + page,
-        "home" => px(0.),
-        "end" => max,
-        _ => return None,
-    }
-    .clamp(px(0.), max);
-    s.set_offset(folo_ui::point(s.offset().x, -to));
-    Some((to, max))
+    /// A log axis over positive values `lo..=hi` (5 % headroom, at least one doubling tall).
+    pub(super) fn log_range(lo: f32, hi: f32) -> (f32, f32) => { if !lo.is_finite() || hi.is_nan() || hi <= 0. { return (0.5, 4.); } let lo = lo.max(1e-6); let y0 = 2f32.powi(lo.log2().floor() as i32); let y1 = 2f32.powi((hi.max(lo) * 1.05).log2().ceil() as i32).max(y0 * 2.); (y0, y1) };
+    /// Builds a `HoverFn` that updates a chart hover slot `(Option<f32>, Option<&'static str>)` via `chart_hovered`.
+    pub(super) fn hover_cb(view: folo_ui::WeakEntity<FoloApp>, id: &'static str, slot: fn(&mut FoloApp) -> (&mut Option<f32>, &mut Option<&'static str>),) -> HoverFn => Rc::new(move |f, _, cx| { view.update(cx, |this, cx| { let (hv, ho) = slot(this); if let Some(next) = chart_hovered(*ho, id, f) && (*hv, *ho) != next { (*hv, *ho) = next; cx.notify(); } }) .ok(); });
+    /// Shared panel frame for Run Detail and Multi-Run Compare custom chart cards.
+    pub(super) fn chart_card(t: &Theme, head: Div, legend_row: Div, plot: AnyElement, plot_pb: f32, footer: Option<Div>,) -> Div => { let mut inner = div().w_full().col().min_w_0().trio(head, legend_row, div().px(px(12.)).pb(px(plot_pb)).child(plot)); if let Some(f) = footer { inner = inner.child(div().px(px(16.)).pb(px(8.)).child(f)); } panel(t).grow().child(inner) };
+    /// Applies Up/Down/PageUp/PageDown/Home/End scrolling on `s`, returning `(new_y, max_y)`.
+    pub(super) fn scroll_key_offset(s: &ScrollHandle, step: f32, key: &str) -> Option<(Pixels, Pixels)> => { let (y, max) = (-s.offset().y, s.max_offset().height); let page = (s.bounds().size.height - px(step)).max(px(step)); let to = match key { "up" => y - px(step), "down" => y + px(step), "pageup" => y - page, "pagedown" => y + page, "home" => px(0.), "end" => max, _ => return None, } .clamp(px(0.), max); s.set_offset(folo_ui::point(s.offset().x, -to)); Some((to, max)) };
 }
 
 impl FoloApp {

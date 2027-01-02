@@ -86,22 +86,9 @@ crate::impl_fns! {
     fn mix_hsla(h: u64, c: &Hsla) -> u64 => mix_f4(h, c.h, c.s, c.l, c.a);
     #[inline]
     fn mix_corners(h: u64, c: &Corners<ScaledPixels>) -> u64 => mix_f4(h, c.top_left.0, c.top_right.0, c.bottom_right.0, c.bottom_left.0);
-}
-
-fn mix_background(mut h: u64, b: &Background) -> u64 {
-    h = mix_hsla(mix(h, b.tag as u64 | (b.color_space as u64) << 8), &b.solid);
-    if b.tag != BackgroundTag::Solid {
-        h = mix(h, b.gradient_angle_or_pattern_height.to_bits() as u64);
-        for s in &b.colors {
-            h = mix(mix_hsla(h, &s.color), s.percentage.to_bits() as u64);
-        }
-    }
-    h
-}
-
-/// Shadow bounds expanded by three blur radii (the shader's margin).
-pub(crate) fn shadow_bounds(b: &Bounds<ScaledPixels>, blur: f32) -> Bounds<ScaledPixels> {
-    b.dilate(ScaledPixels(3.0 * blur))
+    fn mix_background(mut h: u64, b: &Background) -> u64 => { h = mix_hsla(mix(h, b.tag as u64 | (b.color_space as u64) << 8), &b.solid); if b.tag != BackgroundTag::Solid { h = mix(h, b.gradient_angle_or_pattern_height.to_bits() as u64); for s in &b.colors { h = mix(mix_hsla(h, &s.color), s.percentage.to_bits() as u64); } } h };
+    /// Shadow bounds expanded by three blur radii (the shader's margin).
+    pub(crate) fn shadow_bounds(b: &Bounds<ScaledPixels>, blur: f32) -> Bounds<ScaledPixels> => b.dilate(ScaledPixels(3.0 * blur));
 }
 
 struct Clips {
@@ -110,33 +97,13 @@ struct Clips {
 }
 
 impl Clips {
-    #[inline]
-    fn resolve_clip(&mut self, clip: &Bounds<ScaledPixels>) -> (IRect, IRect) {
-        let key = [clip.origin.x.0, clip.origin.y.0, clip.size.width.0, clip.size.height.0].map(f32::to_bits);
-        match self.last {
-            Some((k, raw, clipped)) if k == key => (raw, clipped),
-            _ => {
-                let raw = bounds_rect(clip);
-                let clipped = raw.intersect(&self.frame);
-                self.last = Some((key, raw, clipped));
-                (raw, clipped)
-            }
-        }
-    }
-
-    #[inline]
-    fn rect(&mut self, bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> IRect {
-        self.rect_with_raw(bounds, clip).0
-    }
-
-    #[inline]
-    fn rect_with_raw(
-        &mut self,
-        bounds: &Bounds<ScaledPixels>,
-        clip: &Bounds<ScaledPixels>,
-    ) -> (IRect, IRect) {
-        let (raw, clipped) = self.resolve_clip(clip);
-        (if clipped.is_empty() { IRect::EMPTY } else { bounds_rect(bounds).intersect(&clipped) }, raw)
+    crate::impl_fns! {
+        #[inline]
+        fn resolve_clip(&mut self, clip: &Bounds<ScaledPixels>) -> (IRect, IRect) => { let key = [clip.origin.x.0, clip.origin.y.0, clip.size.width.0, clip.size.height.0].map(f32::to_bits); match self.last { Some((k, raw, clipped)) if k == key => (raw, clipped), _ => { let raw = bounds_rect(clip); let clipped = raw.intersect(&self.frame); self.last = Some((key, raw, clipped)); (raw, clipped) } } };
+        #[inline]
+        fn rect(&mut self, bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> IRect => self.rect_with_raw(bounds, clip).0;
+        #[inline]
+        fn rect_with_raw(&mut self, bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>,) -> (IRect, IRect) => { let (raw, clipped) = self.resolve_clip(clip); (if clipped.is_empty() { IRect::EMPTY } else { bounds_rect(bounds).intersect(&clipped) }, raw) };
     }
 }
 

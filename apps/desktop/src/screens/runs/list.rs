@@ -480,17 +480,9 @@ impl FoloApp {
     }
 }
 
-/// Sorts `runs` stably by `(column_key, descending)`. Missing or non-finite values always sort last.
-fn sort_runs(runs: &mut [(usize, &Run)], sort: Option<(&str, bool)>, now: i64) {
-    let Some((k, desc)) = sort else { return };
-    let score = |r: &Run| -> Option<f64> {
-        match k {
-            "best" => r.best.as_ref().map(|b| b.map50_95 as f64),
-            "duration" => duration_of(r, now),
-            _ => time::parse(&r.created).map(|t| t as f64),
-        }
-    };
-    runs.sort_by(|(_, a), (_, b)| crate::screens::kit::cmp_opt_f64(score(a), score(b), desc));
+crate::impl_fns! {
+    /// Sorts `runs` stably by `(column_key, descending)`. Missing or non-finite values always sort last.
+    fn sort_runs(runs: &mut [(usize, &Run)], sort: Option<(&str, bool)>, now: i64) => { let Some((k, desc)) = sort else { return }; let score = |r: &Run| -> Option<f64> { match k { "best" => r.best.as_ref().map(|b| b.map50_95 as f64), "duration" => duration_of(r, now), _ => time::parse(&r.created).map(|t| t as f64), } }; runs.sort_by(|(_, a), (_, b)| crate::screens::kit::cmp_opt_f64(score(a), score(b), desc)); };
 }
 
 /// Family totals span the whole list. Scale totals respect the selected family.

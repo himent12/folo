@@ -7,18 +7,8 @@ use crate::api::{ApiError, LabelJob};
 use crate::label::{LABEL_VAL_FRACTIONS, parse_class_list};
 
 impl FoloApp {
-    fn folder_row(
-        &self,
-        t: &Theme,
-        input: folo_ui::Entity<crate::input::TextInput>,
-        browse_key: &'static str,
-        on_browse: impl AppFn,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> Div {
-        let path_el = text_box(t, self, input, true, 34., w, cx).w_full();
-        let browse = self.kit(w, cx).sec(browse_key, "Browse…", "icons/folder-open.svg", on_browse);
-        hstack(8.).pair(flex_cell(path_el), browse)
+    crate::impl_fns! {
+        fn folder_row(&self, t: &Theme, input: folo_ui::Entity<crate::input::TextInput>, browse_key: &'static str, on_browse: impl AppFn, w: &Window, cx: &mut Cx<'_>,) -> Div => { let path_el = text_box(t, self, input, true, 34., w, cx).w_full(); let browse = self.kit(w, cx).sec(browse_key, "Browse…", "icons/folder-open.svg", on_browse); hstack(8.).pair(flex_cell(path_el), browse) };
     }
 
     #[allow(clippy::too_many_arguments)]

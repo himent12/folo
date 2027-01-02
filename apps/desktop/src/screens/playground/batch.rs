@@ -322,17 +322,10 @@ impl<'a> BatchView<'a> {
 }
 
 impl FoloApp {
-    /// Updates the Single-mode class filter (or clears both `play_class` and any active
-    /// `BatchQaFilter::ByClass`), clears stale hover state, and reconciles the staged batch item.
-    pub(crate) fn set_play_single_class(&mut self, class: Option<u32>, cx: &mut Cx<'_>) {
-        self.play_class = class;
-        if matches!(self.play_batch.qa_filter, BatchQaFilter::ByClass(_)) {
-            self.play_batch.qa_filter = BatchQaFilter::All;
-        }
-        self.clear_play_hover();
-        self.play_compare.clear_hover();
-        self.reconcile_play_batch_active(cx);
-        cx.notify();
+    crate::impl_fns! {
+        /// Updates the Single-mode class filter (or clears both `play_class` and any active
+        /// `BatchQaFilter::ByClass`), clears stale hover state, and reconciles the staged batch item.
+        pub(crate) fn set_play_single_class(&mut self, class: Option<u32>, cx: &mut Cx<'_>) => { self.play_class = class; if matches!(self.play_batch.qa_filter, BatchQaFilter::ByClass(_)) { self.play_batch.qa_filter = BatchQaFilter::All; } self.clear_play_hover(); self.play_compare.clear_hover(); self.reconcile_play_batch_active(cx); cx.notify(); };
     }
 }
 
@@ -341,17 +334,8 @@ mod tests {
     use super::super::test_util::{batch_done, batch_result, sbox, sbox_rect};
     use super::*;
 
-    fn view<'a>(batch: &'a PlayBatchState, overrides: &'a BTreeMap<u32, f32>) -> BatchView<'a> {
-        BatchView {
-            batch,
-            model_id: Some("m_1"),
-            iou: crate::screens::playground::PlayIou::new(0.7, false),
-            target: None,
-            conf: 0.25,
-            per_class: overrides,
-            class: None,
-            e2e: false,
-        }
+    crate::impl_fns! {
+        fn view['a](batch: &'a PlayBatchState, overrides: &'a BTreeMap<u32, f32>) -> BatchView<'a> => BatchView { batch, model_id: Some("m_1"), iou: crate::screens::playground::PlayIou::new(0.7, false), target: None, conf: 0.25, per_class: overrides, class: None, e2e: false, };
     }
 
     #[test]

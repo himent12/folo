@@ -41,17 +41,8 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub fn close_synth(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        if let Some(f) = self.synth.take().filter(|f| f.submitting) {
-            self.toast_detail(
-                Tone::Info,
-                format!("Generating {} in the background", f.sent_name),
-                "It's added to Datasets when it's ready.",
-                cx,
-            );
-        }
-        self.restore_focus(window);
-        cx.notify();
+    crate::impl_fns! {
+        pub fn close_synth(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { if let Some(f) = self.synth.take().filter(|f| f.submitting) { self.toast_detail( Tone::Info, format!("Generating {} in the background", f.sent_name), "It's added to Datasets when it's ready.", cx, ); } self.restore_focus(window); cx.notify(); };
     }
 
     pub fn submit_synth(&mut self, _window: &mut Window, cx: &mut Cx<'_>) {
@@ -146,16 +137,9 @@ impl FoloApp {
         );
     }
 
-    /// Shows a run that the server has just resumed. Answers that are still on their way are from before.
-    pub(super) fn follow_resumed(&mut self, run: Run, cx: &mut Cx<'_>) {
-        let rid = run.id.clone();
-        self.replace_run(run, cx);
-        self.reset_run_stream(&rid);
-        self.store.reset_for_resume(&rid);
-        for what in ["metrics", "logs", "samples"] {
-            self.history_ticket(&rid, what);
-        }
-        self.resubscribe(rid, cx);
+    crate::impl_fns! {
+        /// Shows a run that the server has just resumed. Answers that are still on their way are from before.
+        pub(super) fn follow_resumed(&mut self, run: Run, cx: &mut Cx<'_>) => { let rid = run.id.clone(); self.replace_run(run, cx); self.reset_run_stream(&rid); self.store.reset_for_resume(&rid); for what in ["metrics", "logs", "samples"] { self.history_ticket(&rid, what); } self.resubscribe(rid, cx); };
     }
 
     /// Moves a queued run in the training queue (`queue_control`).

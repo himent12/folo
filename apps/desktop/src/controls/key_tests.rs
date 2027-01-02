@@ -5,15 +5,9 @@ use crate::app::Route;
 use crate::app::test_helpers::AppHarness;
 use crate::theme::Mode;
 
-fn open_keyed() -> AppHarness {
-    AppHarness::open_keys(1280., 800., Mode::Dark)
-}
-
-fn new_bench_open() -> AppHarness {
-    let mut h = open_keyed();
-    h.nav(Route::Benches);
-    h.drive_frame(|this, w, cx| this.open_new_bench(w, cx));
-    h
+crate::impl_fns! {
+    fn open_keyed() -> AppHarness => AppHarness::open_keys(1280., 800., Mode::Dark);
+    fn new_bench_open() -> AppHarness => { let mut h = open_keyed(); h.nav(Route::Benches); h.drive_frame(|this, w, cx| this.open_new_bench(w, cx)); h };
 }
 
 #[test]
@@ -168,16 +162,65 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
     });
     h.press("tab");
     h.drive(|this, w, _| assert!(this.inspector_focus.is_focused(w)));
-}
 
-#[test]
-fn tiny_charts_do_not_panic_or_emit_nan_hover() {
+    // Accessible chart readout & public option descriptions.
+    use super::accessibility::{choice, dropdown, slider_name};
+    use folo_ui::AccessibleRole;
+    h.close_inspector();
+    h.nav(Route::Run("run_52e8".into()));
+    h.focus("run-charts");
+    let read = |h: &mut AppHarness| {
+        h.read(|t| t.run_chart_readout(1. / t.store.run("run_52e8").unwrap().epochs as f32))
+    };
+    h.press("home");
+    let first = read(&mut h);
+    assert!(first.starts_with("Validation, epoch 1, mAP50-95"), "{first}");
+    h.press("end");
+    assert_ne!(first, read(&mut h));
+    for title in ["Raw training loss", "Precision and recall", "Learning rate", "Throughput"] {
+        h.press("down");
+        let v = read(&mut h);
+        assert!(v.starts_with(title) && v.contains(", epoch "), "{v}");
+    }
+    assert!(
+        choice("private", Some("content"), true).is_none()
+            && slider_name("private").is_none()
+            && dropdown("private", 0, 0, false, &[false], None).is_none()
+    );
+    assert_eq!(
+        choice("nr-device", Some("private device name"), true),
+        Some(("Device", AccessibleRole::Choice { value: "Custom device".into(), enabled: true }))
+    );
+    assert_eq!(
+        dropdown("nr-dataset", 0, 1, true, &[false, false], Some("45 images".into())),
+        Some((
+            "Training dataset",
+            AccessibleRole::ComboBox {
+                value: "2 of 2, highlighted, 45 images".into(),
+                expanded: true,
+                enabled: true
+            }
+        ))
+    );
+    assert_eq!(
+        dropdown("play-model", 0, 0, false, &[], None),
+        Some((
+            "Model",
+            AccessibleRole::ComboBox { value: "No options".into(), expanded: false, enabled: false }
+        ))
+    );
+    h.mutate_settle(|t| {
+        let seg = Model { imgsz: 96, task: Some("segment".into()), ..t.model_list()[0].clone() };
+        t.model_list_mut().insert(0, seg);
+    });
+    let opt0 = h.read(|t| t.public_option("play-model", 0)).unwrap();
+    assert!(opt0.contains(" pixels") && !opt0.contains(" 96 pixels"), "{opt0}");
+
+    // Tiny charts do not panic or emit NaN hover.
     use folo_ui::{
         IntoElement, Modifiers, MouseMoveEvent, ParentElement, PlatformInput, Styled, div, point, px,
     };
-    use std::cell::Cell;
-    use std::rc::Rc;
-    use std::sync::Arc;
+    use std::{cell::Cell, rc::Rc, sync::Arc};
     struct TinyCharts(Rc<Cell<bool>>);
     impl folo_ui::Render for TinyCharts {
         fn render(&mut self, _: &mut folo_ui::Window, cx: &mut folo_ui::Context<Self>) -> impl IntoElement {
@@ -220,63 +263,4 @@ fn tiny_charts_do_not_panic_or_emit_nan_hover() {
     );
     app.frame(win.into());
     assert!(!saw_nan.get());
-}
-
-#[test]
-fn accessible_chart_readout_and_public_descriptions() {
-    use super::accessibility::{choice, dropdown, slider_name};
-    use folo_ui::AccessibleRole;
-
-    let mut h = open_keyed();
-    h.nav(Route::Run("run_52e8".into()));
-    h.focus("run-charts");
-    let read = |h: &mut AppHarness| {
-        h.read(|t| t.run_chart_readout(1. / t.store.run("run_52e8").unwrap().epochs as f32))
-    };
-    h.press("home");
-    let first = read(&mut h);
-    assert!(first.starts_with("Validation, epoch 1, mAP50-95"), "{first}");
-    h.press("end");
-    assert_ne!(first, read(&mut h));
-    for title in ["Raw training loss", "Precision and recall", "Learning rate", "Throughput"] {
-        h.press("down");
-        let v = read(&mut h);
-        assert!(v.starts_with(title) && v.contains(", epoch "), "{v}");
-    }
-
-    assert!(
-        choice("private", Some("content"), true).is_none()
-            && slider_name("private").is_none()
-            && dropdown("private", 0, 0, false, &[false], None).is_none()
-    );
-    assert_eq!(
-        choice("nr-device", Some("private device name"), true),
-        Some(("Device", AccessibleRole::Choice { value: "Custom device".into(), enabled: true }))
-    );
-    assert_eq!(
-        dropdown("nr-dataset", 0, 1, true, &[false, false], Some("45 images".into())),
-        Some((
-            "Training dataset",
-            AccessibleRole::ComboBox {
-                value: "2 of 2, highlighted, 45 images".into(),
-                expanded: true,
-                enabled: true
-            }
-        ))
-    );
-    assert_eq!(
-        dropdown("play-model", 0, 0, false, &[], None),
-        Some((
-            "Model",
-            AccessibleRole::ComboBox { value: "No options".into(), expanded: false, enabled: false }
-        ))
-    );
-
-    // The model menus leave out models of other tasks, and the descriptions follow the menus.
-    h.mutate_settle(|t| {
-        let seg = Model { imgsz: 96, task: Some("segment".into()), ..t.model_list()[0].clone() };
-        t.model_list_mut().insert(0, seg);
-    });
-    let first = h.read(|t| t.public_option("play-model", 0)).unwrap();
-    assert!(first.contains(" pixels") && !first.contains(" 96 pixels"), "{first}");
 }

@@ -86,81 +86,20 @@ impl HeadlessApp {
         pub fn set_system_appearance(&mut self, a: crate::WindowAppearance) => { self.platform.set_appearance(a); self.run_until_idle(); };
         /// Delivers a platform window hover-status change.
         #[track_caller] pub fn set_window_hovered(&mut self, w: AnyWindowHandle, h: bool) => self.with_window(w, "set_window_hovered", |w, cx| w.on_hover_status_change(h, cx));
-    }
-
-    #[track_caller]
-    fn with_window<R>(
-        &mut self,
-        window: AnyWindowHandle,
-        op: &str,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> R {
-        self.app
-            .update(|cx| cx.update_window(window, |_, w, cx| f(w, cx)))
-            .unwrap_or_else(|_| panic!("{op}: the window is not open"))
-    }
-
-    /// Draws `window` if dirty (or advances paint animations) and returns its framebuffer.
-    #[track_caller]
-    pub fn frame(&mut self, window: AnyWindowHandle) -> &Framebuffer {
-        let mut fb = std::mem::take(&mut self.framebuffer);
-        self.with_window(window, "frame", |w, cx| {
-            w.on_request_frame(RequestFrameOptions::default(), cx);
-            fb.clone_from(&w.framebuffer);
-        });
-        self.framebuffer = fb;
-        &self.framebuffer
-    }
-
-    /// The last painted display list of `window`.
-    #[track_caller]
-    pub fn scene(&mut self, window: AnyWindowHandle) -> &Scene {
-        let mut sc = std::mem::take(&mut self.scene);
-        self.with_window(window, "scene", |w, _| sc.clone_from(&w.rendered_frame.scene));
-        self.scene = sc;
-        &self.scene
-    }
-
-    /// Draws until two consecutive frames match or `window` stops wanting frames (up to `max_frames`).
-    pub fn settle(&mut self, window: AnyWindowHandle, max_frames: usize) -> bool {
-        self.run_until_idle();
-        let mut previous: Option<Framebuffer> = None;
-        for _ in 0..max_frames {
-            let frame = self.frame(window).clone();
-            self.run_until_idle();
-            if previous.as_ref() == Some(&frame) || !self.wants_frame(window) {
-                return true;
-            }
-            previous = Some(frame);
-        }
-        false
-    }
-
-    /// Draws while advancing the fake clock in `step` increments until idle or `max_time` elapses.
-    pub fn settle_advancing(&mut self, window: AnyWindowHandle, max_time: Duration, step: Duration) -> bool {
-        self.run_until_idle();
-        let mut elapsed = Duration::ZERO;
-        loop {
-            self.frame(window);
-            self.run_until_idle();
-            if !self.wants_frame(window) {
-                return true;
-            }
-            if elapsed >= max_time {
-                return false;
-            }
-            self.advance_clock(step);
-            elapsed += step;
-        }
-    }
-
-    /// Resizes `window` to `size` (logical px), delivering the platform resize callback.
-    #[track_caller]
-    pub fn resize_window(&mut self, window: AnyWindowHandle, size: Size<Pixels>) {
-        self.with_window(window, "resize_window", |w, cx| {
-            let scale = w.scale_factor();
-            w.platform_window.resize(size);
-            w.on_resize(size, scale, cx);
-        });
+        #[track_caller]
+        fn with_window[R](&mut self, window: AnyWindowHandle, op: &str, f: impl FnOnce(&mut Window, &mut App) -> R,) -> R => self.app .update(|cx| cx.update_window(window, |_, w, cx| f(w, cx))) .unwrap_or_else(|_| panic!("{op}: the window is not open"));
+        /// Draws `window` if dirty (or advances paint animations) and returns its framebuffer.
+        #[track_caller]
+        pub fn frame(&mut self, window: AnyWindowHandle) -> &Framebuffer => { let mut fb = std::mem::take(&mut self.framebuffer); self.with_window(window, "frame", |w, cx| { w.on_request_frame(RequestFrameOptions::default(), cx); fb.clone_from(&w.framebuffer); }); self.framebuffer = fb; &self.framebuffer };
+        /// The last painted display list of `window`.
+        #[track_caller]
+        pub fn scene(&mut self, window: AnyWindowHandle) -> &Scene => { let mut sc = std::mem::take(&mut self.scene); self.with_window(window, "scene", |w, _| sc.clone_from(&w.rendered_frame.scene)); self.scene = sc; &self.scene };
+        /// Draws until two consecutive frames match or `window` stops wanting frames (up to `max_frames`).
+        pub fn settle(&mut self, window: AnyWindowHandle, max_frames: usize) -> bool => { self.run_until_idle(); let mut previous: Option<Framebuffer> = None; for _ in 0..max_frames { let frame = self.frame(window).clone(); self.run_until_idle(); if previous.as_ref() == Some(&frame) || !self.wants_frame(window) { return true; } previous = Some(frame); } false };
+        /// Draws while advancing the fake clock in `step` increments until idle or `max_time` elapses.
+        pub fn settle_advancing(&mut self, window: AnyWindowHandle, max_time: Duration, step: Duration) -> bool => { self.run_until_idle(); let mut elapsed = Duration::ZERO; loop { self.frame(window); self.run_until_idle(); if !self.wants_frame(window) { return true; }; if elapsed >= max_time { return false; } self.advance_clock(step); elapsed += step; } };
+        /// Resizes `window` to `size` (logical px), delivering the platform resize callback.
+        #[track_caller]
+        pub fn resize_window(&mut self, window: AnyWindowHandle, size: Size<Pixels>) => { self.with_window(window, "resize_window", |w, cx| { let scale = w.scale_factor(); w.platform_window.resize(size); w.on_resize(size, scale, cx); }); };
     }
 }

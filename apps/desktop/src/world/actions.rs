@@ -45,16 +45,8 @@ impl CreatedWorldSession {
 }
 
 impl Drop for CreatedWorldSession {
-    fn drop(&mut self) {
-        if let Some(sess) = self.session.take() {
-            let api = self.api.clone();
-            let id = sess.id;
-            self.bg
-                .spawn(async move {
-                    let _ = api.world_delete_session(&id);
-                })
-                .detach();
-        }
+    crate::impl_fns! {
+        fn drop(&mut self) => if let Some(sess) = self.session.take() { let api = self.api.clone(); let id = sess.id; self.bg .spawn(async move { let _ = api.world_delete_session(&id); }) .detach(); };
     }
 }
 
@@ -99,18 +91,8 @@ pub fn build_counterfactual_branches(space: &WorldActionSpace) -> Vec<(String, V
     }
 }
 
-fn decode_session_frame(
-    api: &dyn Backend,
-    session_id: &str,
-    frame: &WorldStepFrame,
-) -> ApiResult<Arc<RenderImage>> {
-    let key =
-        frame.url.as_deref().and_then(frame_key_from_url).ok_or_else(|| {
-            ApiError::new("bad_response", "World session response did not include a frame URL")
-        })?;
-    let data = api.world_session_frame(session_id, &key)?;
-    world_frame_image(data)
-        .ok_or_else(|| ApiError::new("bad_response", "Couldn’t display the current frame."))
+crate::impl_fns! {
+    fn decode_session_frame(api: &dyn Backend, session_id: &str, frame: &WorldStepFrame,) -> ApiResult<Arc<RenderImage>> => { let key = frame.url.as_deref().and_then(frame_key_from_url).ok_or_else(|| { ApiError::new("bad_response", "World session response did not include a frame URL") })?; let data = api.world_session_frame(session_id, &key)?; world_frame_image(data) .ok_or_else(|| ApiError::new("bad_response", "Couldn’t display the current frame.")) };
 }
 
 impl FoloApp {
@@ -129,18 +111,7 @@ impl FoloApp {
         /// finished runs and refreshes `world.models` when any run transitions to a terminal state.
         pub fn poll_world_active_runs(&mut self, cx: &mut Cx<'_>) => if self.world.has_active_run() { self.refresh_world_runs(cx); };
         pub fn world_open_model_in_playground(&mut self, model_id: String, cx: &mut Cx<'_>) => { self.world_select_model(model_id, cx); self.world.tab = WorldTab::Playground; self.world_start_session(cx); };
-    }
-
-    fn world_begin_session_op(&mut self, clear_rollout: bool) -> (u64, u64) {
-        self.world.session_seq += 1;
-        self.world.rollout_seq += 1;
-        self.world.session_busy = true;
-        self.world.session_error = None;
-        self.world.rollout_busy = false;
-        if clear_rollout {
-            self.world.rollout_error = None;
-        }
-        (self.world.epoch, self.world.session_seq)
+        fn world_begin_session_op(&mut self, clear_rollout: bool) -> (u64, u64) => { self.world.session_seq += 1; self.world.rollout_seq += 1; self.world.session_busy = true; self.world.session_error = None; self.world.rollout_busy = false; if clear_rollout { self.world.rollout_error = None; } (self.world.epoch, self.world.session_seq) };
     }
 
     fn world_apply_default_model(&mut self, list: &WorldModelList) {
@@ -160,55 +131,15 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn fetch_world<T: Send + 'static>(
-        &mut self,
-        cx: &mut Cx<'_>,
-        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
-        on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static,
-    ) {
-        self.fetch_epoch(|a| a.world.epoch, cx, call, on_done);
-    }
-
-    fn world_fetch_if_needed<T: Send + 'static>(
-        &mut self,
-        slot: fn(&mut Self) -> &mut Load<T>,
-        call: fn(&dyn Backend) -> ApiResult<T>,
-        on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static,
-        cx: &mut Cx<'_>,
-    ) {
-        self.fetch_slot_epoch(|a| a.world.epoch, slot, call, on_done, cx);
-    }
-
-    /// Closes any active Playground session on its originating backend, drops GPU textures, and
-    /// bumps `session_seq` + `rollout_seq` so in-flight requests are discarded cleanly.
-    pub(super) fn world_invalidate_session(&mut self, cx: &mut Cx<'_>) {
-        if let Some((id, api)) = self.world_take_session_handle() {
-            spawn_delete_world_session(api, id, cx);
-        }
-        self.world_drop_textures(cx);
-        self.world.session_seq += 1;
-        self.world.rollout_seq += 1;
-        (
-            self.world.session_busy,
-            self.world.session_error,
-            self.world.rollout_busy,
-            self.world.rollout_error,
-        ) = (false, None, false, None);
-        self.world_reset_step_stats(None);
-    }
-
-    /// Drops cached World Models state, closes any live server session on its originating backend,
-    /// and releases GPU textures (on backend switch or Retry).
-    pub fn clear_world(&mut self, cx: &mut Cx<'_>) {
-        if let Some((id, api)) = self.world_take_session_handle() {
-            spawn_delete_world_session(api, id, cx);
-        }
-        self.clear_world_episodes(cx);
-        let mut textures = self.world.take_textures();
-        textures.append(&mut self.world.rl.frames);
-        crate::app::drop_textures(textures, cx);
-        self.world =
-            super::WorldState { epoch: self.world.epoch + 1, tab: self.world.tab, ..Default::default() };
+    crate::impl_fns! {
+        pub(super) fn fetch_world[T: Send + 'static](&mut self, cx: &mut Cx<'_>, call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static,) => { self.fetch_epoch(|a| a.world.epoch, cx, call, on_done); };
+        fn world_fetch_if_needed[T: Send + 'static](&mut self, slot: fn(&mut Self) -> &mut Load<T>, call: fn(&dyn Backend) -> ApiResult<T>, on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static, cx: &mut Cx<'_>,) => { self.fetch_slot_epoch(|a| a.world.epoch, slot, call, on_done, cx); };
+        /// Closes any active Playground session on its originating backend, drops GPU textures, and
+        /// bumps `session_seq` + `rollout_seq` so in-flight requests are discarded cleanly.
+        pub(super) fn world_invalidate_session(&mut self, cx: &mut Cx<'_>) => { if let Some((id, api)) = self.world_take_session_handle() { spawn_delete_world_session(api, id, cx); } self.world_drop_textures(cx); self.world.session_seq += 1; self.world.rollout_seq += 1; ( self.world.session_busy, self.world.session_error, self.world.rollout_busy, self.world.rollout_error, ) = (false, None, false, None); self.world_reset_step_stats(None); };
+        /// Drops cached World Models state, closes any live server session on its originating backend,
+        /// and releases GPU textures (on backend switch or Retry).
+        pub fn clear_world(&mut self, cx: &mut Cx<'_>) => { if let Some((id, api)) = self.world_take_session_handle() { spawn_delete_world_session(api, id, cx); } self.clear_world_episodes(cx); let mut textures = self.world.take_textures(); textures.append(&mut self.world.rl.frames); crate::app::drop_textures(textures, cx); self.world = super::WorldState { epoch: self.world.epoch + 1, tab: self.world.tab, ..Default::default() }; };
     }
 
     /// Resets unreachable World loads after a reconnect.
@@ -295,16 +226,10 @@ impl FoloApp {
         );
     }
 
-    /// Called from the app's 100 ms pump: polls active world training runs every 2 s and stops
-    /// automatically once no runs remain active.
-    pub fn world_pump(&mut self, tick: u64, cx: &mut Cx<'_>) -> bool {
-        if !self.world_on() || self.hold_loading {
-            return false;
-        }
-        if tick.is_multiple_of(20) && self.world.has_active_run() {
-            self.poll_world_active_runs(cx);
-        }
-        self.rl_tick(tick, cx)
+    crate::impl_fns! {
+        /// Called from the app's 100 ms pump: polls active world training runs every 2 s and stops
+        /// automatically once no runs remain active.
+        pub fn world_pump(&mut self, tick: u64, cx: &mut Cx<'_>) -> bool => { if !self.world_on() || self.hold_loading { return false; }; if tick.is_multiple_of(20) && self.world.has_active_run() { self.poll_world_active_runs(cx); } self.rl_tick(tick, cx) };
     }
 
     /// Refresh the run list without discarding usable rows while the request is pending.
@@ -402,38 +327,10 @@ impl FoloApp {
         self.fetch_world_run_metrics(run_id, true, cx);
     }
 
-    /// Refreshes `world.models` in place so newly trained checkpoints appear in Models & Playground.
-    pub(super) fn refresh_world_models(&mut self, cx: &mut Cx<'_>) {
-        if !self.world_on() || self.hold_loading || self.world.models_polling {
-            return;
-        }
-        self.world.models_polling = true;
-        self.fetch_world(cx, Backend::world_models, |this, r, _| {
-            this.world.models_polling = false;
-            if let Ok(list) = r {
-                this.world_apply_default_model(&list);
-                this.world.models = Load::Ready(list);
-            }
-        });
-    }
-
-    pub fn world_set_tab(&mut self, tab: WorldTab, cx: &mut Cx<'_>) {
-        self.world.rl.playing = false;
-        self.world.tab = tab;
-        match tab {
-            WorldTab::Datasets => {
-                if let Some(id) = self.world.selected_dataset_id.clone() {
-                    self.ensure_world_episodes(&id, cx);
-                }
-            }
-            WorldTab::Runs => {
-                if let Some(id) = self.world.selected_run_id.clone() {
-                    self.ensure_world_run_metrics(&id, cx);
-                }
-            }
-            WorldTab::Playground | WorldTab::Models | WorldTab::Rl => {}
-        }
-        cx.notify();
+    crate::impl_fns! {
+        /// Refreshes `world.models` in place so newly trained checkpoints appear in Models & Playground.
+        pub(super) fn refresh_world_models(&mut self, cx: &mut Cx<'_>) => { if !self.world_on() || self.hold_loading || self.world.models_polling { return; } self.world.models_polling = true; self.fetch_world(cx, Backend::world_models, |this, r, _| { this.world.models_polling = false; if let Ok(list) = r { this.world_apply_default_model(&list); this.world.models = Load::Ready(list); } }); };
+        pub fn world_set_tab(&mut self, tab: WorldTab, cx: &mut Cx<'_>) => { self.world.rl.playing = false; self.world.tab = tab; match tab { WorldTab::Datasets => { if let Some(id) = self.world.selected_dataset_id.clone() { self.ensure_world_episodes(&id, cx); } } WorldTab::Runs => { if let Some(id) = self.world.selected_run_id.clone() { self.ensure_world_run_metrics(&id, cx); } } WorldTab::Playground | WorldTab::Models | WorldTab::Rl => {} } cx.notify(); };
     }
 
     pub fn world_select_model(&mut self, model_id: String, cx: &mut Cx<'_>) {
@@ -502,27 +399,8 @@ impl FoloApp {
         self.world_start_session(cx);
     }
 
-    fn finish_world_session_op<T>(
-        &mut self,
-        seq: u64,
-        result: ApiResult<T>,
-        cx: &mut Cx<'_>,
-        take_stale: impl FnOnce(T) -> Option<Arc<RenderImage>>,
-        apply: impl FnOnce(&mut Self, T, &mut Cx<'_>),
-    ) {
-        if self.world.session_seq != seq {
-            if let Ok(v) = result
-                && let Some(img) = take_stale(v)
-            {
-                cx.drop_image(img, None);
-            }
-            return;
-        }
-        self.world.session_busy = false;
-        match result {
-            Ok(v) => apply(self, v, cx),
-            Err(e) => self.world.session_error = Some(e),
-        }
+    crate::impl_fns! {
+        fn finish_world_session_op[T](&mut self, seq: u64, result: ApiResult<T>, cx: &mut Cx<'_>, take_stale: impl FnOnce(T) -> Option<Arc<RenderImage>>, apply: impl FnOnce(&mut Self, T, &mut Cx<'_>),) => { if self.world.session_seq != seq { if let Ok(v) = result && let Some(img) = take_stale(v) { cx.drop_image(img, None); } return; } self.world.session_busy = false; match result { Ok(v) => apply(self, v, cx), Err(e) => self.world.session_error = Some(e), } };
     }
 
     /// Starts (or replaces) the active interactive World Playground session.

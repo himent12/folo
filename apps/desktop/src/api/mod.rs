@@ -367,74 +367,29 @@ pub mod types {
     }
 
     // Same fallback as Studio's runProgress. The server may report the active epoch before its first step.
-    fn run_progress(run: &Run) -> f64 {
-        let planned = f64::from(run.epochs.max(1));
-        if run.steps_per_epoch > 0 {
-            (run.step as f64 / (planned * run.steps_per_epoch as f64)).min(1.)
-        } else if run.status == RunStatus::Completed {
-            1.
-        } else {
-            (f64::from(run.epoch.saturating_sub(1)) / planned).min(1.)
-        }
+    crate::impl_fns! {
+        fn run_progress(run: &Run) -> f64 => { let planned = f64::from(run.epochs.max(1)); if run.steps_per_epoch > 0 { (run.step as f64 / (planned * run.steps_per_epoch as f64)).min(1.) } else if run.status == RunStatus::Completed { 1. } else { (f64::from(run.epoch.saturating_sub(1)) / planned).min(1.) } };
     }
 
     impl RunExt for Run {
-        fn close_mosaic_epochs(&self) -> u32 {
-            if self.config.augment.mosaic <= 0. {
-                return self.epochs;
-            }
-            self.resolved
-                .as_ref()
-                .and_then(|r| r.close_mosaic)
-                .unwrap_or_else(|| capped_close_mosaic(self.config.augment.close_mosaic, self.epochs))
-        }
         crate::impl_fns! {
+            fn close_mosaic_epochs(&self) -> u32 => { if self.config.augment.mosaic <= 0. { return self.epochs; } self.resolved .as_ref() .and_then(|r| r.close_mosaic) .unwrap_or_else(|| capped_close_mosaic(self.config.augment.close_mosaic, self.epochs)) };
             fn progress(&self) -> f32 => run_progress(self) as f32;
             fn progress_percent(&self) -> u32 => (run_progress(self) * 100. + 1e-9).floor() as u32;
             fn failed_epoch(&self) -> u32 => self.epoch.max(u32::try_from(if self.steps_per_epoch > 0 { self.step.div_ceil(self.steps_per_epoch) } else { 0 }).unwrap_or(u32::MAX));
             fn cloud_pending(&self) -> Option<&RunCloud> => self.cloud.as_ref().filter(|c| self.status == RunStatus::Queued && matches!(c.phase, CloudPhase::Provisioning | CloudPhase::Booting | CloudPhase::Syncing));
             fn can_continue(&self) -> bool => self.model_id.is_some() || self.best.is_some();
             fn never_started(&self) -> bool => self.status == RunStatus::Queued && self.started.is_none() && self.cloud.is_none();
-        }
-        fn stopped_title(&self) -> String {
-            match (self.error_code.as_deref() == Some("interrupted"), self.started.is_some()) {
-                (true, true) => "Interrupted: the server stopped during training".into(),
-                (true, false) => "Interrupted: the server stopped before it started".into(),
-                _ if self.can_continue() => format!("Stopped at epoch {}", self.epoch),
-                (_, true) => "Stopped during its first epoch".into(),
-                (_, false) => "Stopped before it started".into(),
-            }
-        }
-        fn stopped_detail(&self) -> &'static str {
-            match (self.can_continue(), self.model_id.is_some(), self.started.is_some()) {
-                (true, true, _) => "The last checkpoint was kept and saved as a model.",
-                (true, false, _) => "The last checkpoint was kept.",
-                (false, _, true) => "No epoch had finished, so nothing was saved.",
-                (false, _, false) => "It never trained, so nothing was saved.",
-            }
+            fn stopped_title(&self) -> String => match (self.error_code.as_deref() == Some("interrupted"), self.started.is_some()) { (true, true) => "Interrupted: the server stopped during training".into(), (true, false) => "Interrupted: the server stopped before it started".into(), _ if self.can_continue() => format!("Stopped at epoch {}", self.epoch), (_, true) => "Stopped during its first epoch".into(), (_, false) => "Stopped before it started".into(), };
+            fn stopped_detail(&self) -> &'static str => match (self.can_continue(), self.model_id.is_some(), self.started.is_some()) { (true, true, _) => "The last checkpoint was kept and saved as a model.", (true, false, _) => "The last checkpoint was kept.", (false, _, true) => "No epoch had finished, so nothing was saved.", (false, _, false) => "It never trained, so nothing was saved.", };
         }
     }
 
-    /// Local run currently holding the training device (running or stopping), other than `except`.
-    pub fn training_now<'a>(runs: &'a [Run], except: &str) -> Option<&'a Run> {
-        runs.iter().find(|r| {
-            r.id != except
-                && r.cloud.is_none()
-                && matches!(r.status, RunStatus::Running | RunStatus::Stopping)
-        })
-    }
-
-    /// Whether a newly queued run waits behind another run rather than starting immediately.
-    pub fn waits_to_start(run: &Run, runs: &[Run]) -> bool {
-        run.status == RunStatus::Queued
-            && (run.queue_position.is_some_and(|p| p > 1)
-                || training_now(runs, &run.id).is_some()
-                || runs.iter().any(|r| {
-                    r.id != run.id
-                        && r.cloud.is_none()
-                        && r.status == RunStatus::Queued
-                        && r.queue_position.is_none()
-                }))
+    crate::impl_fns! {
+        /// Local run currently holding the training device (running or stopping), other than `except`.
+        pub fn training_now['a](runs: &'a [Run], except: &str) -> Option<&'a Run> => runs.iter().find(|r| { r.id != except && r.cloud.is_none() && matches!(r.status, RunStatus::Running | RunStatus::Stopping) });
+        /// Whether a newly queued run waits behind another run rather than starting immediately.
+        pub fn waits_to_start(run: &Run, runs: &[Run]) -> bool => run.status == RunStatus::Queued && (run.queue_position.is_some_and(|p| p > 1) || training_now(runs, &run.id).is_some() || runs.iter().any(|r| { r.id != run.id && r.cloud.is_none() && r.status == RunStatus::Queued && r.queue_position.is_none() }));
     }
 
     pub trait SplitsExt {

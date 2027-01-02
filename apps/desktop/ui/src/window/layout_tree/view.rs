@@ -45,23 +45,8 @@ impl View<'_> {
         output
     }
 
-    fn compute_leaf(&mut self, ix: usize, inputs: LayoutInput) -> LayoutOutput {
-        let style = *self.tree.style_of(ix);
-        let slot = self.tree.nodes[ix].measured;
-        compute_leaf_layout(
-            inputs,
-            &style,
-            |_, _| 0.0,
-            |known, available| {
-                if slot == MeasuredSlot::None {
-                    return Size::ZERO;
-                }
-                let node = &mut self.tree.nodes[ix];
-                node.invocations.push((known, available));
-                node.measured_now = true;
-                self.run_measure(slot, known, available)
-            },
-        )
+    crate::impl_fns! {
+        fn compute_leaf(&mut self, ix: usize, inputs: LayoutInput) -> LayoutOutput => { let style = *self.tree.style_of(ix); let slot = self.tree.nodes[ix].measured; compute_leaf_layout( inputs, &style, |_, _| 0.0, |known, available| { if slot == MeasuredSlot::None { return Size::ZERO; } let node = &mut self.tree.nodes[ix]; node.invocations.push((known, available)); node.measured_now = true; self.run_measure(slot, known, available) }, ) };
     }
 
     fn run_measure(
@@ -140,14 +125,8 @@ impl View<'_> {
         }
     }
 
-    fn diverge(&mut self, ix: usize) {
-        let node = &self.tree.nodes[ix];
-        let answered: SmallVec<[LayoutInput; 8]> =
-            node.requests[..node.matched as usize].iter().map(|&k| node.answers[k as usize].0).collect();
-        self.reset_subtree(ix, false);
-        for inputs in answered {
-            self.compute_fresh(NodeId::from(ix), inputs);
-        }
+    crate::impl_fns! {
+        fn diverge(&mut self, ix: usize) => { let node = &self.tree.nodes[ix]; let answered: SmallVec<[LayoutInput; 8]> = node.requests[..node.matched as usize].iter().map(|&k| node.answers[k as usize].0).collect(); self.reset_subtree(ix, false); for inputs in answered { self.compute_fresh(NodeId::from(ix), inputs); } };
     }
 
     pub(super) fn finish(&mut self, root: NodeId) {
@@ -207,14 +186,8 @@ impl View<'_> {
         }
     }
 
-    fn replay(&mut self, ix: usize) {
-        let slot = self.tree.nodes[ix].measured;
-        self.tree.nodes[ix].measured_now = true;
-        let len = self.tree.nodes[ix].invocations.len();
-        for k in 0..len {
-            let (known, available) = self.tree.nodes[ix].invocations[k];
-            self.run_measure(slot, known, available);
-        }
+    crate::impl_fns! {
+        fn replay(&mut self, ix: usize) => { let slot = self.tree.nodes[ix].measured; self.tree.nodes[ix].measured_now = true; let len = self.tree.nodes[ix].invocations.len(); for k in 0..len { let (known, available) = self.tree.nodes[ix].invocations[k]; self.run_measure(slot, known, available); } };
     }
 }
 
@@ -235,17 +208,8 @@ fn unscale_measure_args(
     (known, size(unscale(available.width), unscale(available.height)))
 }
 
-fn measure(
-    measure: &mut NodeMeasureFn,
-    known: Size<Option<f32>>,
-    available: Size<TaffySpace>,
-    scale_factor: f32,
-    window: &mut Window,
-    cx: &mut App,
-) -> Size<f32> {
-    let (known, available) = unscale_measure_args(known, available, scale_factor);
-    let measured = measure(known, available, window, cx);
-    Size { width: measured.width.0 * scale_factor, height: measured.height.0 * scale_factor }
+crate::impl_fns! {
+    fn measure(measure: &mut NodeMeasureFn, known: Size<Option<f32>>, available: Size<TaffySpace>, scale_factor: f32, window: &mut Window, cx: &mut App,) -> Size<f32> => { let (known, available) = unscale_measure_args(known, available, scale_factor); let measured = measure(known, available, window, cx); Size { width: measured.width.0 * scale_factor, height: measured.height.0 * scale_factor } };
 }
 
 impl taffy::TraversePartialTree for View<'_> {
@@ -271,66 +235,15 @@ impl taffy::LayoutPartialTree for View<'_> {
         fn get_core_container_style(&self, node: NodeId) -> Self::CoreContainerStyle<'_> => self.tree.style_of(usize::from(node));
         fn set_unrounded_layout(&mut self, node: NodeId, layout: &Layout) => self.tree.nodes[usize::from(node)].unrounded = *layout;
         fn resolve_calc_value(&self, _val: *const (), _basis: f32) -> f32 => 0.0;
-    }
-    fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
-        let ix = usize::from(node);
-        let n = &mut self.tree.nodes[ix];
-        if n.reusable {
-            if let Some(&k) = n.requests.get(n.matched as usize)
-                && let (recorded, output) = n.answers[k as usize]
-                && recorded == inputs
-            {
-                n.matched += 1;
-                self.tree.answered += 1;
-                return output;
-            }
-            self.diverge(ix);
-        }
-        self.compute_fresh(node, inputs)
+        fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput => { let ix = usize::from(node); let n = &mut self.tree.nodes[ix]; if n.reusable { if let Some(&k) = n.requests.get(n.matched as usize) && let (recorded, output) = n.answers[k as usize] && recorded == inputs { n.matched += 1; self.tree.answered += 1; return output; } self.diverge(ix); } self.compute_fresh(node, inputs) };
     }
 }
 
 impl taffy::CacheTree for View<'_> {
-    fn cache_get(
-        &self,
-        node: NodeId,
-        known: Size<Option<f32>>,
-        avail: Size<TaffySpace>,
-        mode: RunMode,
-    ) -> Option<LayoutOutput> {
-        let n = &self.tree.nodes[usize::from(node)];
-        if n.cache_slot == NO_CACHE || (mode == RunMode::PerformLayout && n.remeasured) {
-            return None;
-        }
-        self.tree.caches[n.cache_slot as usize].get(known, avail, mode)
-    }
-    fn cache_store(
-        &mut self,
-        node: NodeId,
-        known: Size<Option<f32>>,
-        avail: Size<TaffySpace>,
-        mode: RunMode,
-        out: LayoutOutput,
-    ) {
-        let ix = usize::from(node);
-        let mut slot = self.tree.nodes[ix].cache_slot;
-        if slot == NO_CACHE {
-            slot = self.tree.caches.len() as u32;
-            self.tree.caches.push(Cache::new());
-            self.tree.nodes[ix].cache_slot = slot;
-        }
-        if mode == RunMode::PerformLayout {
-            self.tree.nodes[ix].remeasured = false;
-        }
-        self.tree.caches[slot as usize].store(known, avail, mode, out);
-    }
-    fn cache_clear(&mut self, node: NodeId) {
-        let ix = usize::from(node);
-        let slot = self.tree.nodes[ix].cache_slot;
-        if slot != NO_CACHE {
-            self.tree.caches[slot as usize].clear();
-        }
-        self.tree.nodes[ix].remeasured = false;
+    crate::impl_fns! {
+        fn cache_get(&self, node: NodeId, known: Size<Option<f32>>, avail: Size<TaffySpace>, mode: RunMode,) -> Option<LayoutOutput> => { let n = &self.tree.nodes[usize::from(node)]; if n.cache_slot == NO_CACHE || (mode == RunMode::PerformLayout && n.remeasured) { return None; } self.tree.caches[n.cache_slot as usize].get(known, avail, mode) };
+        fn cache_store(&mut self, node: NodeId, known: Size<Option<f32>>, avail: Size<TaffySpace>, mode: RunMode, out: LayoutOutput,) => { let ix = usize::from(node); let mut slot = self.tree.nodes[ix].cache_slot; if slot == NO_CACHE { slot = self.tree.caches.len() as u32; self.tree.caches.push(Cache::new()); self.tree.nodes[ix].cache_slot = slot; }; if mode == RunMode::PerformLayout { self.tree.nodes[ix].remeasured = false; } self.tree.caches[slot as usize].store(known, avail, mode, out); };
+        fn cache_clear(&mut self, node: NodeId) => { let ix = usize::from(node); let slot = self.tree.nodes[ix].cache_slot; if slot != NO_CACHE { self.tree.caches[slot as usize].clear(); } self.tree.nodes[ix].remeasured = false; };
     }
 }
 

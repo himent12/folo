@@ -5,18 +5,8 @@ use std::{cell::Cell, rc::Rc};
 use super::{draw_one, open, quads, sb, solid, sprites};
 use crate::{MonoSprite, ParentElement, Styled, StyledText, TextRun, canvas, div, font, point, px, rgb};
 
-fn lines(sprites: &[MonoSprite]) -> Vec<Vec<&MonoSprite>> {
-    let mut out: Vec<Vec<&MonoSprite>> = Vec::new();
-    for s in sprites {
-        match out.last_mut() {
-            Some(line) if line[0].bounds.origin.y == s.bounds.origin.y => line.push(s),
-            _ => out.push(vec![s]),
-        }
-    }
-    out
-}
-
 crate::impl_fns! {
+    fn lines(sprites: &[MonoSprite]) -> Vec<Vec<&MonoSprite>> => { let mut out: Vec<Vec<&MonoSprite>> = Vec::new(); for s in sprites { match out.last_mut() { Some(line) if line[0].bounds.origin.y == s.bounds.origin.y => line.push(s), _ => out.push(vec![s]), } } out };
     fn text_box(w: f32) -> crate::Div => div().w(px(w)).text_size(px(10.)).line_height(px(20.)).text_color(rgb(0xffffff));
     fn run(len: usize, color: u32, bg: Option<crate::Hsla>) -> TextRun => TextRun { background_color: bg, ..TextRun::plain(len, font("Fixed"), rgb(color).into()) };
     fn draw_sprites[E: crate::IntoElement](render: impl FnMut() -> E + 'static) -> Vec<MonoSprite> => sprites(&draw_one(render));

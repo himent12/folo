@@ -35,21 +35,9 @@ pub struct ExportPalette {
 }
 
 impl ExportPalette {
-    /// Snapshots all theme class colours (`tokens::CLASS_PALETTE`) into plain RGBA bytes safe to send off-thread.
-    pub fn from_theme(t: &Theme) -> Self {
-        Self {
-            classes: (0..tokens::CLASS_PALETTE.len() as u32).map(|i| hsla_to_rgba(t.class(i))).collect(),
-            halo: tokens::CLASS_HALO.to_be_bytes(),
-            chip_text: tokens::CLASS_CHIP_TEXT.to_be_bytes(),
-            header_bg: hsla_to_rgba(t.bg_panel),
-            header_text: hsla_to_rgba(t.text_primary),
-            header_meta: hsla_to_rgba(t.text_secondary),
-            inset_bg: hsla_to_rgba(t.bg_inset),
-            divider: hsla_to_rgba(t.line_strong),
-        }
-    }
-
     crate::impl_fns! {
+        /// Snapshots all theme class colours (`tokens::CLASS_PALETTE`) into plain RGBA bytes safe to send off-thread.
+        pub fn from_theme(t: &Theme) -> Self => Self { classes: (0..tokens::CLASS_PALETTE.len() as u32).map(|i| hsla_to_rgba(t.class(i))).collect(), halo: tokens::CLASS_HALO.to_be_bytes(), chip_text: tokens::CLASS_CHIP_TEXT.to_be_bytes(), header_bg: hsla_to_rgba(t.bg_panel), header_text: hsla_to_rgba(t.text_primary), header_meta: hsla_to_rgba(t.text_secondary), inset_bg: hsla_to_rgba(t.bg_inset), divider: hsla_to_rgba(t.line_strong), };
         pub fn class_color(&self, class: u32) -> [u8; 4] => self.classes.get((class as usize) % self.classes.len().max(1)).copied().unwrap_or([0xC5, 0xF8, 0x2A, 0xFF]);
     }
 }
@@ -65,46 +53,11 @@ crate::impl_fns! {
     pub fn write_export_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> => { if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(p)?; } std::fs::write(path, bytes) };
     fn encode_png(img: &RgbaImage) -> anyhow::Result<Vec<u8>> => { let mut buf = Cursor::new(Vec::new()); img.write_to(&mut buf, ImageFormat::Png)?; Ok(buf.into_inner()) };
     fn rect(x: i64, y: i64, w: i64, h: i64) -> RectI => RectI { x, y, w, h };
-}
-
-/// Converts a `RenderImage` (BGRA frame 0) back to an RGBA `image::RgbaImage`.
-pub fn render_image_to_rgba(img: &RenderImage) -> Option<RgbaImage> {
-    let sz = img.size(0);
-    let (w, h) = (sz.width.0.max(0) as u32, sz.height.0.max(0) as u32);
-    let byte_len = (w > 0 && h > 0).then(|| (w as usize).checked_mul(h as usize)?.checked_mul(4))??;
-    let src = img.as_bytes(0).filter(|b| b.len() >= byte_len)?;
-    let mut out = Vec::with_capacity(byte_len);
-    for px in src[..byte_len].as_chunks::<4>().0 {
-        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    RgbaImage::from_raw(w, h, out)
-}
-
-fn sanitize_slug(raw: &str, strip_ext: bool) -> String {
-    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
-    let base = if strip_ext {
-        tail.rsplit_once('.').map_or(tail, |(s, _)| if s.is_empty() { tail } else { s })
-    } else {
-        tail
-    };
-    slugify(base, 64, "playground")
-}
-
-/// Renders a Single-model annotated PNG to bytes.
-pub fn render_annotated_single_png(
-    base: &RgbaImage,
-    boxes: &[ScoredBox],
-    show_boxes: bool,
-    show_labels: bool,
-    palette: &ExportPalette,
-    text_system: Option<&Arc<TextSystem>>,
-) -> anyhow::Result<Vec<u8>> {
-    let mut canvas = base.clone();
-    if show_boxes {
-        let (w, h) = canvas.dimensions();
-        draw_annotations(&mut canvas, 0, 0, w, h, boxes, show_labels, palette, &ExportText::new(text_system));
-    }
-    encode_png(&canvas)
+    /// Converts a `RenderImage` (BGRA frame 0) back to an RGBA `image::RgbaImage`.
+    pub fn render_image_to_rgba(img: &RenderImage) -> Option<RgbaImage> => { let sz = img.size(0); let (w, h) = (sz.width.0.max(0) as u32, sz.height.0.max(0) as u32); let byte_len = (w > 0 && h > 0).then(|| (w as usize).checked_mul(h as usize)?.checked_mul(4))??; let src = img.as_bytes(0).filter(|b| b.len() >= byte_len)?; let mut out = Vec::with_capacity(byte_len); for px in src[..byte_len].as_chunks::<4>().0 { out.extend_from_slice(&[px[2], px[1], px[0], px[3]]); } RgbaImage::from_raw(w, h, out) };
+    fn sanitize_slug(raw: &str, strip_ext: bool) -> String => { let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim(); let base = if strip_ext { tail.rsplit_once('.').map_or(tail, |(s, _)| if s.is_empty() { tail } else { s }) } else { tail }; slugify(base, 64, "playground") };
+    /// Renders a Single-model annotated PNG to bytes.
+    pub fn render_annotated_single_png(base: &RgbaImage, boxes: &[ScoredBox], show_boxes: bool, show_labels: bool, palette: &ExportPalette, text_system: Option<&Arc<TextSystem>>,) -> anyhow::Result<Vec<u8>> => { let mut canvas = base.clone(); if show_boxes { let (w, h) = canvas.dimensions(); draw_annotations(&mut canvas, 0, 0, w, h, boxes, show_labels, palette, &ExportText::new(text_system)); } encode_png(&canvas) };
 }
 
 /// Renders a Compare A/B side-by-side annotated PNG (with header captions and divider) to bytes.
@@ -182,13 +135,8 @@ pub fn render_annotated_compare_png(
     encode_png(&canvas)
 }
 
-fn blit(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) {
-    let ((dw, dh), (sw, sh)) = (dst.dimensions(), src.dimensions());
-    for y in 0..sh.min(dh.saturating_sub(oy)) {
-        for x in 0..sw.min(dw.saturating_sub(ox)) {
-            dst.put_pixel(ox + x, oy + y, *src.get_pixel(x, y));
-        }
-    }
+crate::impl_fns! {
+    fn blit(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) => { let ((dw, dh), (sw, sh)) = (dst.dimensions(), src.dimensions()); for y in 0..sh.min(dh.saturating_sub(oy)) { for x in 0..sw.min(dw.saturating_sub(ox)) { dst.put_pixel(ox + x, oy + y, *src.get_pixel(x, y)); } } };
 }
 
 fn clip_box_to_pane(b: &ScoredBox, ox: u32, oy: u32, pane_w: u32, pane_h: u32) -> Option<RectI> {
@@ -277,17 +225,8 @@ fn draw_annotations(
     }
 }
 
-fn stroke_rect(img: &mut RgbaImage, r: RectI, thickness: i64, color: [u8; 4], clip: RectI) {
-    let t = thickness.max(1);
-    let mid_h = r.h.saturating_sub(2 * t).max(0);
-    for side in [
-        rect(r.x, r.y, r.w, t),
-        rect(r.x, r.y.saturating_add(r.h).saturating_sub(t), r.w, t),
-        rect(r.x, r.y.saturating_add(t), t, mid_h),
-        rect(r.x.saturating_add(r.w).saturating_sub(t), r.y.saturating_add(t), t, mid_h),
-    ] {
-        fill_rect_clipped(img, side, color, clip);
-    }
+crate::impl_fns! {
+    fn stroke_rect(img: &mut RgbaImage, r: RectI, thickness: i64, color: [u8; 4], clip: RectI) => { let t = thickness.max(1); let mid_h = r.h.saturating_sub(2 * t).max(0); for side in [ rect(r.x, r.y, r.w, t), rect(r.x, r.y.saturating_add(r.h).saturating_sub(t), r.w, t), rect(r.x, r.y.saturating_add(t), t, mid_h), rect(r.x.saturating_add(r.w).saturating_sub(t), r.y.saturating_add(t), t, mid_h), ] { fill_rect_clipped(img, side, color, clip); } };
 }
 
 #[derive(Clone, Copy)]
@@ -312,34 +251,9 @@ struct TextStyle {
     clip: RectI,
 }
 
-fn blend_pixel(dst: &mut image::Rgba<u8>, src: [u8; 4]) {
-    let sa = src[3] as u32;
-    if sa == 0 {
-        return;
-    }
-    if sa == 255 {
-        *dst = image::Rgba(src);
-        return;
-    }
-    let inv = 255 - sa;
-    for i in 0..3 {
-        dst[i] = ((src[i] as u32 * sa + dst[i] as u32 * inv) / 255) as u8;
-    }
-    dst[3] = (sa + (dst[3] as u32 * inv) / 255).min(255) as u8;
-}
-
-fn fill_rect_clipped(img: &mut RgbaImage, r: RectI, color: [u8; 4], clip: RectI) {
-    if r.w <= 0 || r.h <= 0 {
-        return;
-    }
-    let (x0, y0) = (r.x.max(clip.x).max(0), r.y.max(clip.y).max(0));
-    let x1 = r.x.saturating_add(r.w).min(clip.x + clip.w).min(img.width() as i64);
-    let y1 = r.y.saturating_add(r.h).min(clip.y + clip.h).min(img.height() as i64);
-    for py in y0..y1 {
-        for px in x0..x1 {
-            blend_pixel(img.get_pixel_mut(px as u32, py as u32), color);
-        }
-    }
+crate::impl_fns! {
+    fn blend_pixel(dst: &mut image::Rgba<u8>, src: [u8; 4]) => { let sa = src[3] as u32; if sa == 0 { return; }; if sa == 255 { *dst = image::Rgba(src); return; } let inv = 255 - sa; for i in 0..3 { dst[i] = ((src[i] as u32 * sa + dst[i] as u32 * inv) / 255) as u8; } dst[3] = (sa + (dst[3] as u32 * inv) / 255).min(255) as u8; };
+    fn fill_rect_clipped(img: &mut RgbaImage, r: RectI, color: [u8; 4], clip: RectI) => { if r.w <= 0 || r.h <= 0 { return; } let (x0, y0) = (r.x.max(clip.x).max(0), r.y.max(clip.y).max(0)); let x1 = r.x.saturating_add(r.w).min(clip.x + clip.w).min(img.width() as i64); let y1 = r.y.saturating_add(r.h).min(clip.y + clip.h).min(img.height() as i64); for py in y0..y1 { for px in x0..x1 { blend_pixel(img.get_pixel_mut(px as u32, py as u32), color); } } };
 }
 
 /// Normalizes ASCII and Unicode line/paragraph breaks into single spaces for single-line shaping.
@@ -382,13 +296,7 @@ impl ExportText {
             if medium { f.weight = FontWeight::MEDIUM; }
             wts.shape_line(s.clone(), px(font_px), &[TextRun::plain(s.len(), f, white())], None)
         };
-    }
-
-    fn line_height(&self, font_px: f32, fallback_scale: u32) -> u32 {
-        let Some(wts) = &self.wts else { return 7 * fallback_scale };
-        let shaped = Self::shape(wts, "Ag", font_px, true);
-        let h = (f32::from(shaped.ascent) + f32::from(shaped.descent)).ceil();
-        if h.is_finite() && h >= 1.0 { h as u32 } else { font_px.ceil().max(1.0) as u32 }
+        fn line_height(&self, font_px: f32, fallback_scale: u32) -> u32 => { let Some(wts) = &self.wts else { return 7 * fallback_scale }; let shaped = Self::shape(wts, "Ag", font_px, true); let h = (f32::from(shaped.ascent) + f32::from(shaped.descent)).ceil(); if h.is_finite() && h >= 1.0 { h as u32 } else { font_px.ceil().max(1.0) as u32 } };
     }
 
     fn measure(&self, text: &str, font_px: f32, fallback_scale: u32, medium: bool) -> (f32, f32) {
@@ -583,12 +491,7 @@ mod tests {
         fn img(w: u32, h: u32, c: [u8; 4]) -> RgbaImage => RgbaImage::from_pixel(w, h, image::Rgba(c));
         fn s_png(im: &RgbaImage, bx: &[ScoredBox], show: bool, p: &ExportPalette, ts: Option<&Arc<TextSystem>>) -> RgbaImage => dec(&render_annotated_single_png(im, bx, show, true, p, ts).unwrap());
         fn c_png(im: &RgbaImage, ca: (&str, &str), ba: &[ScoredBox], cb: (&str, &str), bb: &[ScoredBox], p: &ExportPalette, ts: Option<&Arc<TextSystem>>) -> RgbaImage => dec(&render_annotated_compare_png(im, &cap(ca), ba, &cap(cb), bb, true, true, p, ts).unwrap());
-    }
-    fn test_ts(text: folo_ui::TextBackend) -> Arc<TextSystem> {
-        let app = folo_ui::HeadlessApp::new(folo_ui::HeadlessOptions { text, ..Default::default() });
-        let ts = app.read(|cx| cx.text_system().clone());
-        ts.add_fonts(crate::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()).expect("load Geist fonts");
-        ts
+        fn test_ts(text: folo_ui::TextBackend) -> Arc<TextSystem> => { let app = folo_ui::HeadlessApp::new(folo_ui::HeadlessOptions { text, ..Default::default() }); let ts = app.read(|cx| cx.text_system().clone()); ts.add_fonts(crate::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()).expect("load Geist fonts"); ts };
     }
 
     #[test]

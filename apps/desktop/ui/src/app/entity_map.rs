@@ -51,82 +51,24 @@ pub(crate) struct Lease<T> {
 }
 
 impl EntityMap {
-    pub(crate) fn new() -> Self {
-        EntityMap { entities: HashMap::new(), ref_counts: Arc::default(), next_id: AtomicU64::new(1) }
-    }
-
-    pub(crate) fn reserve<T: 'static>(&self) -> Entity<T> {
-        let entity_id = EntityId(self.next_id.fetch_add(1, SeqCst));
-        self.ref_counts.write().counts.insert(entity_id, AtomicUsize::new(1));
-        Entity {
-            any_entity: AnyEntity {
-                entity_id,
-                entity_type: TypeId::of::<T>(),
-                entity_map: Arc::downgrade(&self.ref_counts),
-            },
-            entity_type: PhantomData,
-        }
-    }
-
-    pub(crate) fn insert<T: 'static>(&mut self, entity: &Entity<T>, state: T) {
-        self.entities.insert(entity.entity_id(), Some(Box::new(state)));
-    }
-
-    #[track_caller]
-    pub(crate) fn lease<T: 'static>(&mut self, entity: &Entity<T>) -> Lease<T> {
-        let id = entity.entity_id();
-        let state = self
-            .entities
-            .get_mut(&id)
-            .unwrap_or_else(|| missing_entity_panic::<T>(id))
-            .take()
-            .unwrap_or_else(|| double_lease_panic::<T>("update"));
-        Lease { entity: Some(state), id, _marker: PhantomData }
-    }
-
-    pub(crate) fn end_lease<T>(&mut self, mut lease: Lease<T>) {
-        if let Some(slot) = self.entities.get_mut(&lease.id) {
-            *slot = lease.entity.take();
-        }
-    }
-
-    #[track_caller]
-    pub(crate) fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
-        let id = entity.entity_id();
-        self.entities
-            .get(&id)
-            .unwrap_or_else(|| missing_entity_panic::<T>(id))
-            .as_ref()
-            .unwrap_or_else(|| double_lease_panic::<T>("read"))
-            .downcast_ref::<T>()
-            .expect("entity state type")
-    }
-
-    pub(crate) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
-        let mut ref_counts = self.ref_counts.write();
-        let dropped = std::mem::take(&mut ref_counts.dropped_entity_ids);
-        dropped
-            .into_iter()
-            .filter_map(|id| {
-                let count = ref_counts.counts.remove(&id)?;
-                debug_assert_eq!(count.load(SeqCst), 0, "dropped entity {id} still has handles");
-                self.entities.remove(&id).flatten().map(|state| (id, state))
-            })
-            .collect()
+    crate::impl_fns! {
+        pub(crate) fn new() -> Self => EntityMap { entities: HashMap::new(), ref_counts: Arc::default(), next_id: AtomicU64::new(1) };
+        pub(crate) fn reserve[T: 'static](&self) -> Entity<T> => { let entity_id = EntityId(self.next_id.fetch_add(1, SeqCst)); self.ref_counts.write().counts.insert(entity_id, AtomicUsize::new(1)); Entity { any_entity: AnyEntity { entity_id, entity_type: TypeId::of::<T>(), entity_map: Arc::downgrade(&self.ref_counts), }, entity_type: PhantomData, } };
+        pub(crate) fn insert[T: 'static](&mut self, entity: &Entity<T>, state: T) => { self.entities.insert(entity.entity_id(), Some(Box::new(state))); };
+        #[track_caller]
+        pub(crate) fn lease[T: 'static](&mut self, entity: &Entity<T>) -> Lease<T> => { let id = entity.entity_id(); let state = self .entities .get_mut(&id) .unwrap_or_else(|| missing_entity_panic::<T>(id)) .take() .unwrap_or_else(|| double_lease_panic::<T>("update")); Lease { entity: Some(state), id, _marker: PhantomData } };
+        pub(crate) fn end_lease[T](&mut self, mut lease: Lease<T>) => if let Some(slot) = self.entities.get_mut(&lease.id) { *slot = lease.entity.take(); };
+        #[track_caller]
+        pub(crate) fn read[T: 'static](&self, entity: &Entity<T>) -> &T => { let id = entity.entity_id(); self.entities .get(&id) .unwrap_or_else(|| missing_entity_panic::<T>(id)) .as_ref() .unwrap_or_else(|| double_lease_panic::<T>("read")) .downcast_ref::<T>() .expect("entity state type") };
+        pub(crate) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> => { let mut ref_counts = self.ref_counts.write(); let dropped = std::mem::take(&mut ref_counts.dropped_entity_ids); dropped .into_iter() .filter_map(|id| { let count = ref_counts.counts.remove(&id)?; debug_assert_eq!(count.load(SeqCst), 0, "dropped entity {id} still has handles"); self.entities.remove(&id).flatten().map(|state| (id, state)) }) .collect() };
     }
 }
 
-#[track_caller]
-fn missing_entity_panic<T>(id: EntityId) -> ! {
-    panic!("{} {id} was released or is still being built", std::any::type_name::<T>())
-}
-
-#[track_caller]
-fn double_lease_panic<T>(operation: &str) -> ! {
-    panic!(
-        "cannot {operation} {} while it is already being updated (a re-entrant update of the same entity)",
-        std::any::type_name::<T>()
-    )
+crate::impl_fns! {
+    #[track_caller]
+    fn missing_entity_panic[T](id: EntityId) -> ! => panic!("{} {id} was released or is still being built", std::any::type_name::<T>());
+    #[track_caller]
+    fn double_lease_panic[T](operation: &str) -> ! => panic!( "cannot {operation} {} while it is already being updated (a re-entrant update of the same entity)", std::any::type_name::<T>() );
 }
 
 impl<T: 'static> Lease<T> {
@@ -148,45 +90,20 @@ impl AnyEntity {
         pub fn entity_type(&self) -> TypeId => self.entity_type;
         /// A weak handle to the same entity.
         pub fn downgrade(&self) -> AnyWeakEntity => AnyWeakEntity { entity_id: self.entity_id, entity_type: self.entity_type, entity_ref_counts: self.entity_map.clone() };
-    }
-
-    /// The typed handle, if the state is a `T`.
-    pub fn downcast<T: 'static>(self) -> Result<Entity<T>, AnyEntity> {
-        if TypeId::of::<T>() == self.entity_type {
-            Ok(Entity { any_entity: self, entity_type: PhantomData })
-        } else {
-            Err(self)
-        }
+        /// The typed handle, if the state is a `T`.
+        pub fn downcast[T: 'static](self) -> Result<Entity<T>, AnyEntity> => if TypeId::of::<T>() == self.entity_type { Ok(Entity { any_entity: self, entity_type: PhantomData }) } else { Err(self) };
     }
 }
 
 impl Clone for AnyEntity {
-    fn clone(&self) -> Self {
-        if let Some(ref_counts) = self.entity_map.upgrade() {
-            let ref_counts = ref_counts.read();
-            let count = ref_counts.counts.get(&self.entity_id).expect("cloned a released entity handle");
-            assert_ne!(count.fetch_add(1, SeqCst), 0, "cloned a released entity handle");
-        }
-        AnyEntity {
-            entity_id: self.entity_id,
-            entity_type: self.entity_type,
-            entity_map: self.entity_map.clone(),
-        }
+    crate::impl_fns! {
+        fn clone(&self) -> Self => { if let Some(ref_counts) = self.entity_map.upgrade() { let ref_counts = ref_counts.read(); let count = ref_counts.counts.get(&self.entity_id).expect("cloned a released entity handle"); assert_ne!(count.fetch_add(1, SeqCst), 0, "cloned a released entity handle"); } AnyEntity { entity_id: self.entity_id, entity_type: self.entity_type, entity_map: self.entity_map.clone(), } };
     }
 }
 
 impl Drop for AnyEntity {
-    fn drop(&mut self) {
-        let Some(ref_counts) = self.entity_map.upgrade() else { return };
-        let ref_counts = ref_counts.upgradable_read();
-        let Some(count) = ref_counts.counts.get(&self.entity_id) else { return };
-        let previous = count.fetch_sub(1, SeqCst);
-        assert_ne!(previous, 0, "over-released an entity handle");
-        if previous == 1 {
-            parking_lot::RwLockUpgradableReadGuard::upgrade(ref_counts)
-                .dropped_entity_ids
-                .push(self.entity_id);
-        }
+    crate::impl_fns! {
+        fn drop(&mut self) => { let Some(ref_counts) = self.entity_map.upgrade() else { return }; let ref_counts = ref_counts.upgradable_read(); let Some(count) = ref_counts.counts.get(&self.entity_id) else { return }; let previous = count.fetch_sub(1, SeqCst); assert_ne!(previous, 0, "over-released an entity handle"); if previous == 1 { parking_lot::RwLockUpgradableReadGuard::upgrade(ref_counts) .dropped_entity_ids .push(self.entity_id); } };
     }
 }
 
@@ -257,30 +174,11 @@ pub struct AnyWeakEntity {
 }
 
 impl AnyWeakEntity {
-    /// The entity id.
-    pub fn entity_id(&self) -> EntityId {
-        self.entity_id
-    }
-
-    /// A strong handle, if the entity is still alive.
-    pub fn upgrade(&self) -> Option<AnyEntity> {
-        let ref_counts = self.entity_ref_counts.upgrade()?;
-        let counts = ref_counts.read();
-        let count = counts.counts.get(&self.entity_id)?;
-        let mut current = count.load(SeqCst);
-        while current > 0 {
-            match count.compare_exchange_weak(current, current + 1, SeqCst, SeqCst) {
-                Ok(_) => {
-                    return Some(AnyEntity {
-                        entity_id: self.entity_id,
-                        entity_type: self.entity_type,
-                        entity_map: self.entity_ref_counts.clone(),
-                    });
-                }
-                Err(actual) => current = actual,
-            }
-        }
-        None
+    crate::impl_fns! {
+        /// The entity id.
+        pub fn entity_id(&self) -> EntityId => self.entity_id;
+        /// A strong handle, if the entity is still alive.
+        pub fn upgrade(&self) -> Option<AnyEntity> => { let ref_counts = self.entity_ref_counts.upgrade()?; let counts = ref_counts.read(); let count = counts.counts.get(&self.entity_id)?; let mut current = count.load(SeqCst); while current > 0 { match count.compare_exchange_weak(current, current + 1, SeqCst, SeqCst) { Ok(_) => { return Some(AnyEntity { entity_id: self.entity_id, entity_type: self.entity_type, entity_map: self.entity_ref_counts.clone(), }); } Err(actual) => current = actual, } } None };
     }
 }
 

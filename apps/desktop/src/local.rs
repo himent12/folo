@@ -40,16 +40,10 @@ pub mod arch {
     }
 
     /// Full architecture identity (`folo-n..x` or `folo2-n..x`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct ModelArch {
         pub family: ArchFamily,
         pub scale: Arch,
-    }
-
-    impl Default for ModelArch {
-        fn default() -> Self {
-            Self::v1(Arch::default())
-        }
     }
 
     /// `(name, suffix, fused_params, gflops_640, act_mib_640)` per family and scale.
@@ -96,36 +90,8 @@ pub mod arch {
             pub const fn gflops_640(self) -> f64 => self.spec().3;
             pub const fn act_mib_640(self) -> f64 => self.spec().4;
             pub fn matches_query(self, q_lower: &str) -> bool => self.as_str().contains(q_lower) || self.family.short_label() == q_lower || self.family.label().to_ascii_lowercase().contains(q_lower);
-        }
-
-        pub fn parse(raw: &str) -> Option<Self> {
-            let s = raw.trim().to_ascii_lowercase();
-            let (family, rest) = match s.strip_prefix("folo2-") {
-                Some(r) => (ArchFamily::Folo2, r),
-                None => (ArchFamily::Folo, s.strip_prefix("folo-")?),
-            };
-            let scale = match rest {
-                "n" => Arch::N,
-                "s" => Arch::S,
-                "m" => Arch::M,
-                "l" => Arch::L,
-                "x" => Arch::X,
-                _ => return None,
-            };
-            Some(Self { family, scale })
-        }
-
-        pub fn from_cli_argv(argv: &[String]) -> Option<Self> {
-            let mut iter = argv.iter();
-            while let Some(arg) = iter.next() {
-                if arg == "--model" || arg == "--arch" {
-                    return iter.next().and_then(|v| Self::parse(v));
-                }
-                if let Some(rest) = arg.strip_prefix("--model=").or_else(|| arg.strip_prefix("--arch=")) {
-                    return Self::parse(rest);
-                }
-            }
-            None
+            pub fn parse(raw: &str) -> Option<Self> => { let s = raw.trim().to_ascii_lowercase(); let (family, rest) = match s.strip_prefix("folo2-") { Some(r) => (ArchFamily::Folo2, r), None => (ArchFamily::Folo, s.strip_prefix("folo-")?), }; let scale = match rest { "n" => Arch::N, "s" => Arch::S, "m" => Arch::M, "l" => Arch::L, "x" => Arch::X, _ => return None, }; Some(Self { family, scale }) };
+            pub fn from_cli_argv(argv: &[String]) -> Option<Self> => { let mut iter = argv.iter(); while let Some(arg) = iter.next() { if arg == "--model" || arg == "--arch" { return iter.next().and_then(|v| Self::parse(v)); }; if let Some(rest) = arg.strip_prefix("--model=").or_else(|| arg.strip_prefix("--arch=")) { return Self::parse(rest); } } None };
         }
     }
 
@@ -134,22 +100,21 @@ pub mod arch {
         use super::*;
 
         #[test]
-        fn parse_and_format_round_trip_for_v1_and_v2() {
+        fn parse_cli_argv_and_v2_spec_scaling() {
             for arch in ModelArch::ALL_V1.into_iter().chain(ModelArch::ALL_V2) {
                 assert_eq!(ModelArch::parse(arch.as_str()), Some(arch));
                 assert_eq!(ModelArch::parse(&arch.as_str().to_uppercase()), Some(arch));
-                assert_eq!(arch.is_v2(), arch.as_str().starts_with("folo2-"));
-                assert_eq!(arch.wire_override().is_some(), arch.is_v2());
+                assert!(
+                    arch.is_v2() == arch.as_str().starts_with("folo2-")
+                        && arch.wire_override().is_some() == arch.is_v2()
+                );
             }
             assert_eq!((ModelArch::parse("folo3-n"), ModelArch::parse("yolo26n")), (None, None));
             assert_eq!(
                 (ModelArch::v1(Arch::S).name_suffix(), ModelArch::v2(Arch::S).name_suffix()),
                 ("s", "folo2-s")
             );
-        }
 
-        #[test]
-        fn from_cli_argv_reads_both_flag_forms() {
             let argv = |a: &[&str]| a.iter().map(|s| (*s).into()).collect::<Vec<String>>();
             assert_eq!(
                 ModelArch::from_cli_argv(&argv(&["folo", "train", "--model", "folo2-m", "--epochs", "50"])),
@@ -160,10 +125,7 @@ pub mod arch {
                 Some(ModelArch::v2(Arch::X))
             );
             assert_eq!(ModelArch::from_cli_argv(&argv(&["folo", "train", "--weights", "a.folo"])), None);
-        }
 
-        #[test]
-        fn v2_specs_scale_monotonically_and_are_more_compact_than_v1() {
             let mut prev = (0.0, 0.0, 0.0);
             for (v1, v2) in ModelArch::ALL_V1.into_iter().zip(ModelArch::ALL_V2) {
                 assert!(v2.params_f64() > prev.0 && v2.gflops_640() > prev.1 && v2.act_mib_640() > prev.2);
@@ -233,24 +195,9 @@ pub fn gpu() -> Result<(Device, String), String> {
     .clone()
 }
 
-fn engine_error(e: impl Into<folo_vision::Error>) -> ApiError {
-    let e = e.into();
-    match e.code() {
-        "gpu_out_of_memory" => ApiError::new("gpu_out_of_memory", e.summary())
-            .with_hint("Run it on the Local CPU, or on the server."),
-        code @ ("invalid_weights" | "invalid_config") => ApiError::new(code, e.summary()),
-        _ => ApiError::new("local_inference_failed", e.summary()),
-    }
-}
-
-fn device(target: Target) -> ApiResult<(Device, String)> {
-    match target {
-        Target::Cpu => Ok((Device::Cpu, "CPU".into())),
-        Target::Gpu => gpu().map(|(d, name)| (d, crate::ui::short_gpu(&name))).map_err(|e| {
-            ApiError::new("no_gpu", format!("No GPU for local inference: {e}"))
-                .with_hint("Choose Local CPU, or run on the server.")
-        }),
-    }
+crate::impl_fns! {
+    fn engine_error(e: impl Into<folo_vision::Error>) -> ApiError => { let e = e.into(); match e.code() { "gpu_out_of_memory" => ApiError::new("gpu_out_of_memory", e.summary()) .with_hint("Run it on the Local CPU, or on the server."), code @ ("invalid_weights" | "invalid_config") => ApiError::new(code, e.summary()), _ => ApiError::new("local_inference_failed", e.summary()), } };
+    fn device(target: Target) -> ApiResult<(Device, String)> => match target { Target::Cpu => Ok((Device::Cpu, "CPU".into())), Target::Gpu => gpu().map(|(d, name)| (d, crate::ui::short_gpu(&name))).map_err(|e| { ApiError::new("no_gpu", format!("No GPU for local inference: {e}")) .with_hint("Choose Local CPU, or run on the server.") }), };
 }
 
 fn predictor_with(
@@ -298,13 +245,8 @@ fn predictor_with(
     Ok(predictor)
 }
 
-fn touch(p: &Arc<Mutex<Predictor>>) -> Arc<Mutex<Predictor>> {
-    let mut cache = lock(&CACHE);
-    if let Some(i) = cache.iter().position(|l| Arc::ptr_eq(&l.predictor, p)) {
-        let l = cache.remove(i);
-        cache.push(l);
-    }
-    p.clone()
+crate::impl_fns! {
+    fn touch(p: &Arc<Mutex<Predictor>>) -> Arc<Mutex<Predictor>> => { let mut cache = lock(&CACHE); if let Some(i) = cache.iter().position(|l| Arc::ptr_eq(&l.predictor, p)) { let l = cache.remove(i); cache.push(l); } p.clone() };
 }
 
 /// Drop all cached predictors and bump generation so in-flight loads do not publish.
@@ -496,30 +438,10 @@ mod tests {
             .clone()
     }
 
-    fn png(w: u32, h: u32) -> Vec<u8> {
-        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128]));
-        let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-        out.into_inner()
-    }
-
-    fn test_req_input(model_id: &str, input: PredictInput) -> PredictRequest {
-        PredictRequest {
-            model_id: model_id.into(),
-            input,
-            preset: Some(crate::api::InferencePreset::Balanced),
-            conf: 0.05,
-            iou: 0.7,
-            iou_override: false,
-            max_det: 300,
-            per_class_conf: None,
-            conf_inclusive: false,
-            options: Default::default(),
-        }
-    }
-
-    fn test_req(model_id: &str, bytes: Vec<u8>) -> PredictRequest {
-        test_req_input(model_id, PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) })
+    crate::impl_fns! {
+        fn png(w: u32, h: u32) -> Vec<u8> => { let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128])); let mut out = std::io::Cursor::new(Vec::new()); img.write_to(&mut out, image::ImageFormat::Png).unwrap(); out.into_inner() };
+        fn test_req_input(model_id: &str, input: PredictInput) -> PredictRequest => PredictRequest { model_id: model_id.into(), input, preset: Some(crate::api::InferencePreset::Balanced), conf: 0.05, iou: 0.7, iou_override: false, max_det: 300, per_class_conf: None, conf_inclusive: false, options: Default::default(), };
+        fn test_req(model_id: &str, bytes: Vec<u8>) -> PredictRequest => test_req_input(model_id, PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) });
     }
 
     #[test]
@@ -583,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn weights_load_once_and_revalidate_by_etag() {
+    fn cache_revalidation_superseding_concurrency_and_backend_switch() {
         let _serial = lock(&SERIAL);
         let bytes = weights();
         let fresh = |etag: &str| Ok(Some(Weights { bytes: bytes.clone(), etag: etag.into() }));
@@ -636,58 +558,48 @@ mod tests {
             run(&retrained, b"not an image", &req, "CPU", &ticket).err().map(|e| e.code),
             Some("image_decode_failed".into())
         );
-    }
 
-    #[test]
-    fn superseded_runs_queued_behind_the_predictor_are_skipped() {
-        let _serial = lock(&SERIAL);
-        let bytes = weights();
-        let p = predictor_with("test-ticket", "m_t", Target::Cpu, generation(), |_| {
-            Ok(Some(Weights { bytes: bytes.clone(), etag: "\"t\"".into() }))
-        })
-        .unwrap();
-        let (image, line) = (png(64, 48), Arc::default());
-        let req = test_req("m_t", image.clone());
+        // Superseded queued runs are skipped.
+        let p = predictor_with("test-ticket", "m_t", Target::Cpu, generation(), |_| fresh("\"t\"")).unwrap();
+        let line = Arc::default();
+        let req = test_req("m_t", img.clone());
         let busy = lock(&*p);
         let tickets: Vec<Ticket> = (0..5).map(|_| Ticket::take(&line)).collect();
-        let (shared, image, req) = (&*p, &image, &req);
+        let (shared, image, req_r) = (&*p, &img, &req);
         let answers: Vec<ApiResult<PredictResponse>> = std::thread::scope(|s| {
             let waiting: Vec<_> =
-                tickets.iter().map(|t| s.spawn(move || run(shared, image, req, "CPU", t))).collect();
+                tickets.iter().map(|t| s.spawn(move || run(shared, image, req_r, "CPU", t))).collect();
             std::thread::sleep(std::time::Duration::from_millis(50));
             drop(busy);
             waiting.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let codes: Vec<Option<String>> =
-            answers.iter().map(|a| a.as_ref().err().map(|e| e.code.clone())).collect();
-        assert_eq!(codes[..4], vec![Some("superseded".to_string()); 4][..], "only the newest runs");
+        assert_eq!(
+            answers[..4].iter().map(|a| a.as_ref().err().map(|e| e.code.as_str())).collect::<Vec<_>>(),
+            [Some("superseded"); 4]
+        );
         assert!(answers[4].is_ok());
 
         let stale = Ticket::take(&line);
         Ticket::take(&line);
         let api = crate::api::mock::MockBackend::new(0, true);
         assert_eq!(
-            predict(&api, req, Target::Cpu, generation(), &stale).err().map(|e| e.code),
+            predict(&api, &req, Target::Cpu, generation(), &stale).err().map(|e| e.code),
             Some("superseded".into())
         );
 
         let loading = lock(&LOAD);
         let waiting = Ticket::take(&line);
         let answer = std::thread::scope(|s| {
-            let h = s.spawn(|| predict(&api, req, Target::Cpu, generation(), &waiting));
+            let h = s.spawn(|| predict(&api, &req, Target::Cpu, generation(), &waiting));
             std::thread::sleep(std::time::Duration::from_millis(50));
             Ticket::take(&line);
             drop(loading);
             h.join().unwrap()
         });
         assert_eq!(answer.err().map(|e| e.code), Some("superseded".into()));
-    }
 
-    #[test]
-    fn concurrent_requests_build_the_model_once() {
-        let _serial = lock(&SERIAL);
-        let (bytes, fresh_loads, started) =
-            (weights(), std::sync::atomic::AtomicUsize::new(0), std::sync::Barrier::new(2));
+        // Concurrent requests build the model once.
+        let (fresh_loads, started) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Barrier::new(2));
         let (a, b) = std::thread::scope(|s| {
             let load = || {
                 started.wait();
@@ -695,7 +607,7 @@ mod tests {
                     None => {
                         fresh_loads.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(10));
-                        Ok(Some(Weights { bytes: bytes.clone(), etag: "\"r\"".into() }))
+                        fresh("\"r\"")
                     }
                     Some(e) => {
                         assert_eq!(e, "\"r\"");
@@ -707,31 +619,21 @@ mod tests {
             let (a, b) = (s.spawn(load), s.spawn(load));
             (a.join().unwrap(), b.join().unwrap())
         });
-        assert_eq!(fresh_loads.load(Ordering::SeqCst), 1, "one download, one model");
-        assert!(Arc::ptr_eq(&a, &b));
-    }
+        assert!(fresh_loads.load(Ordering::SeqCst) == 1 && Arc::ptr_eq(&a, &b));
 
-    #[test]
-    fn a_load_across_a_backend_switch_is_not_kept() {
-        let _serial = lock(&SERIAL);
-        let (bytes, srv) = (weights(), "test-switch");
+        // Loads across a backend switch are not kept.
+        let srv = "test-switch";
         assert!(
             predictor_with(srv, "m_s", Target::Cpu, generation(), |_| {
                 invalidate_cache();
-                Ok(Some(Weights { bytes: bytes.clone(), etag: "\"s\"".into() }))
+                fresh("\"s\"")
             })
             .is_ok()
         );
         assert!(!lock(&CACHE).iter().any(|l| l.server == srv));
         let scheduled = generation();
         invalidate_cache();
-        assert!(
-            predictor_with(srv, "m_s", Target::Cpu, scheduled, |_| Ok(Some(Weights {
-                bytes: bytes.clone(),
-                etag: "\"s\"".into()
-            })))
-            .is_ok()
-        );
+        assert!(predictor_with(srv, "m_s", Target::Cpu, scheduled, |_| fresh("\"s\"")).is_ok());
         assert!(!lock(&CACHE).iter().any(|l| l.server == srv));
     }
 

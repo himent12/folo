@@ -87,43 +87,9 @@ impl BenchUi<'_, '_, '_, '_> {
         pub(super) fn del_icon(&mut self, k: &str, tip: &'static str, bid: String, item: String) -> S => { let keep_key = format!("{k}-keep"); self.ico(&format!("{k}-del"), "icons/trash-2.svg", tip, move |this, w, cx| { this.bench.confirm_delete = Some((bid.clone(), Some(item.clone()))); this.focus_key(&keep_key, w, cx); }) };
         pub(super) fn board_btn(&mut self, k: &str, l: &'static str, bid: String) -> S => self.nav_sec(k, l, "icons/arrow-left.svg", Route::Bench(bid));
         pub(super) fn text_field(&mut self, t: &Theme, input: Entity<TextInput>, w_px: f32, bad: bool, submit: bool) -> Div => if submit { self.app.enter_input_box(t, input, 32., ty::SM.size, bad, self.w, self.cx, |this, _, cx| this.submit_new_bench(cx)) } else { kit::input_box(t, self.app, input, 32., 10., ty::SM.size, false, bad, self.w, self.cx) }.w(px(w_px));
-    }
-    pub(super) fn del_confirm(&mut self, k: &str) -> El {
-        let del_key = format!("{k}-del");
-        let keep = self.plain(&format!("{k}-keep"), "Keep", move |this, w, cx| {
-            this.bench.confirm_delete = None;
-            this.focus_key(&del_key, w, cx);
-        });
-        let del = self.opt(&format!("{k}-del-ok"), "Delete", Btn::DangerCommit, None, None, |this, _, cx| {
-            this.confirm_bench_delete(cx)
-        });
-        div().flex_gap(4.).pair(keep, del).any()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn item_actions<F: AppFn>(
-        &mut self,
-        t: &Theme,
-        key: &str,
-        busy: bool,
-        confirming: bool,
-        active: bool,
-        can_stop: bool,
-        stop_tip: &'static str,
-        make_stop: impl FnOnce() -> F,
-        when_done: impl FnOnce(&mut Self) -> El,
-    ) -> El {
-        if busy {
-            sm(t.text_tertiary, "…").any()
-        } else if confirming {
-            self.del_confirm(key)
-        } else if can_stop {
-            self.ico(&format!("{key}-stop"), "icons/stop.svg", stop_tip, make_stop()).any()
-        } else if active {
-            div().any()
-        } else {
-            when_done(self)
-        }
+        pub(super) fn del_confirm(&mut self, k: &str) -> El => { let del_key = format!("{k}-del"); let keep = self.plain(&format!("{k}-keep"), "Keep", move |this, w, cx| { this.bench.confirm_delete = None; this.focus_key(&del_key, w, cx); }); let del = self.opt(&format!("{k}-del-ok"), "Delete", Btn::DangerCommit, None, None, |this, _, cx| { this.confirm_bench_delete(cx) }); div().flex_gap(4.).pair(keep, del).any() };
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn item_actions[F: AppFn](&mut self, t: &Theme, key: &str, busy: bool, confirming: bool, active: bool, can_stop: bool, stop_tip: &'static str, make_stop: impl FnOnce() -> F, when_done: impl FnOnce(&mut Self) -> El,) -> El => if busy { sm(t.text_tertiary, "…").any() } else if confirming { self.del_confirm(key) } else if can_stop { self.ico(&format!("{key}-stop"), "icons/stop.svg", stop_tip, make_stop()).any() } else if active { div().any() } else { when_done(self) };
     }
 }
 

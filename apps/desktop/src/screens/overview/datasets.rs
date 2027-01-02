@@ -154,20 +154,7 @@ crate::impl_fns! {
     pub(crate) fn card_facts(d: &crate::api::Dataset, last_known: bool) -> String => format!("{}{} · {}", counted(d.splits.total(), "image", "images"), if last_known { " (last known)" } else { "" }, counted(d.classes.len() as u64, "class", "classes"));
     /// What a failed read of a listed dataset means for its card, in Studio's words.
     pub(crate) fn dataset_problem(e: &crate::api::ApiError) -> Option<&'static str> => match e.code.as_str() { "path_not_found" => Some("Folder missing"), "server_unreachable" | "unauthorized" | "http_error" | "bad_response" | "not_supported" | "dataset_not_found" | "internal" => None, _ => Some("Can't read") };
-}
-
-fn class_strip(t: &crate::theme::Theme, counts: Option<&[u64]>) -> folo_ui::Div {
-    let strip = div().h(px(STRIP_H)).w_full().flex_gap(1.).bg(t.bg_active);
-    match counts.filter(|c| c.iter().any(|&n| n > 0)) {
-        None => strip,
-        Some(c) => {
-            strip.bg(t.bg_panel).children(c.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, &n)| {
-                let mut d = div().h_full().flex_basis(px(0.)).min_w(px(1.)).bg(t.class(i as u32));
-                d.style().flex_grow = Some(n as f32);
-                d
-            }))
-        }
-    }
+    fn class_strip(t: &crate::theme::Theme, counts: Option<&[u64]>) -> folo_ui::Div => { let strip = div().h(px(STRIP_H)).w_full().flex_gap(1.).bg(t.bg_active); match counts.filter(|c| c.iter().any(|&n| n > 0)) { None => strip, Some(c) => { strip.bg(t.bg_panel).children(c.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, &n)| { let mut d = div().h_full().flex_basis(px(0.)).min_w(px(1.)).bg(t.class(i as u32)); d.style().flex_grow = Some(n as f32); d })) } } };
 }
 
 const STRIP_H: f32 = 4.;

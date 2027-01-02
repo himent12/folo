@@ -83,24 +83,8 @@ impl BackgroundExecutor {
         pub fn timer(&self, duration: Duration) -> Task<()> => if duration.is_zero() { Task::ready(()) } else { let d = self.dispatcher.clone(); Self::spawn_with(async {}, move |r| d.dispatch_after(duration, r)) };
         /// The dispatcher's clock (the headless clock in tests).
         pub fn now(&self) -> Instant => self.dispatcher.now();
-    }
-
-    /// Polls `future` on this thread until ready or `timeout` (real time) elapses; `None` on timeout.
-    pub fn block_with_timeout<F: Future>(&self, timeout: Duration, future: F) -> Option<F::Output> {
-        let deadline = Instant::now() + timeout;
-        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-        let mut cx = Context::from_waker(&waker);
-        let mut future = pin!(future);
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return Some(output);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            std::thread::park_timeout(deadline - now);
-        }
+        /// Polls `future` on this thread until ready or `timeout` (real time) elapses; `None` on timeout.
+        pub fn block_with_timeout[F: Future](&self, timeout: Duration, future: F) -> Option<F::Output> => { let deadline = Instant::now() + timeout; let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current()))); let mut cx = Context::from_waker(&waker); let mut future = pin!(future); loop { if let Poll::Ready(output) = future.as_mut().poll(&mut cx) { return Some(output); } let now = Instant::now(); if now >= deadline { return None; } std::thread::park_timeout(deadline - now); } };
     }
 }
 
@@ -147,13 +131,8 @@ struct Registry {
 }
 
 impl Registry {
-    fn remove(&mut self, dispatcher: usize, id: u64) -> Option<Box<dyn Any>> {
-        let tasks = self.tasks.get_mut(&dispatcher)?;
-        let future = tasks.remove(&id).flatten();
-        if tasks.is_empty() {
-            self.tasks.remove(&dispatcher);
-        }
-        future
+    crate::impl_fns! {
+        fn remove(&mut self, dispatcher: usize, id: u64) -> Option<Box<dyn Any>> => { let tasks = self.tasks.get_mut(&dispatcher)?; let future = tasks.remove(&id).flatten(); if tasks.is_empty() { self.tasks.remove(&dispatcher); } future };
     }
 }
 
@@ -250,25 +229,15 @@ mod tests {
         }
     }
     impl Drop for SpawnsOnDrop {
-        fn drop(&mut self) {
-            let (ran, dropped) = (self.ran.clone(), DropFlag(self.dropped.clone()));
-            self.executor
-                .spawn(async move {
-                    let _d = dropped;
-                    ran.set(true);
-                })
-                .detach();
+        crate::impl_fns! {
+            fn drop(&mut self) => { let (ran, dropped) = (self.ran.clone(), DropFlag(self.dropped.clone())); self.executor .spawn(async move { let _d = dropped; ran.set(true); }) .detach(); };
         }
     }
 
     type Setup = (Arc<HeadlessDispatcher>, ForegroundExecutor, SpawnsOnDrop, Rc<Cell<bool>>, Rc<Cell<bool>>);
 
-    fn setup(ready: bool) -> Setup {
-        let d = Arc::new(HeadlessDispatcher::new());
-        let (ran, dropped) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
-        let ex = ForegroundExecutor::new(d.clone());
-        let future = SpawnsOnDrop { executor: ex.clone(), ready, ran: ran.clone(), dropped: dropped.clone() };
-        (d, ex, future, ran, dropped)
+    crate::impl_fns! {
+        fn setup(ready: bool) -> Setup => { let d = Arc::new(HeadlessDispatcher::new()); let (ran, dropped) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false))); let ex = ForegroundExecutor::new(d.clone()); let future = SpawnsOnDrop { executor: ex.clone(), ready, ran: ran.clone(), dropped: dropped.clone() }; (d, ex, future, ran, dropped) };
     }
 
     #[test]

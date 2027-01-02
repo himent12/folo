@@ -12,17 +12,9 @@ use crate::{Action, KeybindingKeystroke, Keystroke, SharedString};
 pub struct KeyContext(pub(crate) SmallVec<[SharedString; 1]>);
 
 impl KeyContext {
-    /// Parses a context: space-separated identifiers (the app passes one).
-    pub fn parse(source: &str) -> anyhow::Result<Self> {
-        let mut context = KeyContext::default();
-        for identifier in source.split_whitespace() {
-            anyhow::ensure!(is_identifier(identifier), "invalid key context identifier {identifier:?}");
-            context.add(SharedString::from(identifier.to_string()));
-        }
-        Ok(context)
-    }
-
     crate::impl_fns! {
+        /// Parses a context: space-separated identifiers (the app passes one).
+        pub fn parse(source: &str) -> anyhow::Result<Self> => { let mut context = KeyContext::default(); for identifier in source.split_whitespace() { anyhow::ensure!(is_identifier(identifier), "invalid key context identifier {identifier:?}"); context.add(SharedString::from(identifier.to_string())); } Ok(context) };
         /// Adds an identifier.
         pub fn add[I: Into<SharedString>](&mut self, identifier: I) => self.0.push(identifier.into());
         /// Whether the context has `identifier`.
@@ -50,17 +42,9 @@ pub enum KeyBindingContextPredicate {
 }
 
 impl KeyBindingContextPredicate {
-    /// Parses a predicate (an identifier; anything else is an error).
-    pub fn parse(source: &str) -> anyhow::Result<Self> {
-        let source = source.trim();
-        anyhow::ensure!(
-            is_identifier(source),
-            "unsupported key context predicate {source:?} (only a single identifier is supported)"
-        );
-        Ok(Self::Identifier(SharedString::from(source.to_string())))
-    }
-
     crate::impl_fns! {
+        /// Parses a predicate (an identifier; anything else is an error).
+        pub fn parse(source: &str) -> anyhow::Result<Self> => { let source = source.trim(); anyhow::ensure!( is_identifier(source), "unsupported key context predicate {source:?} (only a single identifier is supported)" ); Ok(Self::Identifier(SharedString::from(source.to_string()))) };
         /// Deepest 1-based depth in `contexts` (root first) where the predicate matches, or `None`.
         pub fn depth_of(&self, contexts: &[KeyContext]) -> Option<usize> => { let Self::Identifier(name) = self; contexts.iter().rposition(|c| c.contains(name)).map(|ix| ix + 1) };
     }
@@ -87,17 +71,8 @@ impl KeyBinding {
         pub fn action(&self) -> &dyn Action => self.action.as_ref();
         pub(crate) fn match_keystrokes(&self, typed: &[Keystroke]) -> bool => self.keystrokes.len() == typed.len() && self.keystrokes.iter().zip(typed).all(|(target, typed)| typed.should_match(target));
         fn enabled_depth(&self, contexts: &[KeyContext]) -> Option<usize> => match &self.context_predicate { Some(predicate) => predicate.depth_of(contexts), None => Some(contexts.len()) };
-    }
-
-    /// `new`, returning the parse error instead of panicking.
-    pub fn load(keystrokes: &str, action: Box<dyn Action>, context: Option<&str>) -> anyhow::Result<Self> {
-        let context_predicate = context.map(KeyBindingContextPredicate::parse).transpose()?.map(Rc::new);
-        let keystrokes = keystrokes
-            .split_whitespace()
-            .map(|source| Keystroke::parse(source).map(KeybindingKeystroke::from_keystroke))
-            .collect::<Result<SmallVec<_>, _>>()?;
-        anyhow::ensure!(!keystrokes.is_empty(), "a key binding needs a keystroke");
-        Ok(KeyBinding { keystrokes, action, context_predicate })
+        /// `new`, returning the parse error instead of panicking.
+        pub fn load(keystrokes: &str, action: Box<dyn Action>, context: Option<&str>) -> anyhow::Result<Self> => { let context_predicate = context.map(KeyBindingContextPredicate::parse).transpose()?.map(Rc::new); let keystrokes = keystrokes .split_whitespace() .map(|source| Keystroke::parse(source).map(KeybindingKeystroke::from_keystroke)) .collect::<Result<SmallVec<_>, _>>()?; anyhow::ensure!(!keystrokes.is_empty(), "a key binding needs a keystroke"); Ok(KeyBinding { keystrokes, action, context_predicate }) };
     }
 }
 
@@ -111,25 +86,8 @@ impl Keymap {
     crate::impl_fns! {
         /// Adds bindings (later ones take precedence at equal context depth).
         pub fn add_bindings[T: IntoIterator<Item = KeyBinding>](&mut self, bindings: T) => self.bindings.extend(bindings);
-    }
-
-    /// The actions bound to `input` under `context_stack` (root first), best match first.
-    pub fn bindings_for_input(
-        &self,
-        input: &[Keystroke],
-        context_stack: &[KeyContext],
-    ) -> SmallVec<[&KeyBinding; 1]> {
-        let mut matched: SmallVec<[(usize, usize, &KeyBinding); 1]> = self
-            .bindings
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, binding)| {
-                let depth = binding.enabled_depth(context_stack)?;
-                binding.match_keystrokes(input).then_some((depth, ix, binding))
-            })
-            .collect();
-        matched.sort_by(|(da, ia, _), (db, ib, _)| db.cmp(da).then(ib.cmp(ia)));
-        matched.into_iter().map(|(_, _, b)| b).collect()
+        /// The actions bound to `input` under `context_stack` (root first), best match first.
+        pub fn bindings_for_input(&self, input: &[Keystroke], context_stack: &[KeyContext],) -> SmallVec<[&KeyBinding; 1]> => { let mut matched: SmallVec<[(usize, usize, &KeyBinding); 1]> = self .bindings .iter() .enumerate() .filter_map(|(ix, binding)| { let depth = binding.enabled_depth(context_stack)?; binding.match_keystrokes(input).then_some((depth, ix, binding)) }) .collect(); matched.sort_by(|(da, ia, _), (db, ib, _)| db.cmp(da).then(ib.cmp(ia))); matched.into_iter().map(|(_, _, b)| b).collect() };
     }
 }
 
@@ -139,12 +97,9 @@ mod tests {
 
     crate::actions!(keymap_test, [Global, InInput, InApp, Later]);
 
-    fn ctx(source: &str) -> KeyContext {
-        KeyContext::parse(source).unwrap()
-    }
-
-    fn names(bindings: &[&KeyBinding]) -> Vec<&'static str> {
-        bindings.iter().map(|b| b.action().name()).collect()
+    crate::impl_fns! {
+        fn ctx(source: &str) -> KeyContext => KeyContext::parse(source).unwrap();
+        fn names(bindings: &[&KeyBinding]) -> Vec<&'static str> => bindings.iter().map(|b| b.action().name()).collect();
     }
 
     #[test]

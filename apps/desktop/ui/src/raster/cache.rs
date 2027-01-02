@@ -44,33 +44,9 @@ impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
         })
     }
 
-    pub fn get_or_insert_with(&mut self, key: &K, make: impl FnOnce() -> (V, usize)) -> V {
-        if let Some(v) = self.get(key) {
-            return v;
-        }
-        let (v, bytes) = make();
-        self.insert(key.clone(), v.clone(), bytes);
-        v
-    }
-
-    pub fn get_or_try_insert_ref<E>(
-        &mut self,
-        key: K,
-        make: impl FnOnce(&K) -> std::result::Result<Option<(V, usize)>, E>,
-    ) -> std::result::Result<Option<&V>, E> {
-        let frame = self.frame;
-        match self.map.entry(key) {
-            MapEntry::Occupied(entry) => {
-                let e = entry.into_mut();
-                e.used = frame;
-                Ok(Some(&e.value))
-            }
-            MapEntry::Vacant(entry) => {
-                let Some((value, bytes)) = make(entry.key())? else { return Ok(None) };
-                self.bytes += bytes;
-                Ok(Some(&entry.insert(Entry { value, bytes, used: frame }).value))
-            }
-        }
+    crate::impl_fns! {
+        pub fn get_or_insert_with(&mut self, key: &K, make: impl FnOnce() -> (V, usize)) -> V => { if let Some(v) = self.get(key) { return v; } let (v, bytes) = make(); self.insert(key.clone(), v.clone(), bytes); v };
+        pub fn get_or_try_insert_ref[E](&mut self, key: K, make: impl FnOnce(&K) -> std::result::Result<Option<(V, usize)>, E>,) -> std::result::Result<Option<&V>, E> => { let frame = self.frame; match self.map.entry(key) { MapEntry::Occupied(entry) => { let e = entry.into_mut(); e.used = frame; Ok(Some(&e.value)) } MapEntry::Vacant(entry) => { let Some((value, bytes)) = make(entry.key())? else { return Ok(None) }; self.bytes += bytes; Ok(Some(&entry.insert(Entry { value, bytes, used: frame }).value)) } } };
     }
 
     pub fn end_frame(&mut self) {
@@ -197,15 +173,8 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
         pub fn is_empty(&self) -> bool => self.inner.len() == 0;
         /// Drops every mask.
         pub fn clear(&mut self) => self.inner.clear();
-    }
-
-    /// The mask for `key`; on a miss `make` renders it (`Ok(None)` is not cached).
-    pub fn get_or_insert_with(
-        &mut self,
-        key: &K,
-        make: impl FnOnce() -> Result<Option<V>>,
-    ) -> Result<Option<V>> {
-        self.get_or_insert_with_by(key, || key.clone(), make)
+        /// The mask for `key`; on a miss `make` renders it (`Ok(None)` is not cached).
+        pub fn get_or_insert_with(&mut self, key: &K, make: impl FnOnce() -> Result<Option<V>>,) -> Result<Option<V>> => self.get_or_insert_with_by(key, || key.clone(), make);
     }
 
     /// Like [`Self::get_or_insert_with`], looking up by a borrowed key `Q`.
@@ -226,17 +195,8 @@ impl<K: Hash + Eq + Clone, V: CachedMask> MaskCache<K, V> {
         Ok(Some(mask))
     }
 
-    pub(crate) fn get_or_insert_with_ref(
-        &mut self,
-        key: K,
-        make: impl FnOnce(&K) -> Result<Option<V>>,
-    ) -> Result<Option<&V>> {
-        self.inner.get_or_try_insert_ref(key, |key| {
-            Ok(make(key)?.map(|mask| {
-                let bytes = Self::entry_bytes(&mask);
-                (mask, bytes)
-            }))
-        })
+    crate::impl_fns! {
+        pub(crate) fn get_or_insert_with_ref(&mut self, key: K, make: impl FnOnce(&K) -> Result<Option<V>>,) -> Result<Option<&V>> => self.inner.get_or_try_insert_ref(key, |key| { Ok(make(key)?.map(|mask| { let bytes = Self::entry_bytes(&mask); (mask, bytes) })) });
     }
 }
 

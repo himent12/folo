@@ -36,10 +36,8 @@ pub(crate) struct TaffyLayoutEngine {
 }
 
 impl TaffyLayoutEngine {
-    pub(crate) fn clear(&mut self) {
-        self.tree.clear();
-        self.absolute_layout_bounds.clear();
-        self.computed_layouts.clear();
+    crate::impl_fns! {
+        pub(crate) fn clear(&mut self) => { self.tree.clear(); self.absolute_layout_bounds.clear(); self.computed_layouts.clear(); };
     }
 
     pub(crate) fn compute_layout(
@@ -98,19 +96,7 @@ impl Window {
         pub(crate) fn has_measured_text(&self, id: LayoutId) -> bool => self.layout_engine.as_ref().and_then(|eng| eng.tree.text_measure(id.0)).is_some_and(|tm| tm.cached.is_some());
         /// Records prepaint bounds on a measured text layout node so inline text leaves carry only `LayoutId`.
         pub(crate) fn prepaint_text_node(&mut self, id: LayoutId, bounds: Bounds<Pixels>) => { let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing"); tm.cached.as_mut().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text)).bounds = Some(bounds); };
-    }
-
-    pub(crate) fn request_layout_ref(
-        &mut self,
-        style: &UiStyle,
-        children: impl IntoIterator<Item = LayoutId>,
-    ) -> LayoutId {
-        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
-        let layout_style = LayoutStyle::from_ui(style, rem, scale);
-        let eng = self.layout_engine_mut();
-        eng.child_buffer.clear();
-        eng.child_buffer.extend(children.into_iter().map(|id| id.0));
-        LayoutId(eng.tree.add_plain(Some(layout_style), &eng.child_buffer, scale, fgen))
+        pub(crate) fn request_layout_ref(&mut self, style: &UiStyle, children: impl IntoIterator<Item = LayoutId>,) -> LayoutId => { let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation()); let layout_style = LayoutStyle::from_ui(style, rem, scale); let eng = self.layout_engine_mut(); eng.child_buffer.clear(); eng.child_buffer.extend(children.into_iter().map(|id| id.0)); LayoutId(eng.tree.add_plain(Some(layout_style), &eng.child_buffer, scale, fgen)) };
     }
 
     /// Adds a text leaf layout node with inline measurement storage and zero-replay cache reuse.
@@ -137,46 +123,12 @@ impl Window {
         ))
     }
 
-    /// Paints an inline plain text node using the bounds recorded during [`Self::prepaint_text_node`].
-    pub(crate) fn paint_inline_text_node(&mut self, id: LayoutId, cx: &mut App) {
-        let (state, bounds) = {
-            let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing");
-            let state = tm.cached.take().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text));
-            let bounds = state.bounds.unwrap_or_else(|| panic!("text {:?} was not prepainted", tm.text));
-            (state, bounds)
-        };
-        self.paint_and_restore_text(id, state, bounds, cx);
-    }
-
-    /// Paints a plain text layout node directly from `LayoutTree`'s inline cache (zero `Rc`/`RefCell`).
-    pub(crate) fn paint_text_node(
-        &mut self,
-        id: LayoutId,
-        bounds: Option<Bounds<Pixels>>,
-        text: &str,
-        cx: &mut App,
-    ) {
-        let bounds = bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted"));
-        let state = self
-            .layout_engine_mut()
-            .tree
-            .text_measure_mut(id.0)
-            .and_then(|tm| tm.cached.take())
-            .unwrap_or_else(|| panic!("text {text:?} was not measured"));
-        self.paint_and_restore_text(id, state, bounds, cx);
-    }
-
-    fn paint_and_restore_text(
-        &mut self,
-        id: LayoutId,
-        state: crate::elements::text::TextLayoutInner,
-        bounds: Bounds<Pixels>,
-        cx: &mut App,
-    ) {
-        paint_text_lines(&state, bounds, self, cx);
-        if let Some(tm) = self.layout_engine_mut().tree.text_measure_mut(id.0) {
-            tm.cached = Some(state);
-        }
+    crate::impl_fns! {
+        /// Paints an inline plain text node using the bounds recorded during [`Self::prepaint_text_node`].
+        pub(crate) fn paint_inline_text_node(&mut self, id: LayoutId, cx: &mut App) => { let (state, bounds) = { let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing"); let state = tm.cached.take().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text)); let bounds = state.bounds.unwrap_or_else(|| panic!("text {:?} was not prepainted", tm.text)); (state, bounds) }; self.paint_and_restore_text(id, state, bounds, cx); };
+        /// Paints a plain text layout node directly from `LayoutTree`'s inline cache (zero `Rc`/`RefCell`).
+        pub(crate) fn paint_text_node(&mut self, id: LayoutId, bounds: Option<Bounds<Pixels>>, text: &str, cx: &mut App,) => { let bounds = bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted")); let state = self .layout_engine_mut() .tree .text_measure_mut(id.0) .and_then(|tm| tm.cached.take()) .unwrap_or_else(|| panic!("text {text:?} was not measured")); self.paint_and_restore_text(id, state, bounds, cx); };
+        fn paint_and_restore_text(&mut self, id: LayoutId, state: crate::elements::text::TextLayoutInner, bounds: Bounds<Pixels>, cx: &mut App,) => { paint_text_lines(&state, bounds, self, cx); if let Some(tm) = self.layout_engine_mut().tree.text_measure_mut(id.0) { tm.cached = Some(state); } };
     }
 
     /// Adds a uniform-list leaf layout node with inline arithmetic measurement (zero closure boxes).
@@ -196,10 +148,8 @@ impl Window {
         LayoutId(self.layout_engine_mut().tree.add_uniform_list(layout_style, measure, scale, fgen))
     }
 
-    fn add_custom_measured(&mut self, style: &UiStyle, custom: CustomMeasure) -> LayoutId {
-        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
-        let layout_style = LayoutStyle::from_ui(style, rem, scale);
-        LayoutId(self.layout_engine_mut().tree.add_custom(layout_style, custom, scale, fgen))
+    crate::impl_fns! {
+        fn add_custom_measured(&mut self, style: &UiStyle, custom: CustomMeasure) -> LayoutId => { let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation()); let layout_style = LayoutStyle::from_ui(style, rem, scale); LayoutId(self.layout_engine_mut().tree.add_custom(layout_style, custom, scale, fgen)) };
     }
 
     /// Adds a leaf whose size `measure` computes from known dimensions and available space.

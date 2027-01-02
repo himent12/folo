@@ -10,19 +10,8 @@ use crate::world::{
     WORLD_SIZE_PRESETS, WORLD_SOLVERS, WORLD_TERMINAL_OVERSAMPLE_OPTIONS, WorldNewRunForm,
 };
 
-fn numeric_box(
-    t: &Theme,
-    app: &FoloApp,
-    input: folo_ui::Entity<crate::input::TextInput>,
-    invalid: bool,
-    width: f32,
-    w: &Window,
-    cx: &Cx<'_>,
-) -> folo_ui::Div {
-    text_box(t, app, input, false, tsize::CONTROL_MD, w, cx)
-        .w(px(width))
-        .tnum()
-        .when(invalid, |d| d.border_color(t.danger_solid))
+crate::impl_fns! {
+    fn numeric_box(t: &Theme, app: &FoloApp, input: folo_ui::Entity<crate::input::TextInput>, invalid: bool, width: f32, w: &Window, cx: &Cx<'_>,) -> folo_ui::Div => text_box(t, app, input, false, tsize::CONTROL_MD, w, cx) .w(px(width)) .tnum() .when(invalid, |d| d.border_color(t.danger_solid));
 }
 
 impl ScreenUi<'_, '_, '_, '_> {

@@ -6,29 +6,9 @@ use folo_ui::{
     linear_gradient, paint_path, px, red, size,
 };
 
-fn polyline(pts: &[(f32, f32)], width: f32, dash: &[f32]) -> BuiltPath {
-    let mut b = PathBuilder::stroke(px(width));
-    if !dash.is_empty() {
-        b = b.dash_array(&dash.iter().map(|&d| px(d)).collect::<Vec<_>>());
-    }
-    b.move_to(p(pts[0].0, pts[0].1));
-    for &(x, y) in &pts[1..] {
-        b.line_to(p(x, y));
-    }
-    b.build().unwrap()
-}
-
-fn area(path: &BuiltPath) -> f32 {
-    path.triangles
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|[a, b, c]| {
-            let (abx, aby) = (f32::from(b.x - a.x), f32::from(b.y - a.y));
-            let (acx, acy) = (f32::from(c.x - a.x), f32::from(c.y - a.y));
-            (abx * acy - aby * acx).abs() / 2.
-        })
-        .sum()
+folo_ui::impl_fns! {
+    fn polyline(pts: &[(f32, f32)], width: f32, dash: &[f32]) -> BuiltPath => { let mut b = PathBuilder::stroke(px(width)); if !dash.is_empty() { b = b.dash_array(&dash.iter().map(|&d| px(d)).collect::<Vec<_>>()); } b.move_to(p(pts[0].0, pts[0].1)); for &(x, y) in &pts[1..] { b.line_to(p(x, y)); } b.build().unwrap() };
+    fn area(path: &BuiltPath) -> f32 => path.triangles .as_chunks::<3>() .0 .iter() .map(|[a, b, c]| { let (abx, aby) = (f32::from(b.x - a.x), f32::from(b.y - a.y)); let (acx, acy) = (f32::from(c.x - a.x), f32::from(c.y - a.y)); (abx * acy - aby * acx).abs() / 2. }) .sum();
 }
 
 #[test]

@@ -54,38 +54,11 @@ crate::impl_fns! {
     fn is_canonical_uint(s: &str) -> bool => s == "0" || (!s.is_empty() && s.as_bytes()[0] != b'0' && s.bytes().all(|b| b.is_ascii_digit()));
     fn parse_unit_f32(v: &Value) -> Option<f32> => v.as_f64().filter(|n| n.is_finite() && (0.0..=1.0).contains(n)).map(|n| round_conf(n as f32));
     fn req_unit(v: &Value, field: &str) -> Result<f32, String> => parse_unit_f32(v).ok_or_else(|| format!("{field} must be a finite number in [0, 1]."));
-}
-
-/// Formats a confidence threshold for badges and readouts (2–4 decimals).
-pub fn fmt_threshold(v: f32) -> String {
-    let r = round_conf(v) as f64;
-    for (s, d) in [(100., 2), (1000., 3)] {
-        let q = (r * s).round() / s;
-        if (r - q).abs() <= 1e-6 {
-            return format!("{q:.d$}");
-        }
-    }
-    format!("{r:.4}")
-}
-
-/// True when a cached prediction fetched with `(cached_floor, cached_per_class)` can safely serve
-/// `(current_conf, current_per_class)` without risking `max_det` truncation mismatches.
-pub fn thresholds_match(
-    cached_pc: &BTreeMap<u32, f32>,
-    cached_floor: f32,
-    cur_conf: f32,
-    cur_pc: &BTreeMap<u32, f32>,
-) -> bool {
-    if cached_pc.is_empty() && cur_pc.is_empty() {
-        cur_conf >= cached_floor - 1e-6
-    } else {
-        (cur_conf - cached_floor).abs() <= 1e-6
-            && cached_pc.len() == cur_pc.len()
-            && cached_pc
-                .iter()
-                .zip(cur_pc.iter())
-                .all(|((ka, va), (kb, vb))| ka == kb && (va - vb).abs() <= 1e-6)
-    }
+    /// Formats a confidence threshold for badges and readouts (2–4 decimals).
+    pub fn fmt_threshold(v: f32) -> String => { let r = round_conf(v) as f64; for (s, d) in [(100., 2), (1000., 3)] { let q = (r * s).round() / s; if (r - q).abs() <= 1e-6 { return format!("{q:.d$}"); } } format!("{r:.4}") };
+    /// True when a cached prediction fetched with `(cached_floor, cached_per_class)` can safely serve
+    /// `(current_conf, current_per_class)` without risking `max_det` truncation mismatches.
+    pub fn thresholds_match(cached_pc: &BTreeMap<u32, f32>, cached_floor: f32, cur_conf: f32, cur_pc: &BTreeMap<u32, f32>,) -> bool => if cached_pc.is_empty() && cur_pc.is_empty() { cur_conf >= cached_floor - 1e-6 } else { (cur_conf - cached_floor).abs() <= 1e-6 && cached_pc.len() == cur_pc.len() && cached_pc .iter() .zip(cur_pc.iter()) .all(|((ka, va), (kb, vb))| ka == kb && (va - vb).abs() <= 1e-6) };
 }
 
 /// Remaps per-class confidence overrides from one model's class list onto another by class name.
@@ -129,27 +102,9 @@ struct ClassRow<'a> {
     preds: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn class_row<'a>(
-    class: u32,
-    classes: &'a [String],
-    best_conf: f32,
-    best_f1: f32,
-    precision: f32,
-    recall: f32,
-    truths: u64,
-    preds: u64,
-) -> ClassRow<'a> {
-    ClassRow {
-        class,
-        name: classes.get(class as usize).map(String::as_str),
-        best_conf,
-        best_f1,
-        precision,
-        recall,
-        truths,
-        preds,
-    }
+crate::impl_fns! {
+    #[allow(clippy::too_many_arguments)]
+    fn class_row['a](class: u32, classes: &'a [String], best_conf: f32, best_f1: f32, precision: f32, recall: f32, truths: u64, preds: u64,) -> ClassRow<'a> => ClassRow { class, name: classes.get(class as usize).map(String::as_str), best_conf, best_f1, precision, recall, truths, preds, };
 }
 
 fn serialize_thresholds(
@@ -196,14 +151,9 @@ pub fn export_thresholds_json(
     serialize_thresholds(OperatingPoint { best_conf: g, ..Default::default() }, 0.0, entries)
 }
 
-/// Exports measured global and per-class thresholds with human-readable class names.
-pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -> anyhow::Result<String> {
-    let entries = calibrated_classes(cal)
-        .map(|c| {
-            class_row(c.class, classes, c.best_conf, c.best_f1, c.precision, c.recall, c.truths, c.preds)
-        })
-        .collect();
-    serialize_thresholds(cal.global, cal.macro_f1, entries)
+crate::impl_fns! {
+    /// Exports measured global and per-class thresholds with human-readable class names.
+    pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -> anyhow::Result<String> => { let entries = calibrated_classes(cal) .map(|c| { class_row(c.class, classes, c.best_conf, c.best_f1, c.precision, c.recall, c.truths, c.preds) }) .collect(); serialize_thresholds(cal.global, cal.macro_f1, entries) };
 }
 
 /// Parsed result from [`parse_thresholds_json`].
@@ -214,16 +164,8 @@ pub struct ParsedThresholds {
     pub warnings: Vec<String>,
 }
 
-fn looks_numeric(s: &str) -> bool {
-    let rest = s.trim().strip_prefix(['+', '-']).unwrap_or(s.trim());
-    let mut parts = rest.split('.');
-    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    parts.next().is_some_and(digits)
-        && match (parts.next(), parts.next()) {
-            (None, _) => true,
-            (Some(f), None) => digits(f),
-            _ => false,
-        }
+crate::impl_fns! {
+    fn looks_numeric(s: &str) -> bool => { let rest = s.trim().strip_prefix(['+', '-']).unwrap_or(s.trim()); let mut parts = rest.split('.'); let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()); parts.next().is_some_and(digits) && match (parts.next(), parts.next()) { (None, _) => true, (Some(f), None) => digits(f), _ => false, } };
 }
 
 enum ClassLookup {
@@ -481,20 +423,9 @@ fn parse_class_map(
     Ok(())
 }
 
-/// Converts a `ThresholdCalibration` into `(global_conf, per_class_map)` filtered to `classes`.
-pub fn calibration_to_overrides(
-    cal: &ThresholdCalibration,
-    classes: &[String],
-) -> (Option<f32>, BTreeMap<u32, f32>) {
-    if cal.is_empty() {
-        return (None, BTreeMap::new());
-    }
-    let global = valid_unit(cal.global.best_conf).then(|| round_conf(cal.global.best_conf));
-    let map = calibrated_classes(cal)
-        .filter(|c| classes.is_empty() || (c.class as usize) < classes.len())
-        .map(|c| (c.class, round_conf(c.best_conf)))
-        .collect();
-    (global, map)
+crate::impl_fns! {
+    /// Converts a `ThresholdCalibration` into `(global_conf, per_class_map)` filtered to `classes`.
+    pub fn calibration_to_overrides(cal: &ThresholdCalibration, classes: &[String],) -> (Option<f32>, BTreeMap<u32, f32>) => { if cal.is_empty() { return (None, BTreeMap::new()); } let global = valid_unit(cal.global.best_conf).then(|| round_conf(cal.global.best_conf)); let map = calibrated_classes(cal) .filter(|c| classes.is_empty() || (c.class as usize) < classes.len()) .map(|c| (c.class, round_conf(c.best_conf))) .collect(); (global, map) };
 }
 
 fn thresh_step_btn(

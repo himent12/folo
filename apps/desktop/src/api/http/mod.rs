@@ -41,56 +41,13 @@ pub(super) fn tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
-fn build_agent(global: Option<Duration>, recv: Option<Duration>, per_read: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(2)))
-        .timeout_global(global)
-        .timeout_recv_response(recv)
-        .timeout_per_read(per_read)
-        .tls_config(tls_config())
-        .build()
-        .into()
-}
-
-/// Format a server message/hint as a sentence (capitalized, ending in punctuation; backtick names preserved).
-fn sentence(s: &str) -> String {
-    let t = s.trim();
-    let mut chars = t.chars();
-    let mut out: String = match chars.next() {
-        None => return String::new(),
-        Some('`') => t.to_string(),
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-    };
-    if !out.ends_with(['.', '!', '?']) {
-        out.push('.');
-    }
-    out
-}
-
-fn server_error(b: folo_api::ErrorBody, status: u16) -> ApiError {
-    if b.error.code == "unauthorized" {
-        return needs_token();
-    }
-    ApiError {
-        code: b.error.code,
-        message: sentence(&b.error.message),
-        hint: b.error.hint.as_deref().map(sentence),
-        status: Some(status),
-    }
-}
-
-/// Percent-encode one path segment.
-fn seg(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+crate::impl_fns! {
+    fn build_agent(global: Option<Duration>, recv: Option<Duration>, per_read: Option<Duration>) -> ureq::Agent => ureq::Agent::config_builder() .http_status_as_error(false) .timeout_connect(Some(Duration::from_secs(2))) .timeout_global(global) .timeout_recv_response(recv) .timeout_per_read(per_read) .tls_config(tls_config()) .build() .into();
+    /// Format a server message/hint as a sentence (capitalized, ending in punctuation; backtick names preserved).
+    fn sentence(s: &str) -> String => { let t = s.trim(); let mut chars = t.chars(); let mut out: String = match chars.next() { None => return String::new(), Some('`') => t.to_string(), Some(first) => first.to_uppercase().chain(chars).collect(), }; if !out.ends_with(['.', '!', '?']) { out.push('.'); } out };
+    fn server_error(b: folo_api::ErrorBody, status: u16) -> ApiError => { if b.error.code == "unauthorized" { return needs_token(); } ApiError { code: b.error.code, message: sentence(&b.error.message), hint: b.error.hint.as_deref().map(sentence), status: Some(status), } };
+    /// Percent-encode one path segment.
+    fn seg(s: &str) -> String => { let mut out = String::with_capacity(s.len()); for b in s.bytes() { if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(b as char); } else { out.push_str(&format!("%{b:02X}")); } } out };
 }
 
 /// Whether `typed` names a valid `http`/`https` server (valid host/IPv6 and optional port 1..=65535).
@@ -107,18 +64,8 @@ pub(crate) fn address_ok(typed: &str) -> bool {
     })
 }
 
-fn port_ok(authority: &str) -> bool {
-    let hp = authority.rsplit('@').next().unwrap_or(authority);
-    let after = match hp.strip_prefix('[') {
-        Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest),
-        None => hp.find(':').map_or("", |i| &hp[i..]),
-    };
-    match after.strip_prefix(':') {
-        None => after.is_empty(),
-        Some(p) => {
-            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
-        }
-    }
+crate::impl_fns! {
+    fn port_ok(authority: &str) -> bool => { let hp = authority.rsplit('@').next().unwrap_or(authority); let after = match hp.strip_prefix('[') { Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest), None => hp.find(':').map_or("", |i| &hp[i..]), }; match after.strip_prefix(':') { None => after.is_empty(), Some(p) => { !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0) } } };
 }
 
 /// Split an SSE stream into `(event, data)` pairs until EOF, `go` returns false, or `on_event` returns false.
@@ -234,31 +181,9 @@ impl HttpBackend {
             .with_hint(hint)
     }
 
-    fn decode<T: DeserializeOwned>(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiResult<T> {
-        let status = resp.status().as_u16();
-        if status >= 400 {
-            return Err(self.error_response(resp));
-        }
-        if status == 204 {
-            return serde_json::from_slice(b"null").map_err(|e| ApiError::new("bad_response", e.to_string()));
-        }
-        json(resp.body_mut(), 256 << 20)
-            .map_err(|e| self.body_failed(e, "Unexpected response from folo serve: "))
-    }
-
-    fn get_with_header<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        header: &str,
-    ) -> ApiResult<(T, Option<String>)> {
-        let resp = self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?;
-        let hdr = resp
-            .headers()
-            .get(header)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        Ok((self.decode(resp)?, hdr))
+    crate::impl_fns! {
+        fn decode[T: DeserializeOwned](&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiResult<T> => { let status = resp.status().as_u16(); if status >= 400 { return Err(self.error_response(resp)); }; if status == 204 { return serde_json::from_slice(b"null").map_err(|e| ApiError::new("bad_response", e.to_string())); } json(resp.body_mut(), 256 << 20) .map_err(|e| self.body_failed(e, "Unexpected response from folo serve: ")) };
+        fn get_with_header[T: DeserializeOwned](&self, path: &str, header: &str,) -> ApiResult<(T, Option<String>)> => { let resp = self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?; let hdr = resp .headers() .get(header) .and_then(|v| v.to_str().ok()) .map(|s| s.trim().to_string()) .filter(|s| !s.is_empty()); Ok((self.decode(resp)?, hdr)) };
     }
 
     /// Fetch up to `limit` (default 100) items across server pages capped at 1000 each.
@@ -319,34 +244,9 @@ impl HttpBackend {
         Ok(sub)
     }
 
-    fn run_body(
-        config: &TrainConfig,
-        arch: Option<&str>,
-        retries: Option<u32>,
-    ) -> ApiResult<serde_json::Value> {
-        let mut body = serde_json::to_value(config)
-            .map_err(|e| ApiError::new("bad_request", format!("Could not encode run config: {e}")))?;
-        if let Some(obj) = body.as_object_mut() {
-            if let Some(arch) = arch {
-                obj.insert("arch".into(), arch.into());
-            }
-            if let Some(n) = retries.filter(|_| config.compute.is_some()) {
-                obj.insert("max_preempt_retries".into(), n.into());
-            }
-        }
-        Ok(body)
-    }
-
-    fn cache_arch(&self, cache_gen: u64, run_id: Option<String>, model_id: Option<String>, arch: String) {
-        let mut cache = self.arch_cache.lock().unwrap();
-        if cache.generation == cache_gen {
-            if let Some(rid) = run_id {
-                cache.runs.insert(rid, arch.clone());
-            }
-            if let Some(mid) = model_id {
-                cache.models.insert(mid, arch);
-            }
-        }
+    crate::impl_fns! {
+        fn run_body(config: &TrainConfig, arch: Option<&str>, retries: Option<u32>,) -> ApiResult<serde_json::Value> => { let mut body = serde_json::to_value(config) .map_err(|e| ApiError::new("bad_request", format!("Could not encode run config: {e}")))?; if let Some(obj) = body.as_object_mut() { if let Some(arch) = arch { obj.insert("arch".into(), arch.into()); }; if let Some(n) = retries.filter(|_| config.compute.is_some()) { obj.insert("max_preempt_retries".into(), n.into()); } } Ok(body) };
+        fn cache_arch(&self, cache_gen: u64, run_id: Option<String>, model_id: Option<String>, arch: String) => { let mut cache = self.arch_cache.lock().unwrap(); if cache.generation == cache_gen { if let Some(rid) = run_id { cache.runs.insert(rid, arch.clone()); }; if let Some(mid) = model_id { cache.models.insert(mid, arch); } } };
     }
 }
 
@@ -634,61 +534,11 @@ impl Backend for HttpBackend {
         Ok(self.get::<Detail>(&format!("/runs/{}", seg(id)))?.cloud_preemption)
     }
 
-    fn create_run_with_options(
-        &self,
-        config: TrainConfig,
-        arch_override: Option<&str>,
-        retries: Option<u32>,
-    ) -> ApiResult<Run> {
-        if arch_override.is_none() && retries.is_none() {
-            return self.create_run(config);
-        }
-        let cache_gen = self.arch_gen();
-        let run: Run = self.post("/runs", &Self::run_body(&config, arch_override, retries)?)?;
-        if let Some(arch) = arch_override {
-            self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into());
-        }
-        Ok(run)
-    }
-
-    fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {
-        let cache_gen = self.arch_gen();
-        let cmd: CliCommand = self.get(&format!("/runs/{}/cli", seg(id)))?;
-        if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&cmd.argv) {
-            self.cache_arch(cache_gen, Some(id.to_string()), None, arch.as_str().to_string());
-        }
-        Ok(cmd)
-    }
-
-    fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
-        let base = format!("/datasets/{}/images", seg(id));
-        let (total, images) = self.paged(
-            q.offset,
-            q.limit,
-            |offset, limit| {
-                let mut path = format!("{base}?offset={offset}&limit={limit}");
-                if let Some(s) = q.split {
-                    path.push_str(&format!("&split={}", s.as_str()));
-                }
-                if let Some(c) = q.class {
-                    path.push_str(&format!("&class={c}"));
-                }
-                path
-            },
-            |p: ImagePage| (p.total, p.images),
-        )?;
-        Ok(ImagePage { total, images })
-    }
-
-    fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage> {
-        let base = format!("/label/jobs/{}/images", seg(id));
-        let (total, images) = self.paged(
-            offset,
-            limit,
-            |cur, chunk| format!("{base}?offset={cur}&limit={chunk}"),
-            |p: LabelImagePage| (p.total, p.images),
-        )?;
-        Ok(LabelImagePage { total, images })
+    crate::impl_fns! {
+        fn create_run_with_options(&self, config: TrainConfig, arch_override: Option<&str>, retries: Option<u32>,) -> ApiResult<Run> => { if arch_override.is_none() && retries.is_none() { return self.create_run(config); } let cache_gen = self.arch_gen(); let run: Run = self.post("/runs", &Self::run_body(&config, arch_override, retries)?)?; if let Some(arch) = arch_override { self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into()); } Ok(run) };
+        fn run_cli(&self, id: &str) -> ApiResult<CliCommand> => { let cache_gen = self.arch_gen(); let cmd: CliCommand = self.get(&format!("/runs/{}/cli", seg(id)))?; if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&cmd.argv) { self.cache_arch(cache_gen, Some(id.to_string()), None, arch.as_str().to_string()); } Ok(cmd) };
+        fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> => { let base = format!("/datasets/{}/images", seg(id)); let (total, images) = self.paged( q.offset, q.limit, |offset, limit| { let mut path = format!("{base}?offset={offset}&limit={limit}"); if let Some(s) = q.split { path.push_str(&format!("&split={}", s.as_str())); }; if let Some(c) = q.class { path.push_str(&format!("&class={c}")); } path }, |p: ImagePage| (p.total, p.images), )?; Ok(ImagePage { total, images }) };
+        fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage> => { let base = format!("/label/jobs/{}/images", seg(id)); let (total, images) = self.paged( offset, limit, |cur, chunk| format!("{base}?offset={cur}&limit={chunk}"), |p: LabelImagePage| (p.total, p.images), )?; Ok(LabelImagePage { total, images }) };
     }
 
     fn model_weights(&self, id: &str, etag: Option<&str>) -> ApiResult<Option<Weights>> {

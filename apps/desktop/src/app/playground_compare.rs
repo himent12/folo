@@ -110,28 +110,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(crate) fn ensure_play_model_b(&mut self) {
-        let Some(models) = self.store.models.ready() else { return };
-        if self.play_compare.model_b.as_deref().is_some_and(|id| models.iter().any(|m| m.id == id)) {
-            self.play_compare.model_b_gone = None;
-            return;
-        }
-        if let Some(m) = pick_default_model_b(self.play_shown_model(), models) {
-            (self.play_compare.model_b, self.play_compare.model_b_run, self.play_compare.model_b_gone) =
-                (Some(m.id.clone()), m.run_id.clone(), None);
-        }
-    }
-
-    pub fn pick_play_model_b(&mut self, id: String, cx: &mut Cx<'_>) {
-        if self.play_compare.model_b.as_deref() != Some(id.as_str()) {
-            self.play_compare.clear_hover();
-        }
-        self.play_compare.model_b_run = self.store.model(&id).and_then(|m| m.run_id.clone());
-        (self.play_compare.model_b, self.play_compare.model_b_gone) = (Some(id), None);
-        if self.play_compare.enabled {
-            self.run_predict_b(cx);
-        }
-        cx.notify();
+    crate::impl_fns! {
+        pub(crate) fn ensure_play_model_b(&mut self) => { let Some(models) = self.store.models.ready() else { return }; if self.play_compare.model_b.as_deref().is_some_and(|id| models.iter().any(|m| m.id == id)) { self.play_compare.model_b_gone = None; return; }; if let Some(m) = pick_default_model_b(self.play_shown_model(), models) { (self.play_compare.model_b, self.play_compare.model_b_run, self.play_compare.model_b_gone) = (Some(m.id.clone()), m.run_id.clone(), None); } };
+        pub fn pick_play_model_b(&mut self, id: String, cx: &mut Cx<'_>) => { if self.play_compare.model_b.as_deref() != Some(id.as_str()) { self.play_compare.clear_hover(); } self.play_compare.model_b_run = self.store.model(&id).and_then(|m| m.run_id.clone()); (self.play_compare.model_b, self.play_compare.model_b_gone) = (Some(id), None); if self.play_compare.enabled { self.run_predict_b(cx); } cx.notify(); };
     }
 
     /// Swaps Model A and Model B along with their cached predictions and metadata.
@@ -325,23 +306,9 @@ impl FoloApp {
         )
     }
 
-    /// Filters Model B detections by effective per-class confidence and active class filter.
-    pub(crate) fn filter_detections_b<'a>(&self, boxes: &'a [ScoredBox]) -> Vec<&'a ScoredBox> {
-        let (per_b, target) = (
-            self.play_per_class_b(),
-            self.play_effective_class().map(|cid| (cid, self.play_class_name(cid))),
-        );
-        boxes
-            .iter()
-            .filter(|b| {
-                b.score >= effective_conf(self.play_conf, &per_b, b.class)
-                    && match &target {
-                        None => true,
-                        Some((_, Some(name))) => b.name == *name,
-                        Some((cid, None)) => b.class == *cid,
-                    }
-            })
-            .collect()
+    crate::impl_fns! {
+        /// Filters Model B detections by effective per-class confidence and active class filter.
+        pub(crate) fn filter_detections_b['a](&self, boxes: &'a [ScoredBox]) -> Vec<&'a ScoredBox> => { let (per_b, target) = ( self.play_per_class_b(), self.play_effective_class().map(|cid| (cid, self.play_class_name(cid))), ); boxes .iter() .filter(|b| { b.score >= effective_conf(self.play_conf, &per_b, b.class) && match &target { None => true, Some((_, Some(name))) => b.name == *name, Some((cid, None)) => b.class == *cid, } }) .collect() };
     }
 
     /// Shared save-path prompt + background writer + success/failure toast for file exports.
@@ -404,18 +371,8 @@ impl FoloApp {
         }
     }
 
-    pub fn export_play_json(&mut self, cx: &mut Cx<'_>) {
-        let Some(built) = self.build_play_export_json() else {
-            return self.toast_detail(
-                Tone::Neutral,
-                "Nothing to export yet",
-                "Wait for the current prediction to finish first.",
-                cx,
-            );
-        };
-        let title =
-            if self.play_compare.enabled { "Exported A/B compare JSON" } else { "Exported detections JSON" };
-        self.save_text_export(built, title, "JSON export failed", cx);
+    crate::impl_fns! {
+        pub fn export_play_json(&mut self, cx: &mut Cx<'_>) => { let Some(built) = self.build_play_export_json() else { return self.toast_detail( Tone::Neutral, "Nothing to export yet", "Wait for the current prediction to finish first.", cx, ); }; let title = if self.play_compare.enabled { "Exported A/B compare JSON" } else { "Exported detections JSON" }; self.save_text_export(built, title, "JSON export failed", cx); };
     }
 
     pub fn export_play_png(&mut self, cx: &mut Cx<'_>) {

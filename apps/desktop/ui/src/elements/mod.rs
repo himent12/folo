@@ -44,18 +44,9 @@ macro_rules! impl_interactive_element {
 }
 pub(crate) use impl_interactive_element;
 
-/// GPUI's `Style::paint`: the shadows and background, then `children`, then the border on top.
-pub(crate) fn paint_style(
-    style: &Style,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-    children: impl FnOnce(&mut Window, &mut App),
-) {
-    let paint = window.style_paint();
-    style.paint_before_children(bounds, &paint, &mut window.next_frame.scene);
-    children(window, cx);
-    style.paint_after_children(bounds, &paint, &mut window.next_frame.scene);
+crate::impl_fns! {
+    /// GPUI's `Style::paint`: the shadows and background, then `children`, then the border on top.
+    pub(crate) fn paint_style(style: &Style, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App, children: impl FnOnce(&mut Window, &mut App),) => { let paint = window.style_paint(); style.paint_before_children(bounds, &paint, &mut window.next_frame.scene); children(window, cx); style.paint_after_children(bounds, &paint, &mut window.next_frame.scene); };
 }
 
 /// Union bounding-box size of `child_layout_ids`, optionally recording each child's bounds into `out`.

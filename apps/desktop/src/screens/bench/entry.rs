@@ -375,17 +375,7 @@ impl FoloApp {
     }
 }
 
-/// Tooltip label for one IoU localization histogram bin spanning `0.50..=1.00`.
-pub(crate) fn iou_bin_tooltip(index: usize, bins: usize, count: u64, total_matches: u64) -> String {
-    let bins = bins.max(1);
-    let (lo, hi) = (0.5 + 0.5 * (index as f32 / bins as f32), 0.5 + 0.5 * ((index + 1) as f32 / bins as f32));
-    if total_matches > 0 {
-        format!(
-            "IoU {lo:.2}–{hi:.2} · {} ({:.0}%)",
-            counted(count, "match", "matches"),
-            (count as f64 / total_matches as f64) * 100.
-        )
-    } else {
-        format!("IoU {lo:.2}–{hi:.2} · 0 matches")
-    }
+crate::impl_fns! {
+    /// Tooltip label for one IoU localization histogram bin spanning `0.50..=1.00`.
+    pub(crate) fn iou_bin_tooltip(index: usize, bins: usize, count: u64, total_matches: u64) -> String => { let bins = bins.max(1); let (lo, hi) = (0.5 + 0.5 * (index as f32 / bins as f32), 0.5 + 0.5 * ((index + 1) as f32 / bins as f32)); if total_matches > 0 { format!( "IoU {lo:.2}–{hi:.2} · {} ({:.0}%)", counted(count, "match", "matches"), (count as f64 / total_matches as f64) * 100. ) } else { format!("IoU {lo:.2}–{hi:.2} · 0 matches") } };
 }

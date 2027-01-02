@@ -48,21 +48,8 @@ impl FoloApp {
         pub fn bench_non_teachers(&self, b: &Bench) -> Vec<Model> => self.store.detectors().filter(|m| !model_teaches(&m.classes, &b.classes)).cloned().collect();
         /// The detectors that know none of the classes of `b`, for the menu to show with the reason.
         pub fn bench_unfit(&self, b: &Bench) -> Vec<Contender> => self.store.detectors().filter(|m| !model_fits(&m.classes, &b.classes)).map(|m| Contender::Model(m.id.clone())).collect();
-    }
-
-    /// Loads the server's coding agents and labeling jobs, once each.
-    pub fn ensure_agents(&mut self, cx: &mut Cx<'_>) {
-        if !self.agents_on() {
-            return;
-        }
-        if self.bench.agents.needs_fetch() {
-            self.bench.agents = Load::Loading;
-            self.fetch(cx, |api| api.label_agents(), |this, r, _| this.bench.agents = r.into());
-        }
-        if self.bench.jobs.needs_fetch() {
-            self.bench.jobs = Load::Loading;
-            self.fetch(cx, |api| api.label_jobs(), |this, r, _| this.bench.jobs = r.into());
-        }
+        /// Loads the server's coding agents and labeling jobs, once each.
+        pub fn ensure_agents(&mut self, cx: &mut Cx<'_>) => { if !self.agents_on() { return; }; if self.bench.agents.needs_fetch() { self.bench.agents = Load::Loading; self.fetch(cx, |api| api.label_agents(), |this, r, _| this.bench.agents = r.into()); }; if self.bench.jobs.needs_fetch() { self.bench.jobs = Load::Loading; self.fetch(cx, |api| api.label_jobs(), |this, r, _| this.bench.jobs = r.into()); } };
     }
 
     /// Runs the picked contestant on a benchmark.
@@ -121,22 +108,8 @@ impl FoloApp {
             .collect()
     }
 
-    fn apply_bench_item<T>(
-        &mut self,
-        id: &str,
-        since: u64,
-        item: T,
-        map: fn(&mut super::BenchState) -> &mut std::collections::HashMap<String, Load<Vec<T>>>,
-        bench: &str,
-        upsert: fn(&mut Vec<T>, T),
-    ) {
-        if self.bench.touched.get(id).is_some_and(|&s| s > since) {
-            return;
-        }
-        self.touch(id);
-        if let Some(list) = map(&mut self.bench).get_mut(bench).and_then(|l| l.ready_mut()) {
-            upsert(list, item);
-        }
+    crate::impl_fns! {
+        fn apply_bench_item[T](&mut self, id: &str, since: u64, item: T, map: fn(&mut super::BenchState) -> &mut std::collections::HashMap<String, Load<Vec<T>>>, bench: &str, upsert: fn(&mut Vec<T>, T),) => { if self.bench.touched.get(id).is_some_and(|&s| s > since) { return; } self.touch(id); if let Some(list) = map(&mut self.bench).get_mut(bench).and_then(|l| l.ready_mut()) { upsert(list, item); } };
     }
 
     fn stop_bench_item<T: Send + 'static>(

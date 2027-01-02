@@ -342,15 +342,7 @@ impl MockWorlds {
         pub(super) fn models(&self, empty: bool) -> ApiResult<WorldModelList> => Ok(WorldModelList { models: if empty { Vec::new() } else { self.inner.lock().unwrap().models.iter().map(|m| m.model.clone()).collect() } });
         #[allow(dead_code)]
         pub(super) fn model(&self, id: &str) -> ApiResult<WorldModel> => Ok(self.inner.lock().unwrap().model(id)?.model.clone());
-    }
-
-    fn load_episode(&self, id: &str, episode_id: &str) -> ApiResult<(MockWorldDataset, u64, EpisodeRollout)> {
-        let ds = self.find_dataset(id)?;
-        let idx = ds
-            .parse_episode_idx(episode_id)
-            .ok_or_else(|| err("episode_not_found", format!("No episode '{episode_id}'")))?;
-        let rollout = ds.rollout_episode(idx)?;
-        Ok((ds, idx, rollout))
+        fn load_episode(&self, id: &str, episode_id: &str) -> ApiResult<(MockWorldDataset, u64, EpisodeRollout)> => { let ds = self.find_dataset(id)?; let idx = ds .parse_episode_idx(episode_id) .ok_or_else(|| err("episode_not_found", format!("No episode '{episode_id}'")))?; let rollout = ds.rollout_episode(idx)?; Ok((ds, idx, rollout)) };
     }
 
     pub(super) fn create_synthetic_dataset(
@@ -384,12 +376,8 @@ impl MockWorlds {
         Ok(out)
     }
 
-    pub(super) fn delete_dataset(&self, id: &str) -> ApiResult<()> {
-        let mut g = self.inner.lock().unwrap();
-        let before = g.datasets.len();
-        g.datasets.retain(|d| d.meta.id != id);
-        ensure!(g.datasets.len() != before, err("dataset_not_found", format!("No world dataset '{id}'")));
-        Ok(())
+    crate::impl_fns! {
+        pub(super) fn delete_dataset(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let before = g.datasets.len(); g.datasets.retain(|d| d.meta.id != id); ensure!(g.datasets.len() != before, err("dataset_not_found", format!("No world dataset '{id}'"))); Ok(()) };
     }
 
     pub(super) fn episodes(
@@ -444,12 +432,8 @@ impl MockWorlds {
         })
     }
 
-    pub(super) fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> {
-        let (_, _, (frames, _, _, _)) = self.load_episode(id, episode_id)?;
-        let img = frames
-            .get(frame as usize)
-            .ok_or_else(|| err("image_not_found", format!("Frame {frame} out of range")))?;
-        Ok(ImageData::Encoded(encode_png(img)?))
+    crate::impl_fns! {
+        pub(super) fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> => { let (_, _, (frames, _, _, _)) = self.load_episode(id, episode_id)?; let img = frames .get(frame as usize) .ok_or_else(|| err("image_not_found", format!("Frame {frame} out of range")))?; Ok(ImageData::Encoded(encode_png(img)?)) };
     }
 
     pub(super) fn create_run(
@@ -542,19 +526,8 @@ impl MockWorlds {
         Ok(entry.run.clone())
     }
 
-    pub(super) fn delete_run(&self, id: &str) -> ApiResult<()> {
-        let mut g = self.inner.lock().unwrap();
-        let pos = g
-            .runs
-            .iter()
-            .position(|r| r.run.id == id)
-            .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))?;
-        ensure!(
-            !g.runs[pos].run.status.is_active(),
-            err("run_active", format!("World run '{id}' is still active"))
-        );
-        g.runs.remove(pos);
-        Ok(())
+    crate::impl_fns! {
+        pub(super) fn delete_run(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let pos = g .runs .iter() .position(|r| r.run.id == id) .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))?; ensure!( !g.runs[pos].run.status.is_active(), err("run_active", format!("World run '{id}' is still active")) ); g.runs.remove(pos); Ok(()) };
     }
 
     pub(super) fn eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport> {
@@ -586,18 +559,7 @@ impl MockWorlds {
         Ok(report)
     }
 
-    pub(super) fn export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult> {
-        let g = self.inner.lock().unwrap();
-        let m = &g.model(id)?.model;
-        let (ext, bytes) = match req.format {
-            WorldExportFormat::FoloF16 => ("f16.folo", m.bytes / 2),
-            WorldExportFormat::FoloF32 => ("f32.folo", m.bytes),
-            WorldExportFormat::Onnx => ("onnx", m.bytes + 96_000),
-        };
-        Ok(WorldExportResult {
-            path: format!("D:/folo/world-models/{}.{ext}", m.name),
-            bytes,
-            format: req.format,
-        })
+    crate::impl_fns! {
+        pub(super) fn export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult> => { let g = self.inner.lock().unwrap(); let m = &g.model(id)?.model; let (ext, bytes) = match req.format { WorldExportFormat::FoloF16 => ("f16.folo", m.bytes / 2), WorldExportFormat::FoloF32 => ("f32.folo", m.bytes), WorldExportFormat::Onnx => ("onnx", m.bytes + 96_000), }; Ok(WorldExportResult { path: format!("D:/folo/world-models/{}.{ext}", m.name), bytes, format: req.format, }) };
     }
 }

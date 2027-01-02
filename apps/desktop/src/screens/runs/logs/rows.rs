@@ -108,24 +108,12 @@ fn build_log_row(t: &Theme, row: &FormattedLog, fixed_h: Option<Pixels>) -> AnyE
         .any()
 }
 
-/// Recover the unrounded logical height of a measured log row from `layout_as_root`'s
-/// physical-pixel-rounded height so fractional DPI scales (e.g. 1.25x, 1.5x) do not
-/// accumulate per-row rounding drift across hundreds of lines.
-fn unround_log_row_height(measured: f32, scale: f32) -> f32 {
-    let pad = 2.0 * LOG_PAD_Y;
-    let lines = ((measured - pad) / LOG_LINE_H).round().max(1.0);
-    let exact = pad + lines * LOG_LINE_H;
-    if (measured - exact).abs() <= 0.55 / scale.max(0.5) { exact } else { measured }
-}
-
-fn visible_log_range(offsets: &[f32], y0: f32, y1: f32) -> (usize, usize) {
-    let n = offsets.len().saturating_sub(1);
-    if n == 0 || y1 <= y0 {
-        return (0, 0);
-    }
-    let first = offsets[1..].partition_point(|&bottom| bottom <= y0);
-    let last = offsets[..n].partition_point(|&top| top < y1);
-    if first < last { (first, last) } else { (0, 0) }
+crate::impl_fns! {
+    /// Recover the unrounded logical height of a measured log row from `layout_as_root`'s
+    /// physical-pixel-rounded height so fractional DPI scales (e.g. 1.25x, 1.5x) do not
+    /// accumulate per-row rounding drift across hundreds of lines.
+    fn unround_log_row_height(measured: f32, scale: f32) -> f32 => { let pad = 2.0 * LOG_PAD_Y; let lines = ((measured - pad) / LOG_LINE_H).round().max(1.0); let exact = pad + lines * LOG_LINE_H; if (measured - exact).abs() <= 0.55 / scale.max(0.5) { exact } else { measured } };
+    fn visible_log_range(offsets: &[f32], y0: f32, y1: f32) -> (usize, usize) => { let n = offsets.len().saturating_sub(1); if n == 0 || y1 <= y0 { return (0, 0); } let first = offsets[1..].partition_point(|&bottom| bottom <= y0); let last = offsets[..n].partition_point(|&top| top < y1); if first < last { (first, last) } else { (0, 0) } };
 }
 
 fn ensure_log_offsets(
@@ -226,12 +214,9 @@ impl Element for VirtualLogRows {
     type RequestLayoutState = ();
     type PrepaintState = Vec<AnyElement>;
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
+    crate::impl_fns! {
+        fn id(&self) -> Option<ElementId> => None;
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> => None;
     }
 
     fn request_layout(
@@ -314,19 +299,8 @@ impl Element for VirtualLogRows {
         rows
     }
 
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        for row in prepaint.iter_mut() {
-            row.paint(window, cx);
-        }
+    crate::impl_fns! {
+        fn paint(&mut self, _id: Option<&GlobalElementId>, _inspector_id: Option<&InspectorElementId>, _bounds: Bounds<Pixels>, _request_layout: &mut Self::RequestLayoutState, prepaint: &mut Self::PrepaintState, window: &mut Window, cx: &mut App,) => for row in prepaint.iter_mut() { row.paint(window, cx); };
     }
 }
 

@@ -76,16 +76,7 @@ crate::impl_fns! {
     pub fn ordered_filtered_samples(samples: &[Sample], min_conf: f32, filter: SampleErrorFilter, sort: SampleSort) -> Vec<Sample> => filter_and_sort_samples(samples.iter().enumerate().map(|(i, s)| (i, s, analyze_sample(s, min_conf))).collect(), filter, sort).into_iter().map(|(_, s, _)| s.clone()).collect();
     /// Saved sample epochs in dropdown order, excluding the live "Latest" slot.
     pub(crate) fn sample_epochs(latest: u32) -> Vec<u32> => (1..latest).rev().filter(|&e| e == 1 || e % 5 == 0).collect();
-}
-
-pub fn count_sample_filters(analyzed: &[(usize, &Sample, SampleErrorStats)]) -> SampleFilterCounts {
-    let mut c = SampleFilterCounts { all: analyzed.len(), ..Default::default() };
-    for (_, _, st) in analyzed {
-        c.fp += usize::from(st.fp > 0);
-        c.fn_count += usize::from(st.fn_count > 0);
-        c.tp += usize::from(st.tp > 0);
-    }
-    c
+    pub fn count_sample_filters(analyzed: &[(usize, &Sample, SampleErrorStats)]) -> SampleFilterCounts => { let mut c = SampleFilterCounts { all: analyzed.len(), ..Default::default() }; for (_, _, st) in analyzed { c.fp += usize::from(st.fp > 0); c.fn_count += usize::from(st.fn_count > 0); c.tp += usize::from(st.tp > 0); } c };
 }
 
 pub fn filter_and_sort_samples(

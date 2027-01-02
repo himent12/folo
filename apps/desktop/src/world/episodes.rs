@@ -26,24 +26,9 @@ pub(crate) struct Inspector {
 }
 
 impl Inspector {
-    /// Fold the recorded rewards once when detail arrives, even if the list lacks a total.
-    pub(crate) fn set_detail(&mut self, detail: Load<WorldEpisodeDetail>) {
-        if let Some(ep) = detail.ready()
-            && let Some(summary) = self.page.ready_mut().and_then(|p| p.episodes.get_mut(self.selected))
-            && ep.id == summary.id
-        {
-            summary.frames = ep.frames;
-            if let Some(rewards) = &ep.rewards
-                && rewards.len() + 1 == ep.frames as usize
-            {
-                let total = rewards.iter().map(|&r| f64::from(r)).sum::<f64>() as f32;
-                summary.total_reward = total.is_finite().then_some(total);
-            }
-        }
-        self.detail = detail;
-    }
-
     crate::impl_fns! {
+        /// Fold the recorded rewards once when detail arrives, even if the list lacks a total.
+        pub(crate) fn set_detail(&mut self, detail: Load<WorldEpisodeDetail>) => { if let Some(ep) = detail.ready() && let Some(summary) = self.page.ready_mut().and_then(|p| p.episodes.get_mut(self.selected)) && ep.id == summary.id { summary.frames = ep.frames; if let Some(rewards) = &ep.rewards && rewards.len() + 1 == ep.frames as usize { let total = rewards.iter().map(|&r| f64::from(r)).sum::<f64>() as f32; summary.total_reward = total.is_finite().then_some(total); } } self.detail = detail; };
         pub fn last(&self) -> u32 => self.detail.ready().map_or(0, |ep| ep.frames.saturating_sub(1));
         fn release(&mut self, cx: &mut Context<FoloApp>) => if let Load::Ready(img) = std::mem::take(&mut self.frame) { cx.drop_image(img, None); };
         fn reset(&mut self, cx: &mut Context<FoloApp>) => { self.release(cx); *self = Self { sequence: self.sequence + 1, ..Self::default() }; };

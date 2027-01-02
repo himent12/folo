@@ -37,22 +37,10 @@ use crate::{
 pub struct Application(Rc<AppCell>, Option<shot::HeadlessRun>);
 
 impl Application {
-    /// An app on the default platform: Win32 on Windows; winit elsewhere (or `FOLO_UI_PLATFORM=winit`).
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        trace::mark_start();
-        let args: Vec<String> = std::env::args().collect();
-        match shot::HeadlessRun::from_args(&args) {
-            Ok(Some((app, run))) => return Application(app, Some(run)),
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("folo-ui: {error:#}");
-                std::process::exit(2)
-            }
-        }
-        native_text_system()
-            .and_then(native_application)
-            .unwrap_or_else(|error| panic!("cannot start the platform: {error:#}"))
+    crate::impl_fns! {
+        /// An app on the default platform: Win32 on Windows; winit elsewhere (or `FOLO_UI_PLATFORM=winit`).
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self => { trace::mark_start(); let args: Vec<String> = std::env::args().collect(); match shot::HeadlessRun::from_args(&args) { Ok(Some((app, run))) => return Application(app, Some(run)), Ok(None) => {} Err(error) => { eprintln!("folo-ui: {error:#}"); std::process::exit(2) } } native_text_system() .and_then(native_application) .unwrap_or_else(|error| panic!("cannot start the platform: {error:#}")) };
     }
 
     #[cfg(windows)]
@@ -75,17 +63,8 @@ impl Application {
         pub fn headless(options: crate::HeadlessOptions) -> Self => Application(App::new_app(Rc::new(crate::platform::headless::HeadlessPlatform::from_options(options)), Arc::new(())), None);
         /// Where `svg()` and other assets load from.
         pub fn with_assets(self, asset_source: impl AssetSource) -> Self => { self.0.borrow_mut().asset_source = Arc::new(asset_source); self };
-    }
-
-    /// Runs the platform's loop; `on_finish_launching` runs once it is up. Returns when the app quits.
-    pub fn run<F: 'static + FnOnce(&mut App)>(self, on_finish_launching: F) {
-        let this = self.0.clone();
-        if let Some(run) = self.1 {
-            run.execute(this, on_finish_launching);
-            return;
-        }
-        let platform = self.0.borrow().platform.clone();
-        platform.run(Box::new(move || this.update(on_finish_launching)));
+        /// Runs the platform's loop; `on_finish_launching` runs once it is up. Returns when the app quits.
+        pub fn run[F: 'static + FnOnce(&mut App)](self, on_finish_launching: F) => { let this = self.0.clone(); if let Some(run) = self.1 { run.execute(this, on_finish_launching); return; } let platform = self.0.borrow().platform.clone(); platform.run(Box::new(move || this.update(on_finish_launching))); };
     }
 }
 
@@ -215,19 +194,8 @@ impl App {
         })
     }
 
-    pub(crate) fn update<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.pending_updates += 1;
-        let result = f(self);
-        if !self.flushing_effects && self.pending_updates == 1 {
-            self.flushing_effects = true;
-            self.flush_effects();
-            self.flushing_effects = false;
-        }
-        self.pending_updates -= 1;
-        result
-    }
-
     crate::impl_fns! {
+        pub(crate) fn update[R](&mut self, f: impl FnOnce(&mut Self) -> R) -> R => { self.pending_updates += 1; let result = f(self); if !self.flushing_effects && self.pending_updates == 1 { self.flushing_effects = true; self.flush_effects(); self.flushing_effects = false; } self.pending_updates -= 1; result };
         /// The background executor.
         pub fn background_executor(&self) -> &BackgroundExecutor => &self.background_executor;
         /// The UI-thread executor.
@@ -275,35 +243,15 @@ impl App {
         self.foreground_executor.spawn(async move { f(&mut cx).await })
     }
 
-    /// Registers `on_closed` to run when a window has closed.
-    pub fn on_window_closed(&self, on_closed: impl FnMut(&mut App) + 'static) -> Subscription {
-        let (subscription, activate) = self.window_closed_observers.insert((), Box::new(on_closed));
-        activate();
-        subscription
-    }
-
-    /// The global of type `G`, mutably (observers are notified). Panics when there is none.
-    #[track_caller]
-    pub fn global_mut<G: Global>(&mut self) -> &mut G {
-        self.push_effect(Effect::NotifyGlobalObservers { global_type: TypeId::of::<G>() });
-        self.globals_by_type
-            .get_mut(&TypeId::of::<G>())
-            .and_then(|g| g.downcast_mut::<G>())
-            .expect("no global of this type has been set")
-    }
-
-    /// Updates the global of type `G` (leased out for the call, so `f` gets the app too).
-    #[track_caller]
-    pub fn update_global<G: Global, R>(&mut self, f: impl FnOnce(&mut G, &mut App) -> R) -> R {
-        self.update(|cx| {
-            let type_id = TypeId::of::<G>();
-            let mut global =
-                cx.globals_by_type.remove(&type_id).expect("no global of this type has been set");
-            let result = f(global.downcast_mut::<G>().expect("global type"), cx);
-            cx.globals_by_type.insert(type_id, global);
-            cx.push_effect(Effect::NotifyGlobalObservers { global_type: type_id });
-            result
-        })
+    crate::impl_fns! {
+        /// Registers `on_closed` to run when a window has closed.
+        pub fn on_window_closed(&self, on_closed: impl FnMut(&mut App) + 'static) -> Subscription => { let (subscription, activate) = self.window_closed_observers.insert((), Box::new(on_closed)); activate(); subscription };
+        /// The global of type `G`, mutably (observers are notified). Panics when there is none.
+        #[track_caller]
+        pub fn global_mut[G: Global](&mut self) -> &mut G => { self.push_effect(Effect::NotifyGlobalObservers { global_type: TypeId::of::<G>() }); self.globals_by_type .get_mut(&TypeId::of::<G>()) .and_then(|g| g.downcast_mut::<G>()) .expect("no global of this type has been set") };
+        /// Updates the global of type `G` (leased out for the call, so `f` gets the app too).
+        #[track_caller]
+        pub fn update_global[G: Global, R](&mut self, f: impl FnOnce(&mut G, &mut App) -> R) -> R => self.update(|cx| { let type_id = TypeId::of::<G>(); let mut global = cx.globals_by_type.remove(&type_id).expect("no global of this type has been set"); let result = f(global.downcast_mut::<G>().expect("global type"), cx); cx.globals_by_type.insert(type_id, global); cx.push_effect(Effect::NotifyGlobalObservers { global_type: type_id }); result });
     }
 
     // --- Windows ---
@@ -359,15 +307,8 @@ impl App {
         })
     }
 
-    fn finish_close_window(&mut self, id: WindowId, leased: Option<Box<Window>>) {
-        let removed = self.windows.remove(&id);
-        self.window_order.retain(|w| *w != id);
-        drop(leased);
-        drop(removed);
-        self.window_closed_observers.clone().retain(&(), |cb| {
-            cb(self);
-            true
-        });
+    crate::impl_fns! {
+        fn finish_close_window(&mut self, id: WindowId, leased: Option<Box<Window>>) => { let removed = self.windows.remove(&id); self.window_order.retain(|w| *w != id); drop(leased); drop(removed); self.window_closed_observers.clone().retain(&(), |cb| { cb(self); true }); };
     }
 
     // --- Platform forwarding & quit ---
@@ -385,13 +326,9 @@ impl App {
         "Brings the app to the front." pub fn activate(&self, ignoring_other_apps: bool) -> ();
     }
 
-    /// Quits: runs the quit observers (waiting briefly for their futures), then stops the platform loop.
-    pub fn quit(&mut self) {
-        if self.quitting {
-            return;
-        }
-        self.quitting = true;
-        self.update(|cx| cx.defer(App::shutdown));
+    crate::impl_fns! {
+        /// Quits: runs the quit observers (waiting briefly for their futures), then stops the platform loop.
+        pub fn quit(&mut self) => { if self.quitting { return; } self.quitting = true; self.update(|cx| cx.defer(App::shutdown)); };
     }
 
     fn shutdown(&mut self) {
@@ -413,18 +350,9 @@ impl App {
 }
 
 impl crate::Bounds<crate::Pixels> {
-    /// Bounds of `size` centred on display `display_id` (or the primary display), as GPUI's.
-    pub fn centered(
-        display_id: Option<crate::DisplayId>,
-        size: crate::Size<crate::Pixels>,
-        cx: &App,
-    ) -> Self {
-        let display = display_id
-            .and_then(|id| cx.displays().into_iter().find(|d| d.id() == id))
-            .or_else(|| cx.primary_display());
-        display.map_or(crate::Bounds { origin: crate::Point::default(), size }, |d| {
-            crate::Bounds::centered_at(d.bounds().center(), size)
-        })
+    crate::impl_fns! {
+        /// Bounds of `size` centred on display `display_id` (or the primary display), as GPUI's.
+        pub fn centered(display_id: Option<crate::DisplayId>, size: crate::Size<crate::Pixels>, cx: &App,) -> Self => { let display = display_id .and_then(|id| cx.displays().into_iter().find(|d| d.id() == id)) .or_else(|| cx.primary_display()); display.map_or(crate::Bounds { origin: crate::Point::default(), size }, |d| { crate::Bounds::centered_at(d.bounds().center(), size) }) };
     }
 }
 

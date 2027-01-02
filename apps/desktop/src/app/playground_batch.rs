@@ -330,20 +330,9 @@ impl FoloApp {
         }
     }
 
-    /// Selects item `idx` in the batch filmstrip and stages it on Playground.
-    pub fn select_play_batch_item(&mut self, idx: usize, cx: &mut Cx<'_>) {
-        if idx >= self.play_batch.items.len() {
-            return;
-        }
-        let already_staged = self.play_image.as_ref().and_then(|i| i.batch_ref)
-            == Some((self.play_batch.batch_id, idx))
-            && !matches!(self.play_batch.items[idx].status, BatchItemStatus::Failed(_));
-        if self.play_batch.active == idx && already_staged {
-            return;
-        }
-        self.play_batch.active = idx;
-        self.load_active_batch_item(cx);
-        cx.notify();
+    crate::impl_fns! {
+        /// Selects item `idx` in the batch filmstrip and stages it on Playground.
+        pub fn select_play_batch_item(&mut self, idx: usize, cx: &mut Cx<'_>) => { if idx >= self.play_batch.items.len() { return; } let already_staged = self.play_image.as_ref().and_then(|i| i.batch_ref) == Some((self.play_batch.batch_id, idx)) && !matches!(self.play_batch.items[idx].status, BatchItemStatus::Failed(_)); if self.play_batch.active == idx && already_staged { return; } self.play_batch.active = idx; self.load_active_batch_item(cx); cx.notify(); };
     }
 
     /// Keeps the staged batch item inside the active QA filter; returns `true` if switched.

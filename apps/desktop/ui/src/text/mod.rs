@@ -24,21 +24,9 @@ pub(crate) mod fx_hash {
     }
 
     impl Hasher for FxHasher {
-        #[inline]
-        fn write(&mut self, mut bytes: &[u8]) {
-            while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
-                self.add(u64::from_le_bytes(*chunk));
-                bytes = rest;
-            }
-            if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
-                self.add(u32::from_le_bytes(*chunk) as u64);
-                bytes = rest;
-            }
-            for &byte in bytes {
-                self.add(byte as u64);
-            }
-        }
         crate::impl_fns! {
+            #[inline]
+            fn write(&mut self, mut bytes: &[u8]) => { while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() { self.add(u64::from_le_bytes(*chunk)); bytes = rest; }; if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() { self.add(u32::from_le_bytes(*chunk) as u64); bytes = rest; } for &byte in bytes { self.add(byte as u64); } };
             #[inline] fn write_u8(&mut self, i: u8) => self.add(i as u64);
             #[inline] fn write_u32(&mut self, i: u32) => self.add(i as u64);
             #[inline] fn write_u64(&mut self, i: u64) => self.add(i);
