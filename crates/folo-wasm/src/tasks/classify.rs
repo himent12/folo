@@ -5,13 +5,13 @@ use std::mem::take;
 use folo_core::Tensor;
 use folo_data::Letterbox;
 use folo_nn::io::{FoloFile, Purpose};
+use folo_vision::TileRect;
 use folo_vision::classify::FoloClassifier;
-use folo_vision::{TileRect, Timing};
 use serde::{Deserialize, Serialize};
 
 use super::TaskInfo;
-use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime};
-use crate::detector::{Backend, Instant, LoadOptions, err, ms, network_input};
+use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, task_net_io, task_result, task_wrapper};
+use crate::detector::{Backend, Instant, LoadOptions, err, network_input};
 use crate::simd::{RgbaScratch, crop_rgba_tile};
 
 /// Default of [`ClassifyOptions::top_k`].
@@ -54,18 +54,18 @@ pub struct ClassifyResult {
     pub backend: Backend,
 }
 
-/// A loaded classification model.
-pub struct Classifier(TaskRuntime<FoloClassifier>);
+task_wrapper!(
+    /// A loaded classification model.
+    pub struct Classifier(FoloClassifier),
+    load: "Reads a `.folo` file with a classification model and places it on the chosen backend. The precision is `f32` or `f16`.",
+    info: "Backend, model and class details."
+);
 
 impl TaskNet for FoloClassifier {
     const TASK: &'static str = "classify";
     type Output = Tensor;
 
-    fn read(file: &FoloFile) -> folo_vision::Result<Self> {
-        let mut model = Self::from_file(file, Purpose::Inference)?;
-        model.fuse()?;
-        Ok(model)
-    }
+    task_net_io!(always_fuse, Tensor);
 
     fn describe(&self) -> NetInfo {
         NetInfo {
@@ -96,27 +96,12 @@ impl TaskNet for FoloClassifier {
         input
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<Tensor> {
-        Ok(self.forward(input)?)
-    }
-
     fn tensors(logits: &mut Tensor) -> Vec<&mut Tensor> {
         vec![logits]
     }
 }
 
 impl Classifier {
-    /// Reads a `.folo` file with a classification model and places it on the chosen backend. The precision is `f32` or
-    /// `f16`.
-    pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
-        TaskRuntime::load(bytes, opts).await.map(Self)
-    }
-
-    /// Backend, model and class details.
-    pub fn info(&self) -> &TaskInfo {
-        &self.0.info
-    }
-
     /// Classifies the central square of an RGBA image (`width * height * 4` bytes, alpha ignored).
     pub async fn predict(
         &self,
@@ -135,14 +120,7 @@ impl Classifier {
         let probs = logits.softmax(1).and_then(|p| p.to_vec::<f32>()).map_err(err)?;
         let info = self.info();
         let top = best_classes(&probs, &info.classes, top_k)?;
-        Ok(ClassifyResult {
-            model_id: info.model_id.clone(),
-            image: folo_api::ImageSize { width, height },
-            top,
-            timing: Timing::new(preprocess_ms, inference_ms, ms(start)).to_api(),
-            device: info.device.clone(),
-            backend: info.backend,
-        })
+        Ok(task_result!(ClassifyResult, info, (width, height), (preprocess_ms, inference_ms, start); top))
     }
 }
 

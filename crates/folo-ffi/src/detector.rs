@@ -48,6 +48,16 @@ impl DetectorInner {
             let _ = self.predictor.set_config(cfg);
         }
     }
+
+    fn resolve_predict(
+        &self,
+        opts: &PredictOptions,
+    ) -> FfiResult<(ResolvedInference, Option<std::collections::BTreeMap<u32, f32>>)> {
+        let (resolved, per_class_conf) = opts.resolve(&self.checkpoint_profile(), self.default_imgsz)?;
+        let resolved =
+            resolved.with_model_tables(self.predictor.detector()).map_err(FfiError::from_vision)?;
+        Ok((resolved, per_class_conf))
+    }
 }
 
 /// RAII guard restoring the detector's load-time `default_head` on every exit path (normal, error, or panic).
@@ -153,8 +163,7 @@ fn with_predictor<T>(
     run: impl FnOnce(&Predictor, &ResolvedInference) -> FfiResult<T>,
 ) -> FfiResult<T> {
     let mut guard = lock_unpoisoned(&handle.inner);
-    let (resolved, per_class_conf) = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
-    let resolved = resolved.with_model_tables(guard.predictor.detector()).map_err(FfiError::from_vision)?;
+    let (resolved, per_class_conf) = guard.resolve_predict(opts)?;
     let restore = HeadRestoreGuard { inner: &mut guard };
     let predictor = &mut restore.inner.predictor;
     // Empty batches still validate options, but must not reconfigure the predictor.
@@ -195,10 +204,7 @@ pub(crate) fn predict_view(
 }
 
 fn validate_predict_opts(handle: &DetectorHandle, opts: &PredictOptions) -> FfiResult<()> {
-    let guard = lock_unpoisoned(&handle.inner);
-    let (resolved, _) = opts.resolve(&guard.checkpoint_profile(), guard.default_imgsz)?;
-    let _ = resolved.with_model_tables(guard.predictor.detector()).map_err(FfiError::from_vision)?;
-    Ok(())
+    lock_unpoisoned(&handle.inner).resolve_predict(opts).map(|_| ())
 }
 
 /// Decodes an image file on disk and predicts it.
@@ -949,26 +955,11 @@ fn embedded_tables_predict_and_profile_agree_and_validate_conflicts_up_front() {
         serde_json::from_str(&profile_detector_handle(&handle, Some(&img), &prof_opts).unwrap()).unwrap();
     let pred_eff: EffectiveInference = serde_json::from_value(pred_json["effective"].clone()).unwrap();
     let prof_bal = &prof_json.presets[1].effective;
-    assert_eq!(
-        (
-            pred_eff.score.as_str(),
-            pred_eff.fusion.as_str(),
-            pred_eff.iou,
-            pred_eff.iou_alpha,
-            pred_eff.refine_edges,
-        ),
-        (
-            prof_bal.score.as_str(),
-            prof_bal.fusion.as_str(),
-            prof_bal.iou,
-            prof_bal.iou_alpha,
-            prof_bal.refine_edges,
-        )
-    );
-    assert_eq!(
-        (pred_eff.score.as_str(), pred_eff.fusion.as_str(), pred_eff.iou_alpha, pred_eff.refine_edges),
-        ("dfl-rank", "sebf", 0.0, true)
-    );
+    fn key(e: &EffectiveInference) -> (&str, &str, f32, f32, bool) {
+        (e.score.as_str(), e.fusion.as_str(), e.iou, e.iou_alpha, e.refine_edges)
+    }
+    assert_eq!(key(&pred_eff), key(prof_bal));
+    assert_eq!(key(&pred_eff), ("dfl-rank", "sebf", pred_eff.iou, 0.0, true));
 
     // Explicit conflicting `iou_alpha > 0` fails up front during `validate_predict_opts`.
     let bad_opts = PredictOptions::parse(Some(r#"{"iou_alpha":0.5}"#)).unwrap();

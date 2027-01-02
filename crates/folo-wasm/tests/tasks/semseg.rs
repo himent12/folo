@@ -37,16 +37,7 @@ fn street_v1() -> ModelConfig {
 cached_bytes!(pub(crate) semseg_v1, semseg_file(&street_v1(), 21));
 cached_bytes!(semseg_v2, semseg_file(&ModelConfig::new_v2("n", STREET.len()).unwrap(), 22));
 
-pub(crate) fn semsegmenter(bytes: Vec<u8>, backend: BackendChoice) -> SemSegmenter {
-    block_on(SemSegmenter::load(bytes, load_options(backend))).unwrap()
-}
-
-fn native(bytes: Vec<u8>) -> FoloSemSegModel {
-    let file = FoloFile::from_bytes(bytes).unwrap();
-    let mut m = FoloSemSegModel::from_file(&file, Purpose::Inference).unwrap();
-    m.fuse().unwrap();
-    m
-}
+task_helpers!(pub(crate) semsegmenter(SemSegmenter), native(FoloSemSegModel));
 
 fn try_predict(picture: &Picture, m: &SemSegmenter, json: &str) -> Result<SemSegResult, String> {
     block_on(m.predict(&picture.rgba, picture.w, picture.h, from_json(json)))
@@ -263,24 +254,21 @@ fn scores_that_are_no_numbers_are_an_error() {
 
 #[test]
 fn webgpu_gives_the_masks_of_the_cpu() {
-    if !has_gpu() {
-        return;
-    }
-    let picture = Picture::new(130, 100);
-    for (bytes, precision, tolerance) in [
-        (semseg_v1(), Precision::F32, 1e-3),
-        (semseg_v2(), Precision::F32, 1e-3),
-        (semseg_v2(), Precision::F16, 0.02),
-    ] {
-        let want = predict(&picture, &semsegmenter(bytes.clone(), BackendChoice::Cpu), "{}");
-        assert!(want.classes.len() > 2, "needs classes, {:?}", want.classes);
-        let load = LoadOptions { precision: Some(precision), ..load_options(BackendChoice::Webgpu) };
-        let model = block_on(SemSegmenter::load(bytes, load)).unwrap();
-        assert_eq!(model.info().precision == precision, model.info().precision_fallback.is_none());
-        let got = predict(&picture, &model, "{}");
-        assert_eq!(got.backend, Backend::Webgpu);
-        let differ = difference(&got.mask, &want.mask);
-        assert!(differ < tolerance, "{precision:?}: {differ} of the pixels differ");
-        assert_summary(&got, "WebGPU");
-    }
+    check_webgpu_precision!(
+        SemSegmenter,
+        [
+            (semseg_v1(), Precision::F32, 1e-3),
+            (semseg_v2(), Precision::F32, 1e-3),
+            (semseg_v2(), Precision::F16, 0.02),
+        ],
+        |picture, model, cpu, precision, tolerance| {
+            let want = predict(&picture, &cpu, "{}");
+            assert!(want.classes.len() > 2, "needs classes, {:?}", want.classes);
+            let got = predict(&picture, &model, "{}");
+            assert_eq!(got.backend, Backend::Webgpu);
+            let differ = difference(&got.mask, &want.mask);
+            assert!(differ < tolerance, "{precision:?}: {differ} of the pixels differ");
+            assert_summary(&got, "WebGPU");
+        }
+    );
 }

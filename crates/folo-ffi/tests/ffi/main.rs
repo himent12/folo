@@ -81,13 +81,14 @@ impl<T> Drop for OwnedPtr<T> {
 }
 
 macro_rules! ffi_helpers {
-    ($(owned $fn:ident($($p:ident: $pt:ty),*) -> $ret:ty, $free:ident => |$out:ident| $call:expr;)*) => {$(
+    ($($vis:vis owned $fn:ident($($p:ident: $pt:ty),*) -> $ret:ty, $free:ident => |$out:ident| $call:expr;)*) => {$(
         #[track_caller]
-        fn $fn($($p: $pt),*) -> OwnedPtr<$ret> {
+        $vis fn $fn($($p: $pt),*) -> OwnedPtr<$ret> {
             OwnedPtr::new(output(|$out| unsafe { $call }), $free)
         }
     )*};
 }
+pub(crate) use ffi_helpers;
 
 ffi_helpers! {
     owned load(path: &Path, opts: &CStr) -> FoloDetector, folo_detector_free =>

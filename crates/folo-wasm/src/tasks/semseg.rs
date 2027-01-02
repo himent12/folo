@@ -2,16 +2,16 @@
 
 use folo_core::Tensor;
 use folo_nn::io::{FoloFile, Purpose};
-use folo_vision::Timing;
 use folo_vision::semseg::{ClassMask, FoloSemSegModel, TASK, class_masks};
-use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::TaskInfo;
 use super::paint::{PaintOptions, css_colors};
-use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime};
+use super::runtime::{
+    NetInfo, Outputs, TaskNet, TaskRuntime, serialize_grid_size, task_net_io, task_result, task_wrapper,
+};
 use super::segment::{grid_size, resized};
-use crate::detector::{Backend, Instant, LoadOptions, err, ms, validate_rgba};
+use crate::detector::{Backend, Instant, LoadOptions, err, validate_rgba};
 
 /// Options of [`SemSegmenter::predict`]. `None` stands for the default. (JS: `FoloSemSegOptions`; camelCase, unknown
 /// fields ignored.)
@@ -59,26 +59,21 @@ pub struct SemSegResult {
 }
 
 fn size_of_mask<S: Serializer>(mask: &ClassMask, to: S) -> Result<S::Ok, S::Error> {
-    let mut size = to.serialize_struct("ClassMask", 2)?;
-    size.serialize_field("width", &mask.width())?;
-    size.serialize_field("height", &mask.height())?;
-    size.end()
+    serialize_grid_size("ClassMask", mask.width(), mask.height(), to)
 }
 
-/// A loaded semantic segmentation model.
-pub struct SemSegmenter(TaskRuntime<FoloSemSegModel>);
+task_wrapper!(
+    /// A loaded semantic segmentation model.
+    pub struct SemSegmenter(FoloSemSegModel),
+    load: "Reads a `.folo` file with a semantic segmentation model and places it on the chosen backend. The precision is `f32` or `f16`.",
+    info: "Backend, model and class details."
+);
 
 impl TaskNet for FoloSemSegModel {
     const TASK: &'static str = TASK;
     type Output = Tensor;
 
-    fn read(file: &FoloFile) -> folo_vision::Result<Self> {
-        let mut model = Self::from_file(file, Purpose::Inference)?;
-        if !model.is_fused() {
-            model.fuse()?;
-        }
-        Ok(model)
-    }
+    task_net_io!(checked_fuse, Tensor);
 
     fn describe(&self) -> NetInfo {
         let classes = self.detector.classes().to_vec();
@@ -91,27 +86,12 @@ impl TaskNet for FoloSemSegModel {
         }
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<Tensor> {
-        self.forward(input)
-    }
-
     fn tensors(logits: &mut Tensor) -> Vec<&mut Tensor> {
         vec![logits]
     }
 }
 
 impl SemSegmenter {
-    /// Reads a `.folo` file with a semantic segmentation model and places it on the chosen backend. The precision is
-    /// `f32` or `f16`.
-    pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
-        TaskRuntime::load(bytes, opts).await.map(Self)
-    }
-
-    /// Backend, model and class details.
-    pub fn info(&self) -> &TaskInfo {
-        &self.0.info
-    }
-
     /// Gives every pixel of an RGBA image (`width * height * 4` bytes, alpha ignored) a class.
     pub async fn predict(
         &self,
@@ -132,15 +112,9 @@ impl SemSegmenter {
         let mask = mask.into_iter().next().ok_or("the network returned no mask")?;
         let info = self.info();
         let classes = class_shares(&mask, &info.classes);
-        Ok(SemSegResult {
-            model_id: info.model_id.clone(),
-            image: folo_api::ImageSize { width, height },
-            mask,
-            classes,
-            timing: Timing::new(preprocess_ms, inference_ms, ms(start)).to_api(),
-            device: info.device.clone(),
-            backend: info.backend,
-        })
+        Ok(
+            task_result!(SemSegResult, info, (width, height), (preprocess_ms, inference_ms, start); mask, classes),
+        )
     }
 
     /// A picture of a mask in the colours of its classes: RGBA bytes, four for each pixel of the mask, to lay over the

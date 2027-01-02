@@ -21,9 +21,7 @@ fn classify_file(config: ModelConfig, seed: u64) -> Vec<u8> {
 cached_bytes!(pub(crate) classify_v1, classify_file(ModelConfig::new("n", FLOWERS.len()).unwrap(), 12));
 cached_bytes!(classify_v2, classify_file(ModelConfig::new_v2("n", FLOWERS.len()).unwrap(), 13));
 
-pub(crate) fn classifier(bytes: Vec<u8>, backend: BackendChoice) -> Classifier {
-    block_on(Classifier::load(bytes, load_options(backend))).unwrap()
-}
+task_helpers!(pub(crate) classifier(Classifier), native(FoloClassifier), imgsz: IMGSZ);
 
 fn classify(picture: &Picture, m: &Classifier, json: &str) -> ClassifyResult {
     block_on(m.predict(&picture.rgba, picture.w, picture.h, from_json(json))).unwrap()
@@ -35,10 +33,7 @@ fn classes_are_those_of_native_prediction() {
     let pictures = [(250, 131), (57, 90), (96, 96), (192, 192), (3, 40)].map(|(w, h)| Picture::new(w, h));
     for bytes in [classify_v1(), classify_v2()] {
         let model = classifier(bytes.clone(), BackendChoice::Cpu);
-        let mut reference =
-            FoloClassifier::from_file(&FoloFile::from_bytes(bytes).unwrap(), Purpose::Inference).unwrap();
-        reference.fuse().unwrap();
-        reference.set_imgsz(IMGSZ);
+        let reference = native(bytes);
         for picture in &pictures {
             let what = format!("{} {}x{}", model.info().family, picture.w, picture.h);
             let want = reference.predict(&picture.rgb).unwrap();
@@ -67,24 +62,21 @@ fn classes_are_those_of_native_prediction() {
 
 #[test]
 fn webgpu_gives_the_probabilities_of_the_cpu() {
-    if !has_gpu() {
-        return;
-    }
-    let picture = Picture::new(130, 100);
-    for (bytes, precision, tolerance) in [
-        (classify_v1(), Precision::F32, 1e-3),
-        (classify_v2(), Precision::F32, 1e-3),
-        (classify_v2(), Precision::F16, 0.05),
-    ] {
-        let want = classify(&picture, &classifier(bytes.clone(), BackendChoice::Cpu), r#"{"topK":7}"#);
-        let load = LoadOptions { precision: Some(precision), ..load_options(BackendChoice::Webgpu) };
-        let model = block_on(Classifier::load(bytes, load)).unwrap();
-        assert_eq!(model.info().precision == precision, model.info().precision_fallback.is_none());
-        let got = classify(&picture, &model, r#"{"topK":7}"#);
-        assert_eq!((got.backend, got.top.len()), (Backend::Webgpu, want.top.len()));
-        for w in &want.top {
-            let g = got.top.iter().find(|g| g.class == w.class).unwrap();
-            assert!((g.score - w.score).abs() < tolerance, "{precision:?}: {g:?}, {w:?}");
+    check_webgpu_precision!(
+        Classifier,
+        [
+            (classify_v1(), Precision::F32, 1e-3),
+            (classify_v2(), Precision::F32, 1e-3),
+            (classify_v2(), Precision::F16, 0.05),
+        ],
+        |picture, model, cpu, precision, tolerance| {
+            let want = classify(&picture, &cpu, r#"{"topK":7}"#);
+            let got = classify(&picture, &model, r#"{"topK":7}"#);
+            assert_eq!((got.backend, got.top.len()), (Backend::Webgpu, want.top.len()));
+            for w in &want.top {
+                let g = got.top.iter().find(|g| g.class == w.class).unwrap();
+                assert!((g.score - w.score).abs() < tolerance, "{precision:?}: {g:?}, {w:?}");
+            }
         }
-    }
+    );
 }

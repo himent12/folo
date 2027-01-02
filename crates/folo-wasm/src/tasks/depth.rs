@@ -3,16 +3,16 @@
 use folo_core::Tensor;
 use folo_data::dataset::depth::DepthMap;
 use folo_nn::io::{FoloFile, Purpose};
-use folo_vision::Timing;
 use folo_vision::depth::{Colormap, FoloDepthModel, TASK, depth_maps};
-use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::TaskInfo;
 use super::paint::{Blend, OPACITY, blend, layer, opacity, rgba_pixel};
-use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime};
+use super::runtime::{
+    NetInfo, Outputs, TaskNet, TaskRuntime, serialize_grid_size, task_net_io, task_result, task_wrapper,
+};
 use super::segment::{grid_size, resized};
-use crate::detector::{Backend, Instant, LoadOptions, err, ms, validate_rgba};
+use crate::detector::{Backend, Instant, LoadOptions, err, validate_rgba};
 
 /// Options of [`DepthEstimator::predict`]. `None` stands for the default. (JS: `FoloDepthOptions`; camelCase, unknown
 /// fields ignored.)
@@ -43,10 +43,7 @@ pub struct DepthPrediction {
 }
 
 fn size_of_map<S: Serializer>(map: &DepthMap, to: S) -> Result<S::Ok, S::Error> {
-    let mut size = to.serialize_struct("DepthMap", 2)?;
-    size.serialize_field("width", &map.width)?;
-    size.serialize_field("height", &map.height)?;
-    size.end()
+    serialize_grid_size("DepthMap", map.width, map.height, to)
 }
 
 impl DepthPrediction {
@@ -77,20 +74,18 @@ pub struct DepthResult {
     pub backend: Backend,
 }
 
-/// A loaded monocular depth model.
-pub struct DepthEstimator(TaskRuntime<FoloDepthModel>);
+task_wrapper!(
+    /// A loaded monocular depth model.
+    pub struct DepthEstimator(FoloDepthModel),
+    load: "Reads a `.folo` file with a monocular depth model and places it on the chosen backend. The precision is `f32` or `f16`.",
+    info: "Backend and model details."
+);
 
 impl TaskNet for FoloDepthModel {
     const TASK: &'static str = TASK;
     type Output = Tensor;
 
-    fn read(file: &FoloFile) -> folo_vision::Result<Self> {
-        let mut model = Self::from_file(file, Purpose::Inference)?;
-        if !model.is_fused() {
-            model.fuse()?;
-        }
-        Ok(model)
-    }
+    task_net_io!(checked_fuse, Tensor);
 
     fn describe(&self) -> NetInfo {
         let range = self.range();
@@ -102,27 +97,12 @@ impl TaskNet for FoloDepthModel {
         }
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<Tensor> {
-        self.forward(input)
-    }
-
     fn tensors(depths: &mut Tensor) -> Vec<&mut Tensor> {
         vec![depths]
     }
 }
 
 impl DepthEstimator {
-    /// Reads a `.folo` file with a monocular depth model and places it on the chosen backend. The precision is `f32` or
-    /// `f16`.
-    pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
-        TaskRuntime::load(bytes, opts).await.map(Self)
-    }
-
-    /// Backend and model details.
-    pub fn info(&self) -> &TaskInfo {
-        &self.0.info
-    }
-
     /// Estimates the depth of every pixel of an RGBA image (`width * height * 4` bytes, alpha ignored).
     pub async fn predict(
         &self,
@@ -140,15 +120,9 @@ impl DepthEstimator {
         }
         let map = depth_maps(&depths, &[resized(&letterbox, grid)]).map_err(err)?;
         let depth = DepthPrediction::new(map.into_iter().next().ok_or("the network returned no depth map")?);
-        let info = self.info();
-        Ok(DepthResult {
-            model_id: info.model_id.clone(),
-            image: folo_api::ImageSize { width, height },
-            depth,
-            timing: Timing::new(preprocess_ms, inference_ms, ms(start)).to_api(),
-            device: info.device.clone(),
-            backend: info.backend,
-        })
+        Ok(
+            task_result!(DepthResult, self.info(), (width, height), (preprocess_ms, inference_ms, start); depth),
+        )
     }
 }
 

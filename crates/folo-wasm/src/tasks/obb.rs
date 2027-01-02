@@ -12,7 +12,7 @@ use folo_vision::obb::{FoloObbModel, ObbBox, ObbDetection, ObbNmsConfig, ObbOutp
 use folo_vision::{Prediction, Timing};
 use serde::Serialize;
 
-use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime};
+use super::runtime::{NetInfo, Outputs, TaskNet, TaskRuntime, task_net_io, task_wrapper};
 use super::{TaskInfo, TaskOptions, TaskResult};
 use crate::detector::{Instant, LoadOptions, err, ms};
 
@@ -32,18 +32,18 @@ pub struct OrientedBox {
 /// What [`ObbDetector::predict`] returns.
 pub type ObbResult = TaskResult<OrientedBox>;
 
-/// A loaded oriented-box model.
-pub struct ObbDetector(TaskRuntime<FoloObbModel>);
+task_wrapper!(
+    /// A loaded oriented-box model.
+    pub struct ObbDetector(FoloObbModel),
+    load: "Reads a `.folo` file with an oriented-box model and places it on the chosen backend. The precision is `f32` or `f16`.",
+    info: "Backend, model and class details."
+);
 
 impl TaskNet for FoloObbModel {
     const TASK: &'static str = "obb";
     type Output = ObbOutput;
 
-    fn read(file: &FoloFile) -> folo_vision::Result<Self> {
-        let mut model = Self::from_file(file, Purpose::Inference)?;
-        model.fuse()?;
-        Ok(model)
-    }
+    task_net_io!(always_fuse, ObbOutput);
 
     fn describe(&self) -> NetInfo {
         NetInfo {
@@ -54,10 +54,6 @@ impl TaskNet for FoloObbModel {
         }
     }
 
-    fn run(&self, input: &Tensor) -> folo_vision::Result<ObbOutput> {
-        Ok(self.forward(input)?)
-    }
-
     fn tensors(out: &mut ObbOutput) -> Vec<&mut Tensor> {
         out.o2o = None;
         vec![&mut out.main.box_raw, &mut out.main.cls_raw, &mut out.main.angle_raw]
@@ -65,17 +61,6 @@ impl TaskNet for FoloObbModel {
 }
 
 impl ObbDetector {
-    /// Reads a `.folo` file with an oriented-box model and places it on the chosen backend. The precision is `f32` or
-    /// `f16`.
-    pub async fn load(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, String> {
-        TaskRuntime::load(bytes, opts).await.map(Self)
-    }
-
-    /// Backend, model and class details.
-    pub fn info(&self) -> &TaskInfo {
-        &self.0.info
-    }
-
     /// Finds objects and how they are turned in an RGBA image (`width * height * 4` bytes, alpha ignored).
     ///
     /// The defaults are those of [`ObbNmsConfig`]: `iou` is 0.45, and `conf_inclusive` is `true`.

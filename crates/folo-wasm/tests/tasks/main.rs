@@ -5,6 +5,39 @@
 #[macro_use]
 #[path = "../common/mod.rs"]
 mod common;
+
+macro_rules! task_helpers {
+    ($load_vis:vis $load:ident($Wasm:ty), $native:ident($Native:ty) $(, imgsz: $imgsz:expr)?) => {
+        $load_vis fn $load(bytes: Vec<u8>, backend: BackendChoice) -> $Wasm {
+            block_on(<$Wasm>::load(bytes, load_options(backend))).unwrap()
+        }
+
+        fn $native(bytes: Vec<u8>) -> $Native {
+            let mut m = <$Native>::from_file(&FoloFile::from_bytes(bytes).unwrap(), Purpose::Inference).unwrap();
+            m.fuse().unwrap();
+            $(m.set_imgsz($imgsz);)?
+            m
+        }
+    };
+}
+
+macro_rules! check_webgpu_precision {
+    ($Wasm:ty, $cases:expr, |$picture:ident, $model:ident, $want_model:ident, $precision:ident, $tol:ident| $body:block) => {
+        if !has_gpu() {
+            return;
+        }
+        let $picture = Picture::new(130, 100);
+        for (bytes, $precision, $tol) in $cases {
+            let $want_model =
+                block_on(<$Wasm>::load(bytes.clone(), load_options(BackendChoice::Cpu))).unwrap();
+            let load = LoadOptions { precision: Some($precision), ..load_options(BackendChoice::Webgpu) };
+            let $model = block_on(<$Wasm>::load(bytes, load)).unwrap();
+            assert_eq!($model.info().precision == $precision, $model.info().precision_fallback.is_none());
+            $body
+        }
+    };
+}
+
 mod classify;
 mod depth;
 mod obb;
@@ -73,27 +106,8 @@ fn load_options(backend: BackendChoice) -> LoadOptions {
     LoadOptions { backend, model_id: Some("m_1".into()), imgsz: Some(IMGSZ), precision: None }
 }
 
-fn segmenter(bytes: Vec<u8>, backend: BackendChoice) -> Segmenter {
-    block_on(Segmenter::load(bytes, load_options(backend))).unwrap()
-}
-
-fn estimator(bytes: Vec<u8>, backend: BackendChoice) -> PoseEstimator {
-    block_on(PoseEstimator::load(bytes, load_options(backend))).unwrap()
-}
-
-fn native_segmenter(bytes: Vec<u8>) -> FoloSegmentModel {
-    let file = FoloFile::from_bytes(bytes).unwrap();
-    let mut m = FoloSegmentModel::from_file(&file, Purpose::Inference).unwrap();
-    m.fuse().unwrap();
-    m
-}
-
-fn native_estimator(bytes: Vec<u8>) -> FoloPoseModel {
-    let file = FoloFile::from_bytes(bytes).unwrap();
-    let mut m = FoloPoseModel::from_file(&file, Purpose::Inference).unwrap();
-    m.fuse().unwrap();
-    m
-}
+task_helpers!(segmenter(Segmenter), native_segmenter(FoloSegmentModel));
+task_helpers!(estimator(PoseEstimator), native_estimator(FoloPoseModel));
 
 /// A picture as the RGBA bytes of JS and as the RGB image of the native API.
 struct Picture {
