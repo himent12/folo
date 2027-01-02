@@ -273,7 +273,7 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
     let sample = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
     let init_ctx = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
     let obj_reward = arena_objectives(false, None);
-    let obj_aware = arena_objectives(true, Some("bouncer"));
+    let obj_aware = arena_objectives(true, Some(("star", "bouncer")));
     let configs = [
         ("BeamSearch (H=6, W=4, A=4 -> B=16)", PlannerConfig::beam_search(6, 4).with_seed(42), 16usize),
         ("CEM        (H=6, N=16, E=4, it=2)", PlannerConfig::cem(6, 16, 4, 2).with_seed(42), 16usize),

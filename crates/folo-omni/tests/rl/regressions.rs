@@ -442,6 +442,10 @@ fn shared_imagination_perception_matches_unshared_training_bitwise() {
         let (_, ac_u) = unshared.into_parts();
         let ac_s_bits = snapshot_tensor_bits(&ac_s);
         assert_named_bits_eq(&ac_s_bits, &snapshot_tensor_bits(&ac_u), "ac parity");
+        assert_eq!(ac_s_bits.len(), init_ac_bits.len());
+        for ((n, _), (m, _)) in ac_s_bits.iter().zip(&init_ac_bits) {
+            assert_eq!(n, m);
+        }
         let changed = |pfx: &[&str]| {
             ac_s_bits
                 .iter()

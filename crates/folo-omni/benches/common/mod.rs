@@ -174,18 +174,19 @@ pub fn perturb_params(m: &dyn Module, std: f32, rng: &mut Rng, mut pred: impl Fn
     }
 }
 
-pub fn arena_objectives(object_aware: bool, hazard: Option<&str>) -> Vec<OmniPlanObjective> {
+pub fn arena_objectives(object_aware: bool, target_hazard: Option<(&str, &str)>) -> Vec<OmniPlanObjective> {
     let mut out = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
     if object_aware {
         let c = arena_classes();
+        let (target, hazard) = target_hazard.unwrap_or((c[1].as_str(), c[2].as_str()));
         out.push(OmniPlanObjective::Approach {
             actor_class: c[0].clone(),
-            target_class: c[1].clone(),
+            target_class: target.to_owned(),
             weight: 0.5,
         });
         out.push(OmniPlanObjective::Avoid {
             actor_class: c[0].clone(),
-            hazard_class: hazard.map_or_else(|| c[2].clone(), str::to_owned),
+            hazard_class: hazard.to_owned(),
             min_dist_norm: 0.2,
             penalty: 1.0,
         });

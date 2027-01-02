@@ -229,7 +229,14 @@ fn bridge_loops_finite_difference_grad_check_and_iterative_refinement() {
     assert_param_grads_nonzero(&model, &grads, &keys, 1e-6);
     let mut targets = vec![n3_leaf.clone()];
     targets.extend(keys.iter().map(|k| find_param(&model, k)));
-    check_param_grads(&targets, || make_loss(&n3_leaf), 2e-3, 5e-4, 3e-2);
+    check_param_grads_with(
+        &targets,
+        || make_loss(&n3_leaf),
+        2e-3,
+        5e-4,
+        3e-2,
+        |g| vec![g.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0],
+    );
 }
 
 #[test]

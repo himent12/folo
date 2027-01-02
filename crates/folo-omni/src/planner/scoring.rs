@@ -625,13 +625,12 @@ pub(super) fn run_replicas<M: OmniModel>(
     if replicas == 1 || short_circuit {
         return eval_one(ctx, root_state);
     }
-    let outputs = (0..replicas)
-        .map(|rep| {
-            let mut rep_root = root_state.clone();
-            rep_root.seed = replica_seed(root_state.seed, rep);
-            eval_one(ctx, &rep_root)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut outputs = Vec::with_capacity(replicas);
+    for rep in 0..replicas {
+        let mut rep_root = root_state.clone();
+        rep_root.seed = replica_seed(root_state.seed, rep);
+        outputs.push(eval_one(ctx, &rep_root)?);
+    }
     Ok(aggregate_replica_outputs(&outputs, ctx.config.flow_uncertainty_beta))
 }
 

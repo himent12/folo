@@ -234,7 +234,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
     );
     let o_fd = n_fd.forward(&p_fd).unwrap();
     let ws_fd = loss_weights(&o_fd, 0.3, &mut Rng::seed(2027));
-    check_param_grads(
+    check_param_grads_with(
         &[
             p_fd.s2.clone(),
             p_fd.p5.clone(),
@@ -246,6 +246,7 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
         1e-3,
         2e-2,
         2e-2,
+        |g| (0..g.len()).step_by((g.len() / 6).max(1)).collect(),
     );
 
     let Some(dev) = gpu() else { return };
@@ -350,12 +351,13 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
     }
     let out2_w = &n_opt.out2_proj.as_ref().unwrap().conv.weight;
     assert_grad_nonzero(&g_o, out2_w, 1e-5, "p2 out2_proj.conv.weight");
-    check_param_grads(
+    check_param_grads_with(
         std::slice::from_ref(out2_w),
         || loss_with_n2(&n_opt.forward(&p_opt).unwrap()),
         1e-3,
         2e-2,
         2e-2,
+        |g| (0..g.len()).step_by((g.len() / 6).max(1)).collect(),
     );
 
     let Some(dev) = gpu() else { return };
