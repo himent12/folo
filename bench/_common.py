@@ -126,8 +126,9 @@ def _write_atomic(path: str | Path, writer, *, fsync: bool, chmod: int | None, r
 
 def write_jsonl_atomic(path: str | Path, records, *, separators=(",", ":"), allow_nan: bool = False, fsync: bool = True, replace=None) -> None:
     """Write newline-delimited JSON records atomically via a unique temp file in `path.parent`."""
-    _write_atomic(path, lambda h: [h.write(json.dumps(r, separators=separators, allow_nan=allow_nan) + "\n") for r in records],
-                  fsync=fsync, chmod=None, replace=replace, pass_str=False)
+    def _w(h):
+        for rec in records: h.write(json.dumps(rec, separators=separators, allow_nan=allow_nan) + "\n")
+    _write_atomic(path, _w, fsync=fsync, chmod=None, replace=replace, pass_str=False)
 
 
 def write_json_atomic(path: str | Path, obj, *, indent: int | None = None, separators=None, allow_nan: bool = True,

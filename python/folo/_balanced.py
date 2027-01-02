@@ -30,8 +30,10 @@ _BOX = np.dtype([("corners", np.float32, 4), ("score", np.float32), ("class", np
 
 class Fit(NamedTuple):
     """What an exported file says about the training of its model, which decides how ``balanced`` runs."""
-    reg_max: Optional[int] = None  #: How many bins each side of a box is predicted with, or None when the file does not say.
-    coco_fit: bool = False  #: Whether the file has the ``folo.coco_fit`` mark.
+    #: How many bins each side of a box is predicted with, or None when the file does not say.
+    reg_max: Optional[int] = None
+    #: Whether the file has the ``folo.coco_fit`` mark.
+    coco_fit: bool = False
     iou_head: bool = False
 
     @classmethod

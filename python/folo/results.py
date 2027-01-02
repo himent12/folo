@@ -396,12 +396,23 @@ class Results:
             elif keypoints is None and isinstance(prediction, PoseResult): keypoints = Keypoints._of(prediction, rows)
             elif obb is None and isinstance(prediction, ObbResult): obb = ObbBoxes._of(prediction, rows, self.boxes)
         if probs is None and isinstance(prediction, ClassifyResult): probs = Probs(prediction.probs)
-        self.probs, self.obb, self.masks, self.keypoints = probs, obb, masks, keypoints
+        #: The probability of every class, or ``None`` when the model does not classify the whole image.
+        self.probs = probs
+        #: The rotated box of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
+        self.obb = obb
+        #: The mask of each of :attr:`boxes`, in the same order, or ``None`` when the model has no masks.
+        self.masks = masks
+        #: The keypoints of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
+        self.keypoints = keypoints
         self._top = prediction.top if isinstance(prediction, ClassifyResult) else None
+        #: The class of every pixel, or ``None`` when the model is not for semantic segmentation.
         self.class_map: Optional[ClassMap] = prediction.class_map if isinstance(prediction, SemsegResult) else None
+        #: How far away every pixel is, or ``None`` when the model does not say.
         self.depth: Optional[DepthMap] = prediction.depth if isinstance(prediction, DepthResult) else None
         self._shares: Tuple[ClassShare, ...] = prediction.shares if isinstance(prediction, SemsegResult) else ()
-        self._offered: Optional[float] = 0.0  # Score threshold of detections offered to the tracker; None if unavailable.
+        #: The score from which on ``prediction`` has the detections that were offered to the tracker. None when it only has
+        #: those that the tracker follows.
+        self._offered: Optional[float] = 0.0
 
     @property
     def orig_shape(self) -> Tuple[int, int]:
