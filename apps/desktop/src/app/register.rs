@@ -9,13 +9,15 @@ use crate::api::{ApiError, DatasetFormat, RegisterDataset};
 use crate::input::{InputEvent, TextInput};
 use crate::ui::Tone;
 
-pub(crate) struct RegisterForm {
-    pub path: Entity<TextInput>,
-    pub name: Entity<TextInput>,
+crate::struct_defaults! {
+pub(crate) struct RegisterForm => fn new(path: Entity<TextInput>, name: Entity<TextInput>, listeners: [Subscription; 2]) {
+    pub path: Entity<TextInput> = path,
+    pub name: Entity<TextInput> = name,
     pub format: usize,
     pub submitting: bool,
     pub error: Option<ApiError>,
-    _listeners: [Subscription; 2],
+    _listeners: [Subscription; 2] = listeners,
+}
 }
 
 pub(crate) struct FolderFields {
@@ -24,14 +26,8 @@ pub(crate) struct FolderFields {
     pub format: DatasetFormat,
 }
 
-fn clean_path(raw: &str) -> &str {
-    let value = raw.trim();
-    for quote in ['"', '\''] {
-        if let Some(inner) = value.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)) {
-            return inner.trim();
-        }
-    }
-    value
+crate::impl_fns! {
+    fn clean_path(raw: &str) -> &str => { let v = raw.trim(); ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q).map(str::trim)).unwrap_or(v) };
 }
 
 fn folder_name(path: &str) -> String {
@@ -69,30 +65,15 @@ fn folder_name(path: &str) -> String {
 }
 
 impl RegisterForm {
-    pub(crate) fn fields(&self, cx: &App) -> FolderFields {
-        let path = clean_path(&self.path.read(cx).text()).to_owned();
-        let name = self.name.read(cx).text().trim().to_owned();
-        FolderFields {
-            name,
-            path,
-            format: [DatasetFormat::Auto, DatasetFormat::Yolo, DatasetFormat::Coco][self.format],
-        }
+    crate::impl_fns! {
+        pub(crate) fn fields(&self, cx: &App) -> FolderFields => FolderFields { path: clean_path(&self.path.read(cx).text()).to_owned(), name: self.name.read(cx).text().trim().to_owned(), format: [DatasetFormat::Auto, DatasetFormat::Yolo, DatasetFormat::Coco][self.format] };
     }
 }
 
 impl FolderFields {
-    pub(crate) fn path_error(&self) -> Option<&'static str> {
-        let full = self.path.starts_with(['/', '\\'])
-            || matches!(self.path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
-        (!full || self.path.contains(['\0', '\r', '\n'])).then_some("Enter a full path on the server.")
-    }
-
-    pub(crate) fn name_error(&self) -> Option<&'static str> {
-        (!self.name.is_empty()
-            && (self.name.len() > 64
-                || !self.name.as_bytes()[0].is_ascii_alphanumeric()
-                || !self.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))))
-        .then_some("Start with a letter or digit. Use up to 64 letters, digits, dots, dashes or underscores.")
+    crate::impl_fns! {
+        pub(crate) fn path_error(&self) -> Option<&'static str> => { let full = self.path.starts_with(['/', '\\']) || matches!(self.path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()); (!full || self.path.contains(['\0', '\r', '\n'])).then_some("Enter a full path on the server.") };
+        pub(crate) fn name_error(&self) -> Option<&'static str> => (!self.name.is_empty() && (self.name.len() > 64 || !self.name.as_bytes()[0].is_ascii_alphanumeric() || !self.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))).then_some("Start with a letter or digit. Use up to 64 letters, digits, dots, dashes or underscores.");
     }
 }
 
@@ -120,14 +101,7 @@ impl FoloApp {
             })
         });
         w.focus(&path.read(cx).focus_handle(cx));
-        self.register = Some(RegisterForm {
-            path,
-            name,
-            format: 0,
-            submitting: false,
-            error: None,
-            _listeners: listeners,
-        });
+        self.register = Some(RegisterForm::new(path, name, listeners));
         cx.notify();
     }
 

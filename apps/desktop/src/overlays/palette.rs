@@ -18,27 +18,10 @@ enum Target {
 }
 
 impl Target {
-    // Build navigation and entity callbacks only for the rows that made the result list.
-    fn into_action(self) -> Action {
-        match self {
-            Self::Command(f) => f,
-            Self::Navigate(route) => act(move |app, w, cx| app.navigate(route.clone(), w, cx)),
-            Self::StopRun(id) => act(move |app, w, cx| {
-                app.ask_stop(id.clone(), w, cx);
-                cx.notify();
-            }),
-            Self::Theme(id) => act(move |app, _, cx| app.pick_theme(&id, cx)),
-        }
-    }
-
-    fn matches(&self, target: &PaletteTarget) -> bool {
-        match (self, target) {
-            (Self::Navigate(a), PaletteTarget::Route(b)) => a == b,
-            (Self::StopRun(a), PaletteTarget::StopRun(b)) => a == b,
-            (Self::Theme(a), PaletteTarget::Theme(b)) => a == b,
-            (Self::Command(_), PaletteTarget::Command) => true,
-            _ => false,
-        }
+    crate::impl_fns! {
+        // Build navigation and entity callbacks only for the rows that made the result list.
+        fn into_action(self) -> Action => match self { Self::Command(f) => f, Self::Navigate(route) => act(move |app, w, cx| app.navigate(route.clone(), w, cx)), Self::StopRun(id) => act(move |app, w, cx| { app.ask_stop(id.clone(), w, cx); cx.notify(); }), Self::Theme(id) => act(move |app, _, cx| app.pick_theme(&id, cx)) };
+        fn matches(&self, target: &PaletteTarget) -> bool => match (self, target) { (Self::Navigate(a), PaletteTarget::Route(b)) => a == b, (Self::StopRun(a), PaletteTarget::StopRun(b)) => a == b, (Self::Theme(a), PaletteTarget::Theme(b)) => a == b, (Self::Command(_), PaletteTarget::Command) => true, _ => false };
     }
 }
 
@@ -53,29 +36,10 @@ pub struct PaletteItem {
 }
 
 impl PaletteItem {
-    fn new(
-        group: &'static str,
-        icon: &'static str,
-        title: impl Into<String>,
-        detail: impl Into<String>,
-        keys: &'static [&'static str],
-        target: Target,
-    ) -> Self {
-        Self { group, icon, title: title.into(), detail: detail.into(), keys, target }
-    }
-
-    fn matches_row(&self, row: &PaletteRow) -> bool {
-        self.group == row.group && self.title == row.title && self.target.matches(&row.target)
-    }
-
-    fn row(&self) -> PaletteRow {
-        let target = match &self.target {
-            Target::Command(_) => PaletteTarget::Command,
-            Target::Navigate(route) => PaletteTarget::Route(route.clone()),
-            Target::StopRun(id) => PaletteTarget::StopRun(id.clone()),
-            Target::Theme(id) => PaletteTarget::Theme(id.clone()),
-        };
-        PaletteRow { group: self.group, title: self.title.clone(), target }
+    crate::impl_fns! {
+        fn new(group: &'static str, icon: &'static str, title: impl Into<String>, detail: impl Into<String>, keys: &'static [&'static str], target: Target) -> Self => Self { group, icon, title: title.into(), detail: detail.into(), keys, target };
+        fn matches_row(&self, row: &PaletteRow) -> bool => self.group == row.group && self.title == row.title && self.target.matches(&row.target);
+        fn row(&self) -> PaletteRow => PaletteRow { group: self.group, title: self.title.clone(), target: match &self.target { Target::Command(_) => PaletteTarget::Command, Target::Navigate(route) => PaletteTarget::Route(route.clone()), Target::StopRun(id) => PaletteTarget::StopRun(id.clone()), Target::Theme(id) => PaletteTarget::Theme(id.clone()) } };
     }
 }
 
@@ -150,16 +114,8 @@ fn rank(q: &str, items: Vec<PaletteItem>) -> Vec<PaletteItem> {
 
 const PALETTE_PAGE_STEP: usize = 8;
 
-fn jump_palette(p: &mut crate::app::Palette, row_child: &[usize], n: usize, target: usize) {
-    if n == 0 {
-        return;
-    }
-    let prev = p.selected.min(n - 1);
-    p.selected = target.min(n - 1);
-    if let Some(&ix) = row_child.get(p.selected) {
-        let first_in_group = ix > 0 && (p.selected == 0 || row_child[p.selected - 1] + 1 != ix);
-        p.scroll.scroll_to_item(if p.selected <= prev && first_in_group { ix - 1 } else { ix });
-    }
+crate::impl_fns! {
+    fn jump_palette(p: &mut crate::app::Palette, row_child: &[usize], n: usize, target: usize) => if n > 0 { let prev = p.selected.min(n - 1); p.selected = target.min(n - 1); if let Some(&ix) = row_child.get(p.selected) { let first = ix > 0 && (p.selected == 0 || row_child[p.selected - 1] + 1 != ix); p.scroll.scroll_to_item(if p.selected <= prev && first { ix - 1 } else { ix }); } };
 }
 
 impl FoloApp {
@@ -442,9 +398,8 @@ impl FoloApp {
         rank(query, items)
     }
 
-    fn filtered_palette(&self, shown: crate::theme::ThemeId) -> Vec<PaletteItem> {
-        let q = self.palette.as_ref().map_or("", |p| p.query.trim());
-        self.palette_items(shown, q)
+    crate::impl_fns! {
+        fn filtered_palette(&self, shown: crate::theme::ThemeId) -> Vec<PaletteItem> => self.palette_items(shown, self.palette.as_ref().map_or("", |p| p.query.trim()));
     }
 
     pub(super) fn palette_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -669,9 +624,7 @@ mod tests {
     use crate::store::Load;
     use crate::theme::{Mode, ModePref};
 
-    fn item(group: &'static str, title: &str) -> PaletteItem {
-        PaletteItem::new(group, "", title, "", &[], Target::Command(act(|_, _, _| {})))
-    }
+    crate::impl_fns! { fn item(group: &'static str, title: &str) -> PaletteItem => PaletteItem::new(group, "", title, "", &[], Target::Command(act(|_, _, _| {}))); }
 
     #[test]
     fn mixed_width_search_rewards_adjacent_characters_instead_of_byte_offsets() {

@@ -227,7 +227,6 @@ impl FoloApp {
         request: impl FnOnce(&dyn Backend) -> ApiResult<WorldRlExperiment> + Send + 'static,
         cx: &mut Cx<'_>,
     ) {
-        let epoch = self.world.epoch;
         let lab = &mut self.world.rl;
         lab.sequence += 1;
         let sequence = lab.sequence;
@@ -238,9 +237,8 @@ impl FoloApp {
                 (Some(id.to_owned()), config)
             }
         };
-        lab.pending = Some(kind);
-        lab.error = None;
-        self.fetch(
+        (lab.pending, lab.error) = (Some(kind), None);
+        self.fetch_world(
             cx,
             move |api| {
                 let run = request(api)?;
@@ -250,7 +248,7 @@ impl FoloApp {
                 Snapshot::decode(run)
             },
             move |this, response, cx| {
-                if this.world.epoch != epoch || this.world.rl.sequence != sequence {
+                if this.world.rl.sequence != sequence {
                     return;
                 }
                 let lab = &mut this.world.rl;

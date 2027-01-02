@@ -140,7 +140,8 @@ macro_rules! delegate_backend_core {
 pub(crate) use delegate_backend_core;
 
 macro_rules! fwd_fns {
-    ($(fn $name:ident $(<$($lt:lifetime,)? $g:ident $(: $b1:ident $(+ $b2:ident)*)?>)? ($($p:tt)*) $(-> $r:ty)? => $body:expr;)*) => {$(
+    ($($(#[$m:meta])* fn $name:ident $(<$($lt:lifetime,)? $g:ident $(: $b1:ident $(+ $b2:ident)*)?>)? ($($p:tt)*) $(-> $r:ty)? => $body:expr;)*) => {$(
+        $(#[$m])*
         #[track_caller]
         pub(crate) fn $name $(<$($lt,)? $g $(: $b1 $(+ $b2)*)?>)? ($($p)*) $(-> $r)? { $body }
     )*};
@@ -608,34 +609,20 @@ impl AppHarness {
         fn scene(&mut self) -> &Scene => self.app.scene(self.window.into());
         fn assert_unclipped(&mut self, max_x: f32, ctx: &str) => assert_sprites_unclipped(sprites_in(self.scene(), |_| true), Some(max_x), ctx);
         fn check_eq<T: PartialEq + Debug>(&mut self, f: impl FnOnce(&FoloApp) -> T, want: T) => assert_eq!(self.read(f), want);
-    }
-    /// Run an opt-in live check with bundled icons and text so its screenshots match the app.
-    pub(crate) fn open_live(api: Arc<dyn Backend>, w: f32, h: f32, mode: Mode) -> Self {
-        let mut h = Self::open_ext(api, w, h, 1.0, mode, true, true, true);
-        h.mutate_settle(|app| app.server_mode = super::ServerMode::Local);
-        h
-    }
-
-    /// Optional output directory for manual acceptance checks against disposable servers.
-    pub(crate) fn capture_live(&mut self, scene: &str) {
-        if let Some(dir) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
+        /// Run an opt-in live check with bundled icons and text so its screenshots match the app.
+        fn open_live(api: Arc<dyn Backend>, w: f32, h: f32, mode: Mode) -> Self => {
+            let mut h = Self::open_ext(api, w, h, 1.0, mode, true, true, true);
+            h.mutate_settle(|app| app.server_mode = super::ServerMode::Local);
+            h
+        };
+        /// Optional output directory for manual acceptance checks against disposable servers.
+        fn capture_live(&mut self, scene: &str) => if let Some(dir) = std::env::var_os("FOLO_DESKTOP_QA_DIR") {
             let frame = self.app.frame(self.window.into());
-            folo_ui::raster::debug::write_png(frame, PathBuf::from(dir).join(format!("{scene}.png")))
-                .expect("write live acceptance capture");
-        }
-    }
-
-    /// Draw each requested frame before draining its queued work.
-    pub(crate) fn settle_frames(&mut self, frames: usize) {
-        for _ in 0..frames {
-            self.frame();
-            self.app.run_until_idle();
-        }
-    }
-
-    pub(super) fn sim(&mut self, ev: PlatformInput) {
-        self.app.simulate_input(self.window.into(), ev);
-        self.app.run_until_idle();
+            folo_ui::raster::debug::write_png(frame, PathBuf::from(dir).join(format!("{scene}.png"))).expect("write live acceptance capture");
+        };
+        /// Draw each requested frame before draining its queued work.
+        fn settle_frames(&mut self, frames: usize) => for _ in 0..frames { self.frame(); self.app.run_until_idle(); };
+        fn sim(&mut self, ev: PlatformInput) => { self.app.simulate_input(self.window.into(), ev); self.app.run_until_idle(); };
     }
     #[allow(clippy::too_many_arguments)]
     fn open_ext(

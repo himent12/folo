@@ -96,6 +96,14 @@ pub mod arch {
             pub const fn gflops_640(self) -> f64 => self.spec().3;
             pub const fn act_mib_640(self) -> f64 => self.spec().4;
             pub fn matches_query(self, q_lower: &str) -> bool => self.as_str().contains(q_lower) || self.family.short_label() == q_lower || self.family.label().to_ascii_lowercase().contains(q_lower);
+            pub fn from_cli_argv(argv: &[String]) -> Option<Self> => {
+                let mut iter = argv.iter();
+                while let Some(arg) = iter.next() {
+                    if arg == "--model" || arg == "--arch" { return iter.next().and_then(|v| Self::parse(v)); }
+                    if let Some(rest) = arg.strip_prefix("--model=").or_else(|| arg.strip_prefix("--arch=")) { return Self::parse(rest); }
+                }
+                None
+            };
         }
 
         pub fn parse(raw: &str) -> Option<Self> {
@@ -113,19 +121,6 @@ pub mod arch {
                 _ => return None,
             };
             Some(Self { family, scale })
-        }
-
-        pub fn from_cli_argv(argv: &[String]) -> Option<Self> {
-            let mut iter = argv.iter();
-            while let Some(arg) = iter.next() {
-                if arg == "--model" || arg == "--arch" {
-                    return iter.next().and_then(|v| Self::parse(v));
-                }
-                if let Some(rest) = arg.strip_prefix("--model=").or_else(|| arg.strip_prefix("--arch=")) {
-                    return Self::parse(rest);
-                }
-            }
-            None
         }
     }
 
@@ -220,37 +215,11 @@ crate::impl_fns! {
     pub fn generation() -> Generation => Generation(GENERATION.load(Ordering::SeqCst));
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> => m.lock().unwrap_or_else(|e| e.into_inner());
     fn invalidate_cache() => { GENERATION.fetch_add(1, Ordering::SeqCst); lock(&CACHE).clear(); };
-}
-
-/// Shared local GPU device and adapter name (initializes `folo-gpu` once; call off UI thread).
-pub fn gpu() -> Result<(Device, String), String> {
-    static GPU: OnceLock<Result<(Device, String), String>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        let device = folo_gpu::init().map_err(|e| e.to_string())?;
-        let ctx = folo_gpu::GpuContext::shared().map_err(|e| e.to_string())?;
-        Ok((device, ctx.summary().name.clone()))
-    })
-    .clone()
-}
-
-fn engine_error(e: impl Into<folo_vision::Error>) -> ApiError {
-    let e = e.into();
-    match e.code() {
-        "gpu_out_of_memory" => ApiError::new("gpu_out_of_memory", e.summary())
-            .with_hint("Run it on the Local CPU, or on the server."),
-        code @ ("invalid_weights" | "invalid_config") => ApiError::new(code, e.summary()),
-        _ => ApiError::new("local_inference_failed", e.summary()),
-    }
-}
-
-fn device(target: Target) -> ApiResult<(Device, String)> {
-    match target {
-        Target::Cpu => Ok((Device::Cpu, "CPU".into())),
-        Target::Gpu => gpu().map(|(d, name)| (d, crate::ui::short_gpu(&name))).map_err(|e| {
-            ApiError::new("no_gpu", format!("No GPU for local inference: {e}"))
-                .with_hint("Choose Local CPU, or run on the server.")
-        }),
-    }
+    /// Shared local GPU device and adapter name (initializes `folo-gpu` once; call off UI thread).
+    pub fn gpu() -> Result<(Device, String), String> => { static GPU: OnceLock<Result<(Device, String), String>> = OnceLock::new(); GPU.get_or_init(|| { let device = folo_gpu::init().map_err(|e| e.to_string())?; let ctx = folo_gpu::GpuContext::shared().map_err(|e| e.to_string())?; Ok((device, ctx.summary().name.clone())) }).clone() };
+    fn engine_error(e: impl Into<folo_vision::Error>) -> ApiError => { let e = e.into(); match e.code() { "gpu_out_of_memory" => ApiError::new("gpu_out_of_memory", e.summary()).with_hint("Run it on the Local CPU, or on the server."), code @ ("invalid_weights" | "invalid_config") => ApiError::new(code, e.summary()), _ => ApiError::new("local_inference_failed", e.summary()) } };
+    fn device(target: Target) -> ApiResult<(Device, String)> => match target { Target::Cpu => Ok((Device::Cpu, "CPU".into())), Target::Gpu => gpu().map(|(d, name)| (d, crate::ui::short_gpu(&name))).map_err(|e| ApiError::new("no_gpu", format!("No GPU for local inference: {e}")).with_hint("Choose Local CPU, or run on the server.")) };
+    fn touch(p: &Arc<Mutex<Predictor>>) -> Arc<Mutex<Predictor>> => { let mut cache = lock(&CACHE); if let Some(i) = cache.iter().position(|l| Arc::ptr_eq(&l.predictor, p)) { let l = cache.remove(i); cache.push(l); } p.clone() };
 }
 
 fn predictor_with(
@@ -296,15 +265,6 @@ fn predictor_with(
         cache.remove(0);
     }
     Ok(predictor)
-}
-
-fn touch(p: &Arc<Mutex<Predictor>>) -> Arc<Mutex<Predictor>> {
-    let mut cache = lock(&CACHE);
-    if let Some(i) = cache.iter().position(|l| Arc::ptr_eq(&l.predictor, p)) {
-        let l = cache.remove(i);
-        cache.push(l);
-    }
-    p.clone()
 }
 
 /// Drop all cached predictors and bump generation so in-flight loads do not publish.
@@ -496,30 +456,10 @@ mod tests {
             .clone()
     }
 
-    fn png(w: u32, h: u32) -> Vec<u8> {
-        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128]));
-        let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-        out.into_inner()
-    }
-
-    fn test_req_input(model_id: &str, input: PredictInput) -> PredictRequest {
-        PredictRequest {
-            model_id: model_id.into(),
-            input,
-            preset: Some(crate::api::InferencePreset::Balanced),
-            conf: 0.05,
-            iou: 0.7,
-            iou_override: false,
-            max_det: 300,
-            per_class_conf: None,
-            conf_inclusive: false,
-            options: Default::default(),
-        }
-    }
-
-    fn test_req(model_id: &str, bytes: Vec<u8>) -> PredictRequest {
-        test_req_input(model_id, PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) })
+    crate::impl_fns! {
+        fn png(w: u32, h: u32) -> Vec<u8> => { let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128])); let mut out = std::io::Cursor::new(Vec::new()); img.write_to(&mut out, image::ImageFormat::Png).unwrap(); out.into_inner() };
+        fn test_req_input(model_id: &str, input: PredictInput) -> PredictRequest => PredictRequest { model_id: model_id.into(), input, preset: Some(crate::api::InferencePreset::Balanced), conf: 0.05, iou: 0.7, iou_override: false, max_det: 300, per_class_conf: None, conf_inclusive: false, options: Default::default() };
+        fn test_req(model_id: &str, bytes: Vec<u8>) -> PredictRequest => test_req_input(model_id, PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) });
     }
 
     #[test]

@@ -43,15 +43,17 @@ pub struct CloudState {
     pub reveal_instance: Option<String>,
 }
 
-pub struct ConnectForm {
-    pub id: u64,
+crate::struct_defaults! {
+pub struct ConnectForm => fn new(id: u64, name: Entity<TextInput>) {
+    pub id: u64 = id,
     pub provider: usize,
     pub fields: Vec<Entity<TextInput>>,
-    pub name: Entity<TextInput>,
+    pub name: Entity<TextInput> = name,
     /// The public Colab login example is expanded.
     pub show_command: bool,
     pub submitting: bool,
     pub error: Option<ConnectError>,
+}
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,10 +62,12 @@ pub enum ConnectError {
     Dialog(ApiError),
 }
 
-pub struct Confirm {
-    pub id: String,
+crate::struct_defaults! {
+pub struct Confirm => fn new(id: String) {
+    pub id: String = id,
     pub busy: bool,
     pub error: Option<ApiError>,
+}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,22 +102,9 @@ crate::impl_fns! {
     pub fn parse_hours(s: &str) -> Option<f32> => s.trim().trim_end_matches('h').trim().parse::<f32>().ok().filter(|h| (folo_api::MIN_MAX_HOURS..=folo_api::MAX_MAX_HOURS).contains(h));
     pub fn field_named(fields: &[CloudField], message: &str) -> Option<usize> => { let m = message.to_lowercase(); fields.iter().position(|f| m.contains(&f.key.to_lowercase()) || m.contains(&f.label.to_lowercase())) };
     fn released_id(c: &RunCloud) -> Option<&String> => c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released);
-}
-
-pub fn form_compute(
-    cloud: bool,
-    run_on: Option<&str>,
-    offer: Option<&str>,
-    max_hours: f32,
-) -> Option<Compute> {
-    let (connection_id, offer_id) = (run_on?, offer?);
-    cloud.then(|| Compute {
-        connection_id: connection_id.into(),
-        offer_id: offer_id.into(),
-        max_hours,
-        disk_gb: None,
-        swarm_size: 1,
-    })
+    pub fn form_compute(cloud: bool, run_on: Option<&str>, offer: Option<&str>, max_hours: f32) -> Option<Compute> => { let (connection_id, offer_id) = (run_on?, offer?); cloud.then(|| Compute { connection_id: connection_id.into(), offer_id: offer_id.into(), max_hours, disk_gb: None, swarm_size: 1 }) };
+    /// Lowercase a leading capitalized word while preserving initialisms ("API key", "token").
+    pub fn in_sentence(label: &str) -> String => { let mut c = label.chars(); match (c.next(), c.next()) { (Some(a), Some(b)) if a.is_uppercase() && b.is_lowercase() => a.to_lowercase().chain(label.chars().skip(1)).collect(), _ => label.to_string() } };
 }
 
 pub fn compute_error_field(e: &ApiError) -> Option<ComputeField> {
@@ -139,17 +130,6 @@ pub fn connect_error(provider: &CloudProvider, e: ApiError) -> ConnectError {
     }
 }
 
-/// Lowercase a leading capitalized word while preserving initialisms ("API key", "token").
-pub fn in_sentence(label: &str) -> String {
-    let mut chars = label.chars();
-    match (chars.next(), chars.next()) {
-        (Some(a), Some(b)) if a.is_uppercase() && b.is_lowercase() => {
-            a.to_lowercase().chain(label.chars().skip(1)).collect()
-        }
-        _ => label.to_string(),
-    }
-}
-
 impl FoloApp {
     crate::impl_fns! {
         pub fn cloud_on(&self) -> bool => self.store.has_feature(folo_api::FEATURE_CLOUD);
@@ -170,6 +150,12 @@ impl FoloApp {
         pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => self.ask_confirm(|c| &mut c.disconnect, id, "cd-cancel", window, cx);
         pub fn ask_terminate(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => self.ask_confirm(|c| &mut c.terminate, id, "ct-cancel", window, cx);
         pub fn close_confirm(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { (self.cloud.disconnect, self.cloud.terminate) = (None, None); self.restore_focus(window); cx.notify(); };
+        pub fn reload_cloud(&mut self) => {
+            if !self.cloud.connections.is_loading() { self.cloud.connections = Load::Idle; }
+            if !self.cloud.instances.is_loading() { self.cloud.instances = Load::Idle; }
+        };
+        pub fn instances_missing(&self) -> bool => self.cloud.instances.ready().is_some_and(|list| self.run_instance_ids().iter().any(|id| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id)));
+        pub(crate) fn cloud_connection_bad(&self, conn: &str) -> bool => self.cloud.connections.ready().is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok));
     }
 
     /// List and SSE summaries omit the configured retry budget. Refresh from detail on transitions.
@@ -301,22 +287,6 @@ impl FoloApp {
             .collect()
     }
 
-    pub fn reload_cloud(&mut self) {
-        if !self.cloud.connections.is_loading() {
-            self.cloud.connections = Load::Idle;
-        }
-        if !self.cloud.instances.is_loading() {
-            self.cloud.instances = Load::Idle;
-        }
-    }
-
-    pub fn instances_missing(&self) -> bool {
-        let Some(list) = self.cloud.instances.ready() else { return false };
-        self.run_instance_ids()
-            .iter()
-            .any(|id| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id))
-    }
-
     pub fn ensure_offers(&mut self, connection: &str, refresh: bool, cx: &mut Cx<'_>) {
         if !refresh && self.cloud.offers.get(connection).is_some_and(|l| !l.needs_fetch()) {
             return;
@@ -332,13 +302,6 @@ impl FoloApp {
                 this.world_sync_compute(cx);
             },
         );
-    }
-
-    pub(crate) fn cloud_connection_bad(&self, conn: &str) -> bool {
-        self.cloud
-            .connections
-            .ready()
-            .is_some_and(|l| !l.iter().any(|c| c.id == conn && c.status == CloudConnectionStatus::Ok))
     }
 
     pub fn sync_compute(&mut self, cx: &mut Cx<'_>) {
@@ -432,15 +395,7 @@ impl FoloApp {
         self.remember_focus(window, cx);
         self.cloud.connect_seq += 1;
         let name = cx.new(|cx| TextInput::new("", cx));
-        self.cloud.connect = Some(ConnectForm {
-            id: self.cloud.connect_seq,
-            provider: 0,
-            fields: Vec::new(),
-            name,
-            show_command: false,
-            submitting: false,
-            error: None,
-        });
+        self.cloud.connect = Some(ConnectForm::new(self.cloud.connect_seq, name));
         self.set_connect_provider(0, cx);
         if let Some(first) = self.cloud.connect.as_ref().and_then(|f| f.fields.first()) {
             window.focus(&first.read(cx).focus_handle(cx));
@@ -535,7 +490,7 @@ impl FoloApp {
         cx: &mut Cx<'_>,
     ) {
         self.remember_focus(w, cx);
-        *slot(&mut self.cloud) = Some(Confirm { id, busy: false, error: None });
+        *slot(&mut self.cloud) = Some(Confirm::new(id));
         w.focus(&self.fh(cancel_key, cx));
         cx.notify();
     }

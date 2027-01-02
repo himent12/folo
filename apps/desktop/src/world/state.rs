@@ -52,16 +52,18 @@ impl WorldTab {
     }
 }
 
+crate::struct_defaults! {
 /// Inline form to generate a synthetic world episode dataset.
-pub struct WorldSynthForm {
-    pub seq: u64,
-    pub name: Entity<TextInput>,
+pub struct WorldSynthForm => pub(super) fn new(seq: u64, name: Entity<TextInput>) {
+    pub seq: u64 = seq,
+    pub name: Entity<TextInput> = name,
     pub env_idx: usize,
-    pub episodes_idx: usize,
-    pub steps_idx: usize,
+    pub episodes_idx: usize = 1,
+    pub steps_idx: usize = 1,
     pub res_idx: usize,
     pub submitting: bool,
     pub error: Option<ApiError>,
+}
 }
 
 crate::struct_defaults! {

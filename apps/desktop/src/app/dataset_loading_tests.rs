@@ -16,16 +16,10 @@ use crate::ui::Tone;
 
 const BIG_ID: &str = "ds_8f2c";
 
-fn loaded_all(t: &FoloApp) -> bool {
-    matches!((t.img_len(BIG_ID), t.ds_total(BIG_ID)), (Some(n), Some(tot)) if n == tot)
-        && !t.images_pending(BIG_ID)
-        && t.failed_image_page(BIG_ID).is_none()
-}
-fn fail_p2(api: &MockBackend, code: &'static str, msg: &'static str, transient: bool) {
-    api.fail_images_from_with(IMAGE_PAGE, api_err(code, msg), transient);
-}
-fn first_offset(api: &MockBackend, since: usize) -> Option<u32> {
-    api.image_lists()[since..].first().map(|(_, q)| q.offset)
+crate::impl_fns! {
+    fn loaded_all(t: &FoloApp) -> bool => matches!((t.img_len(BIG_ID), t.ds_total(BIG_ID)), (Some(n), Some(tot)) if n == tot) && !t.images_pending(BIG_ID) && t.failed_image_page(BIG_ID).is_none();
+    fn fail_p2(api: &MockBackend, code: &'static str, msg: &'static str, transient: bool) => api.fail_images_from_with(IMAGE_PAGE, api_err(code, msg), transient);
+    fn first_offset(api: &MockBackend, since: usize) -> Option<u32> => api.image_lists()[since..].first().map(|(_, q)| q.offset);
 }
 
 #[test]

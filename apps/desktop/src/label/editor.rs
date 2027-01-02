@@ -128,13 +128,14 @@ pub enum PendingRouteNav {
     CloseWindow,
 }
 
-/// Exact structural equality for bounding-box lists (bit-exact floats).
-pub fn same_boxes(a: &[BBox], b: &[BBox]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.class == y.class
-                && [x.x1, x.y1, x.x2, x.y2].map(f32::to_bits) == [y.x1, y.y1, y.x2, y.y2].map(f32::to_bits)
-        })
+crate::impl_fns! {
+    /// Exact structural equality for bounding-box lists (bit-exact floats).
+    pub fn same_boxes(a: &[BBox], b: &[BBox]) -> bool => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.class == y.class && [x.x1, x.y1, x.x2, x.y2].map(f32::to_bits) == [y.x1, y.y1, y.x2, y.y2].map(f32::to_bits));
+    fn to_tenths(v: f32) -> i64 => (f64::from(v) * 10.0).round() as i64;
+    fn from_tenths(t: i64) -> f32 => (t as f64 / 10.0) as f32;
+    fn resize_axis(lo: &mut i64, hi: &mut i64, delta: i64, min_span: i64, max_t: i64, mv_lo: bool, mv_hi: bool) => if mv_lo { *lo = lo.saturating_add(delta).clamp(0, (*hi - min_span).max(0)); } else if mv_hi { *hi = hi.saturating_add(delta).clamp((*lo + min_span).min(max_t), max_t); };
+    /// Translates `orig` by `(dx, dy)` preserving its dimensions and clamping inside `[0, img_w] × [0, img_h]`.
+    pub fn apply_box_move(orig: BBox, dx: f32, dy: f32, img_w: f32, img_h: f32) -> BBox => if ![dx, dy, img_w, img_h].iter().all(|v| v.is_finite()) || img_w <= 0.0 || img_h <= 0.0 { orig } else { let (x1, x2) = move_axis(orig.x1, orig.x2, dx, to_tenths(img_w).max(0)); let (y1, y2) = move_axis(orig.y1, orig.y2, dy, to_tenths(img_h).max(0)); BBox { class: orig.class, x1, y1, x2, y2 } };
 }
 
 /// Normalizes and clamps two image-space corner points to `[0, img_w] × [0, img_h]`, rounding to
@@ -167,11 +168,6 @@ pub fn clamp_box_coords(
     Some((x1, y1, x2, y2))
 }
 
-crate::impl_fns! {
-    fn to_tenths(v: f32) -> i64 => (f64::from(v) * 10.0).round() as i64;
-    fn from_tenths(t: i64) -> f32 => (t as f64 / 10.0) as f32;
-}
-
 fn move_axis(orig_lo: f32, orig_hi: f32, delta: f32, max_t: i64) -> (f32, f32) {
     let o1 = to_tenths(orig_lo).clamp(0, max_t);
     let span = (to_tenths(orig_hi).clamp(o1, max_t) - o1).clamp(0, max_t);
@@ -185,24 +181,6 @@ fn move_axis(orig_lo: f32, orig_hi: f32, delta: f32, max_t: i64) -> (f32, f32) {
         }
     }
     (from_tenths(a), from_tenths(b))
-}
-
-fn resize_axis(lo: &mut i64, hi: &mut i64, delta: i64, min_span: i64, max_t: i64, mv_lo: bool, mv_hi: bool) {
-    if mv_lo {
-        *lo = lo.saturating_add(delta).clamp(0, (*hi - min_span).max(0));
-    } else if mv_hi {
-        *hi = hi.saturating_add(delta).clamp((*lo + min_span).min(max_t), max_t);
-    }
-}
-
-/// Translates `orig` by `(dx, dy)` preserving its dimensions and clamping inside `[0, img_w] × [0, img_h]`.
-pub fn apply_box_move(orig: BBox, dx: f32, dy: f32, img_w: f32, img_h: f32) -> BBox {
-    if ![dx, dy, img_w, img_h].iter().all(|v| v.is_finite()) || img_w <= 0.0 || img_h <= 0.0 {
-        return orig;
-    }
-    let (x1, x2) = move_axis(orig.x1, orig.x2, dx, to_tenths(img_w).max(0));
-    let (y1, y2) = move_axis(orig.y1, orig.y2, dy, to_tenths(img_h).max(0));
-    BBox { class: orig.class, x1, y1, x2, y2 }
 }
 
 /// Resizes `orig` by applying pointer `delta = (dx, dy)` to the edge(s) owned by `handle`.
@@ -314,12 +292,6 @@ pub struct LabelEditor {
 }
 
 impl LabelEditor {
-    /// Cancel transient gestures while keeping the draft and its undo history.
-    pub(crate) fn clear_drag(&mut self) {
-        self.end_nudge();
-        (self.drawing, self.transforming, self.hover_handle, self.hover_move) = (None, None, None, false);
-    }
-
     fn set_clean_boxes(&mut self, boxes: Vec<BBox>, clear_history: bool) {
         self.expect_rev = label_box_revision(&boxes);
         self.base = boxes.clone();
@@ -335,17 +307,14 @@ impl LabelEditor {
         self.changed_elsewhere = false;
     }
 
-    fn reconcile_clean(&mut self, clear_switch: bool) {
-        if !self.is_dirty() {
-            self.changed_elsewhere = false;
-            if clear_switch {
-                self.pending_switch = None;
-            }
-            self.expect_rev = label_box_revision(&self.base);
-        }
-    }
-
     crate::impl_fns! {
+        /// Cancel transient gestures while keeping the draft and its undo history.
+        pub(crate) fn clear_drag(&mut self) => { self.end_nudge(); (self.drawing, self.transforming, self.hover_handle, self.hover_move) = (None, None, None, false); };
+        fn reconcile_clean(&mut self, clear_switch: bool) => if !self.is_dirty() { self.changed_elsewhere = false; if clear_switch { self.pending_switch = None; } self.expect_rev = label_box_revision(&self.base); };
+        fn push_history(stack: &mut Vec<Vec<BBox>>, snap: Vec<BBox>) => { stack.push(snap); if stack.len() > MAX_HISTORY { stack.remove(0); } };
+        fn step_history(&mut self, undo: bool) -> bool => { self.clear_drag(); let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) }; let Some(target) = from.pop() else { return false }; Self::push_history(to, std::mem::replace(&mut self.draft, target)); self.draft_gen += 1; self.reconcile_clean(true); true };
+        /// Updates an active Move or Resize drag; returns `true` when active.
+        pub fn update_transform(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) -> bool => match self.transforming.as_mut() { Some(t) if t.start_draft_gen == self.draft_gen => { t.update(cur_img, cur_px); true } Some(_) => { self.transforming = None; false } None => false };
         /// Clears all draft, history, and drag state (on job switch, route exit, or backend reset).
         pub fn reset(&mut self) => *self = Self { draw_class: self.draw_class, draft_gen: self.draft_gen + 1, ..Self::default() };
         /// True when bound to `(job_id, image_id)`.
@@ -401,13 +370,6 @@ impl LabelEditor {
             if !self.changed_elsewhere {
                 self.expect_rev = label_box_revision(&self.base);
             }
-        }
-    }
-
-    fn push_history(stack: &mut Vec<Vec<BBox>>, snap: Vec<BBox>) {
-        stack.push(snap);
-        if stack.len() > MAX_HISTORY {
-            stack.remove(0);
         }
     }
 
@@ -493,17 +455,6 @@ impl LabelEditor {
         true
     }
 
-    fn step_history(&mut self, undo: bool) -> bool {
-        self.clear_drag();
-        let (from, to) =
-            if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some(target) = from.pop() else { return false };
-        Self::push_history(to, std::mem::replace(&mut self.draft, target));
-        self.draft_gen += 1;
-        self.reconcile_clean(true);
-        true
-    }
-
     /// Reverts `draft` back to `base` (undoable for normal edits; clears history on conflict).
     pub fn discard(&mut self) -> bool {
         self.clear_drag();
@@ -522,17 +473,6 @@ impl LabelEditor {
             self.push_edit(base)
         }
     }
-
-    /// Updates an active Move or Resize drag; returns `true` when active.
-    pub fn update_transform(&mut self, cur_img: (f32, f32), cur_px: (f32, f32)) -> bool {
-        let Some(t) = self.transforming.as_mut() else { return false };
-        if t.start_draft_gen != self.draft_gen {
-            self.transforming = None;
-            return false;
-        }
-        t.update(cur_img, cur_px);
-        true
-    }
 }
 
 #[cfg(test)]
@@ -541,23 +481,9 @@ mod tests {
     use crate::api::{LabelImageStatus, LabelSource};
     use folo_ui::size;
 
-    fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
-        BBox { class, x1, y1, x2, y2 }
-    }
-
-    fn sample_image(id: &str, boxes: Vec<BBox>) -> LabelImage {
-        LabelImage {
-            id: id.into(),
-            file: format!("{id}.jpg"),
-            width: 640,
-            height: 480,
-            status: LabelImageStatus::Labeled,
-            boxes,
-            source: Some(LabelSource::Agent),
-            error: None,
-            reviewed: false,
-            provenance: None,
-        }
+    crate::impl_fns! {
+        fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class, x1, y1, x2, y2 };
+        fn sample_image(id: &str, boxes: Vec<BBox>) -> LabelImage => LabelImage { id: id.into(), file: format!("{id}.jpg"), width: 640, height: 480, status: LabelImageStatus::Labeled, boxes, source: Some(LabelSource::Agent), error: None, reviewed: false, provenance: None };
     }
 
     #[test]

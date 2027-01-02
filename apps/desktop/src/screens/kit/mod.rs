@@ -8,11 +8,11 @@ pub use ui::*;
 pub mod prelude {
     pub use super::{
         ClickBgExt, El, S, SelOpts, Str, action_cell, class_name, col, compare_chip_frame,
-        danger_retry_panel, dense_table_panel, dense_table_row, ell_sm, empty_panel, error_note, fit_cols,
-        fmt_pair, form_field, hbetween, hrow, hstack, hwrap, loading_panel, mono_sm, muted_wrap, nbsp_count,
-        panel_col, panel_sub, passing_anchor, right_tnum, row, selectable_row, sm, sm_tnum, sm_wrap,
-        table_head, text_box, titled_loading_panel, tnum_cell, toned_empty_panel, vstack, w_fix, xs, xs_tnum,
-        xs_wrap,
+        danger_retry_panel, dense_table_panel, dense_table_row, dense_th_row, ell_sm, empty_panel,
+        error_note, fit_cols, fmt_pair, form_field, hbetween, hrow, hstack, hwrap, loading_panel, mono_sm,
+        muted_wrap, nbsp_count, panel_col, panel_sub, passing_anchor, right_tnum, row, selectable_row, sm,
+        sm_tnum, sm_wrap, table_head, th_cells, titled_loading_panel, tnum_cell, toned_empty_panel, vstack,
+        w_fix, xs, xs_tnum, xs_wrap,
     };
     pub(crate) use super::{RowKeys, elems};
     pub(crate) use crate::app::Cx;
@@ -183,6 +183,10 @@ crate::impl_fns! {
     pub fn form_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div => vstack(space::S_1).pair(text(ty::SM, t.text_secondary).med().child(label), control);
     /// Dense header or data row aligned with inset, rounded rows.
     pub fn dense_table_row(t: &Theme, gap: f32) -> Div => hstack(gap).h(px(size::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t);
+    /// Appends column headers to `row` (`w == 0.` flexes, `right` right-aligns, else left-aligns).
+    pub fn th_cells(row: Div, t: &Theme, cols: &[(&str, f32, bool)]) -> Div => row.children(cols.iter().map(|&(label, w, right)| { let h = crate::screens::th(t, label); if w == 0. { flex_cell(h) } else if right { right_cell(w, h) } else { fixed_cell(w, h) } }));
+    /// Dense table header row populated from `(label, width, right_aligned)` column specs.
+    pub fn dense_th_row(t: &Theme, gap: f32, cols: &[(&str, f32, bool)]) -> Div => th_cells(dense_table_row(t, gap), t, cols);
     /// Selected rows keep their highlight on hover and press.
     pub fn selectable_row(t: &Theme, gap: f32, key: String, selected: bool) -> S => { let row = hstack(gap).id(key).h(px(size::ROW)).mx(px(space::S_1)).px(px(space::S_3)).rounded(px(radius::MD)); if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) } };
     /// Reserve a minimum width for actions without clipping their labels.
@@ -210,16 +214,9 @@ crate::impl_fns! {
     pub fn class_name(classes: &[String], c: usize) -> String => classes.get(c).cloned().unwrap_or_else(|| format!("class {c}"));
     /// Joins a `(value, unit)` pair from `count_si` or `bytes` with a space.
     pub fn fmt_pair((v, u): (String, &str)) -> String => format!("{v} {u}");
-}
-/// Rounded inline danger notice with icon, message, and optional secondary hint.
-pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div {
-    div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(
-        icon("icons/circle-alert.svg", 14., t.danger_solid),
-        vstack(2.)
-            .min_w_0()
-            .child(sm_wrap(t.danger_text, message))
-            .child_some(hint, |h| sm_wrap(t.text_secondary, h)),
-    )
+    /// Rounded inline danger notice with icon, message, and optional secondary hint.
+    pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div => div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair(icon("icons/circle-alert.svg", 14., t.danger_solid), vstack(2.).min_w_0().child(sm_wrap(t.danger_text, message)).child_some(hint, |h| sm_wrap(t.text_secondary, h)));
+    pub fn text_box(t: &Theme, app: &FoloApp, input: Entity<crate::input::TextInput>, mono: bool, h: f32, window: &Window, cx: &Context<FoloApp>) -> Div => { let focus_fh = input.read(cx).focus_handle(cx); input_box(t, app, input, h, 10., ty::SM.size, mono, false, window, cx).cursor_text().on_mouse_down(folo_ui::MouseButton::Left, cx.listener(move |_, _: &folo_ui::MouseDownEvent, w, cx| { w.focus(&focus_fh); w.prevent_default(); cx.notify(); })) };
 }
 /// Styled `TextInput` container shared by screens, bench forms, and modal dialogs.
 #[allow(clippy::too_many_arguments)]
@@ -254,25 +251,6 @@ pub fn input_box(
         .when(app.ring(&fh, window), |d| d.child(crate::app::focus_ring(t, radius::MD)))
         .child(input)
 }
-pub fn text_box(
-    t: &Theme,
-    app: &FoloApp,
-    input: Entity<crate::input::TextInput>,
-    mono: bool,
-    h: f32,
-    window: &Window,
-    cx: &Context<FoloApp>,
-) -> Div {
-    let focus_fh = input.read(cx).focus_handle(cx);
-    input_box(t, app, input, h, 10., ty::SM.size, mono, false, window, cx).cursor_text().on_mouse_down(
-        folo_ui::MouseButton::Left,
-        cx.listener(move |_, _: &folo_ui::MouseDownEvent, w, cx| {
-            w.focus(&focus_fh);
-            w.prevent_default();
-            cx.notify();
-        }),
-    )
-}
 crate::impl_fns! {
     pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut Window, cx: &mut Cx<'_>) => { let dis_key = format!("{key}-disabled"); if dis && app.fh(key, cx).is_focused(w) { w.focus(&app.fh(dis_key, cx)); } else if !dis && app.fh(&dis_key, cx).is_focused(w) { w.focus(&app.fh(key, cx)); } };
     /// Shell-quotes `path` or returns `tag` plus a manual replacement note if unsafe to quote.
@@ -285,6 +263,8 @@ crate::impl_fns! {
     pub fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> Ordering => cmp_opt(a.filter(|v| v.is_finite()), b.filter(|v| v.is_finite()), desc, f64::total_cmp);
     /// Total fixed width of `base` columns plus enabled `opt` columns (each with 16px gap).
     pub fn fixed_cols_width(base: &[f32], opt: &[(bool, f32)]) -> f32 => base.iter().map(|w| w + 16.).sum::<f32>() + opt.iter().filter(|(on, _)| *on).map(|(_, w)| w + 16.).sum::<f32>();
+    /// Formats coding-agent call/token/cost usage shared by Agent Labeling and RL.
+    pub fn format_usage(u: &LabelUsage) -> String => { let mut parts = vec![counted(u.calls, "call", "calls"), format!("{} in / {} out tok", int(u.input_tokens), int(u.output_tokens))]; if let Some(c) = u.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) { parts.push(format!("${c:.3}")); } parts.join(" · ") };
 }
 
 /// Normalizes text to an ASCII lowercase hyphenated slug capped at `max_len` chars.
@@ -304,17 +284,6 @@ pub fn slugify(raw: &str, max_len: usize, fallback: &str) -> String {
         s.pop();
     }
     if s.is_empty() { fallback.into() } else { s }
-}
-/// Formats coding-agent call/token/cost usage shared by Agent Labeling and RL.
-pub fn format_usage(u: &LabelUsage) -> String {
-    let mut parts = vec![
-        counted(u.calls, "call", "calls"),
-        format!("{} in / {} out tok", int(u.input_tokens), int(u.output_tokens)),
-    ];
-    if let Some(c) = u.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
-        parts.push(format!("${c:.3}"));
-    }
-    parts.join(" · ")
 }
 
 /// Counts how many optional columns (each plus 16px gap) fit alongside `base` + `reserve`.
@@ -393,43 +362,11 @@ impl VirtualList {
         /// Replacing `k` rows and their `k` adjacent gaps with one spacer element (which itself gets one
         /// flex `gap` from its neighbour) requires `k * (row_h + gap) - gap` pixels.
         pub(crate) fn spacer_height(&self, skipped: usize) -> Option<f32> => (skipped > 0).then(|| (skipped as f32 * self.stride() - self.gap).max(0.0));
-    }
-
-    /// Visible row index window `[start..end)` for `scroll_y` and `viewport_h` (including `overscan`).
-    pub(crate) fn visible_range(
-        &self,
-        total: usize,
-        scroll_y: f32,
-        viewport_h: f32,
-    ) -> std::ops::Range<usize> {
-        if total == 0 {
-            return 0..0;
-        }
-        let stride = self.stride();
-        let scroll_y = scroll_y.max(0.0);
-        let viewport_h = viewport_h.max(stride);
-        let first = ((scroll_y - self.pad).max(0.0) / stride).floor() as usize;
-        let last = ((scroll_y + viewport_h - self.pad).max(0.0) / stride).ceil() as usize;
-        first.saturating_sub(self.overscan).min(total)..last.saturating_add(self.overscan).min(total)
-    }
-
-    /// Computes the mounted window using the scroll handle's measured height (or `fallback_h` before
-    /// first layout) with upfront scroll-offset clamping. Returns `0..total` when `accessible` is true.
-    pub(crate) fn window_for(
-        &self,
-        total: usize,
-        scroll: &folo_ui::ScrollHandle,
-        fallback_h: f32,
-        accessible: bool,
-    ) -> std::ops::Range<usize> {
-        if accessible || total == 0 {
-            return 0..total;
-        }
-        let measured_h = f32::from(scroll.bounds().size.height);
-        let viewport_h = if measured_h > 0.0 { measured_h } else { fallback_h };
-        let max_scroll = (self.total_height(total) - viewport_h).max(0.0);
-        let scroll_y = f32::from(-scroll.offset().y).clamp(0.0, max_scroll);
-        self.visible_range(total, scroll_y, viewport_h)
+        /// Visible row index window `[start..end)` for `scroll_y` and `viewport_h` (including `overscan`).
+        pub(crate) fn visible_range(&self, total: usize, scroll_y: f32, viewport_h: f32) -> std::ops::Range<usize> => if total == 0 { 0..0 } else { let (stride, scroll_y, viewport_h) = (self.stride(), scroll_y.max(0.0), viewport_h.max(self.stride())); let first = ((scroll_y - self.pad).max(0.0) / stride).floor() as usize; let last = ((scroll_y + viewport_h - self.pad).max(0.0) / stride).ceil() as usize; first.saturating_sub(self.overscan).min(total)..last.saturating_add(self.overscan).min(total) };
+        /// Computes the mounted window using the scroll handle's measured height (or `fallback_h` before
+        /// first layout) with upfront scroll-offset clamping. Returns `0..total` when `accessible` is true.
+        pub(crate) fn window_for(&self, total: usize, scroll: &folo_ui::ScrollHandle, fallback_h: f32, accessible: bool) -> std::ops::Range<usize> => if accessible || total == 0 { 0..total } else { let measured_h = f32::from(scroll.bounds().size.height); let viewport_h = if measured_h > 0.0 { measured_h } else { fallback_h }; let max_scroll = (self.total_height(total) - viewport_h).max(0.0); self.visible_range(total, f32::from(-scroll.offset().y).clamp(0.0, max_scroll), viewport_h) };
     }
 
     /// Emits spacers and mounted rows for the union of `ranges`, preserving total scroll height.

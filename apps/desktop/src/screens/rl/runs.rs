@@ -5,7 +5,6 @@ use crate::screens::kit::prelude::*;
 
 use crate::api::*;
 use crate::charts::sparkline;
-use crate::screens::th;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 
 use super::{base_kind_tone, run_status_tone};
@@ -27,17 +26,18 @@ impl FoloApp {
             Load::Ready(runs) => {
                 let runs = runs.clone();
                 let selected_id = self.rl.active_run().map(|r| r.id.clone());
-                let head = dense_table_row(t, space::S_3)
-                    .trio(
-                        flex_cell(th(t, "Run")),
-                        fixed_cell(96., th(t, "Status")),
-                        fixed_cell(132., th(t, "Phase")),
-                    )
-                    .trio(
-                        right_cell(76., th(t, "Iters")),
-                        right_cell(84., th(t, "Return")),
-                        right_cell(140., th(t, "Actions")),
-                    );
+                let head = dense_th_row(
+                    t,
+                    space::S_3,
+                    &[
+                        ("Run", 0., false),
+                        ("Status", 96., false),
+                        ("Phase", 132., false),
+                        ("Iters", 76., true),
+                        ("Return", 84., true),
+                        ("Actions", 140., true),
+                    ],
+                );
 
                 let rows: Vec<AnyElement> = runs
                     .into_iter()
@@ -127,20 +127,18 @@ impl FoloApp {
                 panel_col(t)
                     .pair(
                         panel_header(t, "Iteration Metrics").child(spark),
-                        hstack(space::S_3)
-                            .h(px(tsize::ROW_DENSE))
-                            .px(px(space::S_3))
-                            .rule_b(t)
-                            .trio(
-                                fixed_cell(60., th(t, "Iter")),
-                                right_cell(88., th(t, "Return")),
-                                right_cell(88., th(t, "Actor loss")),
-                            )
-                            .trio(
-                                right_cell(88., th(t, "Critic loss")),
-                                right_cell(80., th(t, "Entropy")),
-                                right_cell(76., th(t, "Elapsed")),
-                            ),
+                        th_cells(
+                            hstack(space::S_3).h(px(tsize::ROW_DENSE)).px(px(space::S_3)).rule_b(t),
+                            t,
+                            &[
+                                ("Iter", 60., false),
+                                ("Return", 88., true),
+                                ("Actor loss", 88., true),
+                                ("Critic loss", 88., true),
+                                ("Entropy", 80., true),
+                                ("Elapsed", 76., true),
+                            ],
+                        ),
                     )
                     .children(rows)
             });

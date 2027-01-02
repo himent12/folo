@@ -9,13 +9,14 @@ use folo_ui::{
 
 use crate::theme::{SANS, Theme, alpha, tokens, ty};
 
+crate::struct_defaults! {
 #[derive(Clone, Debug)]
-pub struct DrawBox {
-    pub class: u32,
-    pub x1: f32,
-    pub y1: f32,
-    pub x2: f32,
-    pub y2: f32,
+pub struct DrawBox => pub fn new(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) {
+    pub class: u32 = class,
+    pub x1: f32 = x1,
+    pub y1: f32 = y1,
+    pub x2: f32 = x2,
+    pub y2: f32 = y2,
     pub label: Option<SharedString>,
     pub score: Option<f32>,
     /// Ground truth drawn as a thin dashed outline without a label chip.
@@ -25,23 +26,6 @@ pub struct DrawBox {
     /// Shared-chip group: only the first eligible box placed receives a chip.
     pub one_of: bool,
 }
-
-impl DrawBox {
-    pub fn new(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
-        Self {
-            class,
-            x1,
-            y1,
-            x2,
-            y2,
-            label: None,
-            score: None,
-            truth: false,
-            highlight: false,
-            dim: false,
-            one_of: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,16 +34,10 @@ pub enum Fit {
     Contain,
 }
 
-fn fit_scale(bw: f32, bh: f32, w: f32, h: f32, fit: Fit, zoom: f32) -> Option<f32> {
-    if ![bw, bh, w, h, zoom].into_iter().all(f32::is_finite) || w <= 0. || h <= 0. || zoom <= 0. {
-        return None;
-    }
-    Some(
-        match fit {
-            Fit::Cover => (bw / w).max(bh / h),
-            Fit::Contain => (bw / w).min(bh / h),
-        } * zoom,
-    )
+crate::impl_fns! {
+    fn fit_scale(bw: f32, bh: f32, w: f32, h: f32, fit: Fit, zoom: f32) -> Option<f32> => ([bw, bh, w, h, zoom].into_iter().all(f32::is_finite) && w > 0. && h > 0. && zoom > 0.).then(|| match fit { Fit::Cover => (bw / w).max(bh / h), Fit::Contain => (bw / w).min(bh / h) } * zoom);
+    fn rgba(v: u32) -> Hsla => folo_ui::rgba(v).into();
+    fn run(text: &str, weight: FontWeight, color: Hsla) -> TextRun => TextRun { len: text.len(), font: folo_ui::Font { weight, features: TNUM_FEATURES.clone(), ..folo_ui::font(SANS) }, color, background_color: None, underline: None, strikethrough: None };
 }
 
 /// Clamp pan so at least a 48 px strip of the image stays in view.
@@ -91,17 +69,6 @@ pub fn image_rect(b: Bounds<Pixels>, w: f32, h: f32, fit: Fit, zoom: f32, pan: (
 
 static TNUM_FEATURES: LazyLock<folo_ui::FontFeatures> =
     LazyLock::new(|| folo_ui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
-
-fn run(text: &str, weight: FontWeight, color: Hsla) -> TextRun {
-    TextRun {
-        len: text.len(),
-        font: folo_ui::Font { weight, features: TNUM_FEATURES.clone(), ..folo_ui::font(SANS) },
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }
-}
 
 fn paint_box_outline(
     window: &mut Window,
@@ -434,17 +401,10 @@ impl Chip {
     }
 }
 
-fn rgba(v: u32) -> Hsla {
-    folo_ui::rgba(v).into()
-}
-
-pub fn zoom_step(zoom: f32, pan: (f32, f32), f: f32) -> (f32, (f32, f32)) {
-    let z = (zoom * f).clamp(1.0, 12.0);
-    if z <= 1.0 {
-        return (1.0, (0., 0.));
-    }
-    let k = z / zoom;
-    (z, (pan.0 * k, pan.1 * k))
+crate::impl_fns! {
+    pub fn zoom_step(zoom: f32, pan: (f32, f32), f: f32) -> (f32, (f32, f32)) => { let z = (zoom * f).clamp(1.0, 12.0); if z <= 1.0 { (1.0, (0., 0.)) } else { let k = z / zoom; (z, (pan.0 * k, pan.1 * k)) } };
+    pub fn to_image(bounds: Bounds<Pixels>, (w, h): (f32, f32), fit: Fit, zoom: f32, pan: (f32, f32), p: Point<Pixels>) -> (f32, f32) => { let rect = image_rect(bounds, w, h, fit, zoom, pan); let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height)); if rw <= 0. || rh <= 0. { (-1., -1.) } else { (f32::from(p.x - rect.left()) / rw * w, f32::from(p.y - rect.top()) / rh * h) } };
+    pub fn hit_box(boxes: &[DrawBox], x: f32, y: f32) -> Option<usize> => boxes.iter().enumerate().filter(|(_, b)| x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2).min_by(|a, b| ((a.1.x2 - a.1.x1) * (a.1.y2 - a.1.y1)).total_cmp(&((b.1.x2 - b.1.x1) * (b.1.y2 - b.1.y1)))).map(|(i, _)| i);
 }
 
 pub fn zoom_about(
@@ -476,33 +436,6 @@ pub fn zoom_about(
             f32::from(cursor.y) - fy * f32::from(fresh.size.height) - f32::from(fresh.top()),
         ),
     )
-}
-
-pub fn to_image(
-    bounds: Bounds<Pixels>,
-    (w, h): (f32, f32),
-    fit: Fit,
-    zoom: f32,
-    pan: (f32, f32),
-    p: Point<Pixels>,
-) -> (f32, f32) {
-    let rect = image_rect(bounds, w, h, fit, zoom, pan);
-    let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
-    if rw <= 0. || rh <= 0. {
-        return (-1., -1.);
-    }
-    (f32::from(p.x - rect.left()) / rw * w, f32::from(p.y - rect.top()) / rh * h)
-}
-
-pub fn hit_box(boxes: &[DrawBox], x: f32, y: f32) -> Option<usize> {
-    boxes
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2)
-        .min_by(|a, b| {
-            ((a.1.x2 - a.1.x1) * (a.1.y2 - a.1.y1)).total_cmp(&((b.1.x2 - b.1.x1) * (b.1.y2 - b.1.y1)))
-        })
-        .map(|(i, _)| i)
 }
 
 #[cfg(test)]

@@ -1,28 +1,9 @@
 //! Minimal RFC 3339 (UTC, `Z`) parsing and formatting, plus human durations.
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-fn ymd_hms(t: i64) -> (i64, i64, i64, i64, i64, i64) {
-    let (y, m, d) = civil_from_days(t.div_euclid(86_400));
-    let s = t.rem_euclid(86_400);
-    (y, m, d, s / 3600, s / 60 % 60, s % 60)
+crate::impl_fns! {
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 => { let y = if m <= 2 { y - 1 } else { y }; let era = y.div_euclid(400); let yoe = y - era * 400; let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468 };
+    fn civil_from_days(z: i64) -> (i64, i64, i64) => { let z = z + 719_468; let era = z.div_euclid(146_097); let doe = z - era * 146_097; let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 }); (yoe + era * 400 + i64::from(m <= 2), m, d) };
+    fn ymd_hms(t: i64) -> (i64, i64, i64, i64, i64, i64) => { let (y, m, d) = civil_from_days(t.div_euclid(86_400)); let s = t.rem_euclid(86_400); (y, m, d, s / 3600, s / 60 % 60, s % 60) };
 }
 
 /// Parse `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` to Unix seconds.
@@ -56,16 +37,11 @@ crate::impl_fns! {
     pub fn local_datetime(t: i64) -> String => { let (y, m, d, h, mi, _) = ymd_hms(t + local_offset_at(t)); format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}") };
     /// [`ago`] showing exact seconds under a minute (for live run elapsed displays).
     pub fn ago_live(then: i64, now: i64) -> String => match (now - then).max(0) { d @ 0..60 => format!("{d} s ago"), _ => ago(then, now) };
-}
-
-/// Local deadline: `HH:MM` on the same local day as `now`, else `YYYY-MM-DD HH:MM`.
-pub fn local_deadline(t: i64, now: i64) -> String {
-    let (lt, ln) = (t + local_offset_at(t), now + local_offset_at(now));
-    if lt.div_euclid(86_400) != ln.div_euclid(86_400) {
-        return local_datetime(t);
-    }
-    let s = lt.rem_euclid(86_400);
-    format!("{:02}:{:02}", s / 3600, s / 60 % 60)
+    /// Local deadline: `HH:MM` on the same local day as `now`, else `YYYY-MM-DD HH:MM`.
+    pub fn local_deadline(t: i64, now: i64) -> String => { let (lt, ln) = (t + local_offset_at(t), now + local_offset_at(now)); if lt.div_euclid(86_400) != ln.div_euclid(86_400) { local_datetime(t) } else { let s = lt.rem_euclid(86_400); format!("{:02}:{:02}", s / 3600, s / 60 % 60) } };
+    fn calendar_date(t: i64, offset: i64) -> String => { const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]; let (y, m, dd) = civil_from_days((t + offset).div_euclid(86_400)); format!("{} {dd}, {y}", MONTHS[(m - 1) as usize]) };
+    /// Compact duration: "42s", "12m 05s", "3h 20m".
+    pub fn duration(secs: f64) -> String => match secs.max(0.0).round() as i64 { s if s < 60 => format!("{s}s"), s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60), s => format!("{}h {:02}m", s / 3600, s / 60 % 60) };
 }
 
 #[cfg(windows)]
@@ -140,25 +116,6 @@ pub fn ago(then: i64, now: i64) -> String {
         return format!("{days} d ago");
     }
     calendar_date(then, local_offset_at(then))
-}
-
-fn calendar_date(t: i64, offset: i64) -> String {
-    const MONTHS: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let (y, m, dd) = civil_from_days((t + offset).div_euclid(86_400));
-    format!("{} {dd}, {y}", MONTHS[(m - 1) as usize])
-}
-
-/// Compact duration: "42s", "12m 05s", "3h 20m".
-pub fn duration(secs: f64) -> String {
-    let s = secs.max(0.0).round() as i64;
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m {:02}s", s / 60, s % 60)
-    } else {
-        format!("{}h {:02}m", s / 3600, s / 60 % 60)
-    }
 }
 
 #[cfg(test)]

@@ -129,6 +129,8 @@ crate::impl_fns! {
     fn decode_image(data: ImageData) -> Option<DynamicImage> => match data { ImageData::Rgba { width, height, pixels } => image::RgbaImage::from_raw(width, height, pixels).map(Into::into), ImageData::Encoded(bytes) => decode_upright(&bytes) };
     /// Decode an encoded image upright into a BGRA `RenderImage`, with its size.
     pub fn upright_render(bytes: &[u8]) -> Option<(Arc<RenderImage>, u32, u32)> => { let img = decode_upright(bytes)?; let (w, h) = img.dimensions(); Some((render_image(img)?, w, h)) };
+    /// Decode an encoded image applying JPEG EXIF orientation (matching `folo_data::decode`), in the file's own pixel format.
+    pub fn decode_upright(bytes: &[u8]) -> Option<DynamicImage> => { let mut img = image::load_from_memory(bytes).ok()?; if let Some(o) = folo_data::jpeg_exif_orientation(bytes).and_then(image::metadata::Orientation::from_exif) { img.apply_orientation(o); } Some(img) };
 }
 
 impl ImageCache {
@@ -151,6 +153,10 @@ impl ImageCache {
         fn drop_failed_slot(&mut self, k: &ImgKey) => { self.slots.remove(k); self.order.retain(|o| o != k); };
         /// Manual retry: drop failed slot and reset automatic retry budget.
         pub fn retry(&mut self, k: &ImgKey) => { if self.failed(k) { self.drop_failed_slot(k); } self.failures.remove(k); };
+        /// Clear all slots and return decoded images to drop on the GPU.
+        pub fn clear(&mut self) -> Vec<Arc<RenderImage>> => { self.order.clear(); self.failures.clear(); self.loading.clear(); self.bytes = 0; self.slots.drain().filter_map(|(_, s)| take_ready(s)).collect() };
+        /// Timer-driven retry: drop failed slot if its latest failure still matches `token`.
+        pub fn forget(&mut self, k: &ImgKey, token: u64) => if self.failed(k) && self.failures.get(k).is_some_and(|f| f.token == token) { self.drop_failed_slot(k); if self.failures.len() > Self::BUDGET { let slots = &self.slots; self.failures.retain(|o, _| o == k || slots.contains_key(o)); } };
     }
 
     /// Mark `k` as loading; returns `false` if already present.
@@ -163,15 +169,6 @@ impl ImageCache {
         self.loading.insert(k.clone(), self.next_attempt);
         self.next_attempt += 1;
         true
-    }
-
-    /// Clear all slots and return decoded images to drop on the GPU.
-    pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
-        self.order.clear();
-        self.failures.clear();
-        self.loading.clear();
-        self.bytes = 0;
-        self.slots.drain().filter_map(|(_, s)| take_ready(s)).collect()
     }
 
     /// Evict all slots, attempts, and failure counts for `dataset`; returns freed images.
@@ -227,27 +224,6 @@ impl ImageCache {
         }
         evicted
     }
-
-    /// Timer-driven retry: drop failed slot if its latest failure still matches `token`.
-    pub fn forget(&mut self, k: &ImgKey, token: u64) {
-        if self.failed(k) && self.failures.get(k).is_some_and(|f| f.token == token) {
-            self.drop_failed_slot(k);
-            if self.failures.len() > Self::BUDGET {
-                let slots = &self.slots;
-                self.failures.retain(|o, _| o == k || slots.contains_key(o));
-            }
-        }
-    }
-}
-
-/// Decode an encoded image applying JPEG EXIF orientation (matching `folo_data::decode`), in the file's own pixel format.
-pub fn decode_upright(bytes: &[u8]) -> Option<DynamicImage> {
-    let mut img = image::load_from_memory(bytes).ok()?;
-    if let Some(o) = folo_data::jpeg_exif_orientation(bytes).and_then(image::metadata::Orientation::from_exif)
-    {
-        img.apply_orientation(o);
-    }
-    Some(img)
 }
 
 /// Give low-resolution world pixels crisp edges through the renderer's linear sampler.
@@ -305,21 +281,11 @@ fn render_image(img: DynamicImage) -> Option<Arc<RenderImage>> {
 mod tests {
     use super::*;
 
-    fn key(dataset: &str, image: impl Into<String>, kind: ImgKind) -> ImgKey {
-        ImgKey { dataset: dataset.into(), image: image.into(), kind }
-    }
-
-    fn thumb(i: impl Into<String>) -> ImgKey {
-        key("d", i, ImgKind::Thumb)
-    }
-
-    fn render(w: u32, h: u32) -> Arc<RenderImage> {
-        Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(w, h))]))
-    }
-
-    fn put(c: &mut ImageCache, k: ImgKey, img: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
-        assert!(c.begin(&k));
-        c.finish(k, img)
+    crate::impl_fns! {
+        fn key(dataset: &str, image: impl Into<String>, kind: ImgKind) -> ImgKey => ImgKey { dataset: dataset.into(), image: image.into(), kind };
+        fn thumb(i: impl Into<String>) -> ImgKey => key("d", i, ImgKind::Thumb);
+        fn render(w: u32, h: u32) -> Arc<RenderImage> => Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(w, h))]));
+        fn put(c: &mut ImageCache, k: ImgKey, img: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> => { assert!(c.begin(&k)); c.finish(k, img) };
     }
 
     #[test]

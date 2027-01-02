@@ -40,61 +40,33 @@ pub(crate) const WORLD_SOLVER_LABELS: [&str; WORLD_SOLVERS.len()] = ["Euler", "M
 
 const WORLD_ENV_LABELS: [&str; WORLD_ENV_OPTIONS.len()] = ["Arena", "Breakout", "Drive"];
 
-pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32) -> String {
-    let w = width.unwrap_or(imgsz);
-    let h = height.unwrap_or(imgsz);
-    format!("{w}×{h}")
-}
-
-pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> {
-    let mut out = Vec::new();
-    if memory_channels > 0 {
-        out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).any());
-    }
-    if latent_space {
-        out.push(badge(t, "Latent VAE", Tone::Accent).any());
-    }
-    out
-}
-
-pub(super) fn world_cloud_badge(t: &Theme, cloud: &RunCloud) -> El {
-    let tone = match cloud.phase {
-        CloudPhase::Training => Tone::Accent,
-        CloudPhase::Released => Tone::Neutral,
-        CloudPhase::Unknown => Tone::Warning,
-        _ => Tone::Info,
+crate::impl_fns! {
+    pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32) -> String => format!("{}×{}", width.unwrap_or(imgsz), height.unwrap_or(imgsz));
+    pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> => {
+        let mut out = Vec::new();
+        if memory_channels > 0 { out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).any()); }
+        if latent_space { out.push(badge(t, "Latent VAE", Tone::Accent).any()); }
+        out
     };
-    badge(t, format!("Cloud · {}", cloud.phase.label()), tone).any()
-}
-
-pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String {
-    match v {
-        Some(x) if x.is_finite() => format!("{x:.digits$}"),
-        _ => "–".into(),
-    }
-}
-
-pub(super) fn fmt_pct(v: f32) -> String {
-    if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() }
-}
-
-pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div {
-    hstack(space::S_6)
-        .children(items.iter().map(|(l, v, u)| flex_cell(stat_at(t, l, v.clone(), u, None, KPI_VALUE))))
+    pub(super) fn world_cloud_badge(t: &Theme, cloud: &RunCloud) -> El => badge(t, format!("Cloud · {}", cloud.phase.label()), match cloud.phase { CloudPhase::Training => Tone::Accent, CloudPhase::Released => Tone::Neutral, CloudPhase::Unknown => Tone::Warning, _ => Tone::Info }).any();
+    pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String => match v { Some(x) if x.is_finite() => format!("{x:.digits$}"), _ => "–".into() };
+    pub(super) fn fmt_pct(v: f32) -> String => if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() };
+    pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div => hstack(space::S_6).children(items.iter().map(|(l, v, u)| flex_cell(stat_at(t, l, v.clone(), u, None, KPI_VALUE))));
 }
 
 pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
     let w = space::S_16 * 1.5;
-    let head = dense_table_row(t, space::S_3)
-        .pair(
-            fixed_cell(w, crate::screens::th(t, "Horizon")),
-            right_cell(w, crate::screens::th(t, "PSNR (dB)")),
-        )
-        .trio(
-            right_cell(w, crate::screens::th(t, "SSIM")),
-            right_cell(w, crate::screens::th(t, "MSE")),
-            right_cell(w, crate::screens::th(t, "Δ L1")),
-        );
+    let head = dense_th_row(
+        t,
+        space::S_3,
+        &[
+            ("Horizon", w, false),
+            ("PSNR (dB)", w, true),
+            ("SSIM", w, true),
+            ("MSE", w, true),
+            ("Δ L1", w, true),
+        ],
+    );
     let rows = rollout
         .iter()
         .map(|h| {
@@ -139,19 +111,9 @@ impl FoloApp {
             .any()
     }
 
-    fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El {
-        let help = if self.world.datasets.ready().is_some_and(|list| !list.datasets.is_empty()) {
-            "Train on an episode dataset, then open the model here to try different actions."
-        } else {
-            "Generate episodes in Arena, Breakout or Drive, then train a model to predict what happens next."
-        };
-        empty_panel(
-            t,
-            "icons/layers.svg",
-            "No playable world models yet",
-            help,
-            Some(self.world_setup_action(window, cx)),
-        )
+    crate::impl_fns! {
+        fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El => { let help = if self.world.datasets.ready().is_some_and(|list| !list.datasets.is_empty()) { "Train on an episode dataset, then open the model here to try different actions." } else { "Generate episodes in Arena, Breakout or Drive, then train a model to predict what happens next." }; empty_panel(t, "icons/layers.svg", "No playable world models yet", help, Some(self.world_setup_action(window, cx))) };
+        fn world_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El => self.unsupported_frame(t, "World Models", "world-settings", "This server does not support world models", "World Models require a `folo serve` advertising the `world_models` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.", window, cx);
     }
 
     /// Root World Models screen (`Route::World`).
@@ -209,17 +171,5 @@ impl FoloApp {
 
         let body = vstack(space::S_4).pair(div().w_full().rule_b(&t).child(tab_bar), tab_content);
         self.page_frame(&t, header, body, cx)
-    }
-
-    fn world_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
-        self.unsupported_frame(
-            t,
-            "World Models",
-            "world-settings",
-            "This server does not support world models",
-            "World Models require a `folo serve` advertising the `world_models` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.",
-            window,
-            cx,
-        )
     }
 }

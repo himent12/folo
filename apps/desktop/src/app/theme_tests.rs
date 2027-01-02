@@ -13,42 +13,24 @@ use super::{Route, follow_system_appearance};
 use crate::theme::{Catalog, Mode, ModePref, rgba32, theme, ty};
 use crate::ui::text;
 
-fn night(id: &str, name: &str) -> String {
-    format!(
-        r##"{{"folo_theme":1,"id":"{id}","name":"{name}","mode":"dark","base":"midnight","color":{{"bg":{{"app":"#0B0D12"}}}}}}"##
-    )
-}
-fn on_settings(folder: &Path, width: Option<f32>) -> AppHarness {
-    let mut h = width.map_or_else(AppHarness::open, |w| AppHarness::open_fonts(w, 3200.));
-    let folder = folder.to_path_buf();
-    h.drive(move |t, w, cx| {
-        t.themes = Catalog::load(&folder);
-        if width.is_none() {
-            t.apply_theme(cx);
-        }
-        t.navigate(Route::Settings, w, cx);
-    });
-    h
-}
-fn shown(h: &mut AppHarness) -> (String, Mode, ModePref) {
-    h.act(|t, cx| {
-        let th = theme(cx);
-        assert_eq!(th.mode, t.mode);
-        (th.id.as_str().to_string(), th.mode, t.theme_prefs.mode)
-    })
-}
-fn state(h: &mut AppHarness) -> (String, ModePref, String, String) {
-    let (id, _, mode) = shown(h);
-    let (dark, light) = h.read(|t| (t.theme_prefs.dark.clone(), t.theme_prefs.light.clone()));
-    (id, mode, dark, light)
-}
-fn write_files(dir: &Path, sub: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-    let f = dir.join(sub);
-    std::fs::create_dir_all(&f).unwrap();
-    for (name, body) in files {
-        std::fs::write(f.join(name), body).unwrap();
-    }
-    f
+crate::impl_fns! {
+    fn night(id: &str, name: &str) -> String => format!(r##"{{"folo_theme":1,"id":"{id}","name":"{name}","mode":"dark","base":"midnight","color":{{"bg":{{"app":"#0B0D12"}}}}}}"##);
+    fn on_settings(folder: &Path, width: Option<f32>) -> AppHarness => {
+        let (mut h, folder) = (width.map_or_else(AppHarness::open, |w| AppHarness::open_fonts(w, 3200.)), folder.to_path_buf());
+        h.drive(move |t, w, cx| { t.themes = Catalog::load(&folder); if width.is_none() { t.apply_theme(cx); } t.navigate(Route::Settings, w, cx); });
+        h
+    };
+    fn shown(h: &mut AppHarness) -> (String, Mode, ModePref) => h.act(|t, cx| { let th = theme(cx); assert_eq!(th.mode, t.mode); (th.id.as_str().to_string(), th.mode, t.theme_prefs.mode) });
+    fn state(h: &mut AppHarness) -> (String, ModePref, String, String) => {
+        let ((id, _, mode), (dark, light)) = (shown(h), h.read(|t| (t.theme_prefs.dark.clone(), t.theme_prefs.light.clone())));
+        (id, mode, dark, light)
+    };
+    fn write_files(dir: &Path, sub: &str, files: &[(&str, &str)]) -> std::path::PathBuf => {
+        let f = dir.join(sub);
+        std::fs::create_dir_all(&f).unwrap();
+        for (name, body) in files { std::fs::write(f.join(name), body).unwrap(); }
+        f
+    };
 }
 
 struct GlyphStats {

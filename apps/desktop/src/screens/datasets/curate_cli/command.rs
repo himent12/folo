@@ -22,9 +22,7 @@ cli_enum! {
     }
 }
 impl DatasetTargetFormat {
-    fn default_convert_target(fmt: DatasetFormat) -> Self {
-        if fmt == DatasetFormat::Coco { Self::Yolo } else { Self::Coco }
-    }
+    crate::impl_fns! { fn default_convert_target(fmt: DatasetFormat) -> Self => if fmt == DatasetFormat::Coco { Self::Yolo } else { Self::Coco }; }
 }
 cli_enum! {
     pub enum CocoImageMode {
@@ -70,12 +68,13 @@ pub struct DatasetCliState {
 }
 }
 
-pub fn split_image_count(ds: &Dataset, sp: Split) -> u64 {
-    match sp {
-        Split::Train => ds.splits.train,
-        Split::Val => ds.splits.val,
-        Split::Test => ds.splits.test,
-    }
+crate::impl_fns! {
+    pub fn split_image_count(ds: &Dataset, sp: Split) -> u64 => match sp { Split::Train => ds.splits.train, Split::Val => ds.splits.val, Split::Test => ds.splits.test };
+    fn resolve_output_arg(path: &str, suffix: &str, notes: &mut Vec<String>) -> (String, bool) => if let Some(raw_out) = derive_output_dir(path, suffix) { quote_or_placeholder(&raw_out, "<output>", notes) } else { notes.push(format!("Replace <output-{suffix}> with a new or empty output folder path.")); (format!("<output-{suffix}>"), true) };
+    fn cli_source_format(fmt: DatasetFormat) -> Option<&'static str> => match fmt { DatasetFormat::Auto => None, DatasetFormat::Yolo => Some("yolo"), DatasetFormat::Coco => Some("coco") };
+    fn split_cli_value(sp: Split) -> &'static str => match sp { Split::Train => "train", Split::Val => "val", Split::Test => "test" };
+    fn push_opt(parts: &mut Vec<String>, flag: &str, val: Option<&str>) => if let Some(v) = val { parts.extend([flag.into(), v.into()]); };
+    fn push_flag(parts: &mut Vec<String>, cond: bool, flag: &str) => if cond { parts.push(flag.into()); };
 }
 
 impl DatasetCliState {
@@ -148,47 +147,10 @@ fn quote_or_placeholder(raw: &str, ph: &str, notes: &mut Vec<String>) -> (String
     )
 }
 
-fn resolve_output_arg(path: &str, suffix: &str, notes: &mut Vec<String>) -> (String, bool) {
-    if let Some(raw_out) = derive_output_dir(path, suffix) {
-        quote_or_placeholder(&raw_out, "<output>", notes)
-    } else {
-        notes.push(format!("Replace <output-{suffix}> with a new or empty output folder path."));
-        (format!("<output-{suffix}>"), true)
-    }
-}
-
 const BLOCKED_PLACEHOLDER_REASON: &str =
     "Replace placeholder arguments with shell-quoted paths before running";
 const BLOCKED_COMMA_CLASS_REASON: &str =
     "Selected class contains a comma, which `folo dataset filter` splits into multiple names";
-
-fn cli_source_format(fmt: DatasetFormat) -> Option<&'static str> {
-    match fmt {
-        DatasetFormat::Auto => None,
-        DatasetFormat::Yolo => Some("yolo"),
-        DatasetFormat::Coco => Some("coco"),
-    }
-}
-
-fn split_cli_value(sp: Split) -> &'static str {
-    match sp {
-        Split::Train => "train",
-        Split::Val => "val",
-        Split::Test => "test",
-    }
-}
-
-fn push_opt(parts: &mut Vec<String>, flag: &str, val: Option<&str>) {
-    if let Some(v) = val {
-        parts.extend([flag.into(), v.into()]);
-    }
-}
-
-fn push_flag(parts: &mut Vec<String>, cond: bool, flag: &str) {
-    if cond {
-        parts.push(flag.into());
-    }
-}
 
 /// Builds a verified, shell-safe `folo dataset` CLI command matching `crates/folo-cli/src/cli/dataset.rs`.
 pub fn build_dataset_cli(ds: &Dataset, state: &DatasetCliState) -> BuiltDatasetCli {

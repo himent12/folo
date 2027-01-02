@@ -28,17 +28,8 @@ crate::impl_fns! {
     pub fn alpha(c: Hsla, a: f32) -> Hsla => Hsla { a, ..c };
     /// Scale `c`'s own opacity by `f` (for translucent tokens such as `line.*`).
     pub fn fade(c: Hsla, f: f32) -> Hsla => Hsla { a: c.a * f, ..c };
-}
-
-/// Composite `top` over `base` (both may be translucent).
-pub fn over(base: Hsla, top: Hsla) -> Hsla {
-    let (b, t): (Rgba, Rgba) = (base.into(), top.into());
-    let a = t.a + b.a * (1.0 - t.a);
-    if a <= 0.0 {
-        return base;
-    }
-    let ch = |tc: f32, bc: f32| (tc * t.a + bc * b.a * (1.0 - t.a)) / a;
-    Rgba { r: ch(t.r, b.r), g: ch(t.g, b.g), b: ch(t.b, b.b), a }.into()
+    /// Composite `top` over `base` (both may be translucent).
+    pub fn over(base: Hsla, top: Hsla) -> Hsla => { let (b, t): (Rgba, Rgba) = (base.into(), top.into()); let a = t.a + b.a * (1.0 - t.a); if a <= 0.0 { base } else { let ch = |tc: f32, bc: f32| (tc * t.a + bc * b.a * (1.0 - t.a)) / a; Rgba { r: ch(t.r, b.r), g: ch(t.g, b.g), b: ch(t.b, b.b), a }.into() } };
 }
 
 /// A resolved mode: what the app shows now (`ModePref` holds the user's choice, including System).
@@ -66,21 +57,11 @@ pub struct ThemeId {
 
 impl ThemeId {
     pub const MAX: usize = 40;
-
-    /// Returns `None` unless `id` is 1–40 of `a-z`, `0-9`, `-`, starting with a letter or digit.
-    pub fn new(id: &str) -> Option<Self> {
-        let ok = !id.is_empty()
-            && id.len() <= Self::MAX
-            && !id.starts_with('-')
-            && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        ok.then(|| {
-            let mut bytes = [0; Self::MAX];
-            bytes[..id.len()].copy_from_slice(id.as_bytes());
-            Self { len: id.len() as u8, bytes }
-        })
+    crate::impl_fns! {
+        /// Returns `None` unless `id` is 1–40 of `a-z`, `0-9`, `-`, starting with a letter or digit.
+        pub fn new(id: &str) -> Option<Self> => (!id.is_empty() && id.len() <= Self::MAX && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then(|| { let mut bytes = [0; Self::MAX]; bytes[..id.len()].copy_from_slice(id.as_bytes()); Self { len: id.len() as u8, bytes } });
+        pub fn as_str(&self) -> &str => std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default();
     }
-
-    crate::impl_fns! { pub fn as_str(&self) -> &str => std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default(); }
 }
 
 impl std::fmt::Debug for ThemeId {
@@ -138,22 +119,7 @@ impl Theme {
         pub fn shadow_sm(&self) -> Vec<BoxShadow> => self.shadow(tokens::shadow::DARK_SM, tokens::shadow::LIGHT_SM);
         /// Loss component colours `(box, cls, dfl, total)`.
         pub fn loss_colors(&self) -> [Hsla; 4] => { let s = self.chart_series; [s[1], s[4], s[3], self.text_primary] };
-    }
-
-    fn shadow(
-        &self,
-        dark: &[(f32, f32, f32, f32, u32)],
-        light: &[(f32, f32, f32, f32, u32)],
-    ) -> Vec<BoxShadow> {
-        (if self.is_dark() { dark } else { light })
-            .iter()
-            .map(|&(x, y, blur, spread, c)| BoxShadow {
-                color: rgba32(c),
-                offset: point(px(x), px(y)),
-                blur_radius: px(blur),
-                spread_radius: px(spread),
-            })
-            .collect()
+        fn shadow(&self, dark: &[(f32, f32, f32, f32, u32)], light: &[(f32, f32, f32, f32, u32)]) -> Vec<BoxShadow> => (if self.is_dark() { dark } else { light }).iter().map(|&(x, y, blur, spread, c)| BoxShadow { color: rgba32(c), offset: point(px(x), px(y)), blur_radius: px(blur), spread_radius: px(spread) }).collect();
     }
 }
 
@@ -193,22 +159,14 @@ impl From<Mode> for ModePref {
     }
 }
 
+crate::struct_defaults! {
 /// Stored user theme preference: mode and per-mode theme ids (unknown ids stay stored).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemePrefs {
-    pub mode: ModePref,
-    pub dark: String,
-    pub light: String,
+    pub mode: ModePref = ModePref::Dark,
+    pub dark: String = Mode::Dark.default_theme().into(),
+    pub light: String = Mode::Light.default_theme().into(),
 }
-
-impl Default for ThemePrefs {
-    fn default() -> Self {
-        Self {
-            mode: ModePref::Dark,
-            dark: Mode::Dark.default_theme().into(),
-            light: Mode::Light.default_theme().into(),
-        }
-    }
 }
 
 impl ThemePrefs {
@@ -221,20 +179,8 @@ impl ThemePrefs {
         pub fn pick(&mut self, mode: Mode, id: &str) => { *match mode { Mode::Dark => &mut self.dark, Mode::Light => &mut self.light } = id.to_string(); if self.mode != ModePref::System { self.mode = mode.into(); } };
         /// Toggle to the opposite explicit mode (Dark/Light).
         pub fn toggle(&mut self, system_dark: bool) => self.mode = match self.mode_now(system_dark) { Mode::Dark => ModePref::Light, Mode::Light => ModePref::Dark };
-    }
-
-    /// Apply `--theme`: a mode name or a theme id in `catalog`. Returns `false` if unrecognized.
-    pub fn apply_arg(&mut self, arg: &str, catalog: &Catalog) -> bool {
-        if let Some(m) = ModePref::parse(arg) {
-            self.mode = m;
-        } else if let Some(e) = catalog.get(arg) {
-            let mode = e.mode;
-            self.pick(mode, arg);
-            self.mode = mode.into();
-        } else {
-            return false;
-        }
-        true
+        /// Apply `--theme`: a mode name or a theme id in `catalog`. Returns `false` if unrecognized.
+        pub fn apply_arg(&mut self, arg: &str, catalog: &Catalog) -> bool => if let Some(m) = ModePref::parse(arg) { self.mode = m; true } else if let Some(e) = catalog.get(arg) { let mode = e.mode; self.pick(mode, arg); self.mode = mode.into(); true } else { false };
     }
 }
 
@@ -365,36 +311,16 @@ impl Catalog {
         pub fn custom(&self) -> impl Iterator<Item = &ThemeEntry> => self.entries.iter().filter(|e| e.custom);
         /// Resolve `prefs` into the active [`Theme`] given OS appearance `system_dark`.
         pub fn resolve(&self, prefs: &ThemePrefs, system_dark: bool) -> Theme => self.entry_for(prefs, prefs.mode_now(system_dark)).theme();
-    }
-
-    /// Summary tags for a custom theme (`["Dark", "based on Midnight"]`, omitting default bases).
-    pub fn facts(&self, e: &ThemeEntry) -> Vec<String> {
-        let mut facts = vec![if e.mode == Mode::Dark { "Dark" } else { "Light" }.to_string()];
-        if let Some(base) = self.get(&e.base).filter(|b| !b.custom && b.id != e.mode.default_theme()) {
-            facts.push(format!("based on {}", base.name));
-        }
-        facts
-    }
-
-    /// Entry shown for `mode`: the stored id if present in `mode`, else the mode's default.
-    pub fn entry_for(&self, prefs: &ThemePrefs, mode: Mode) -> &ThemeEntry {
-        let id = prefs.slot(mode);
-        self.of_mode(mode)
-            .find(|e| e.id == id)
-            .or_else(|| self.get(mode.default_theme()))
-            .expect("the default themes are built in")
+        /// Summary tags for a custom theme (`["Dark", "based on Midnight"]`, omitting default bases).
+        pub fn facts(&self, e: &ThemeEntry) -> Vec<String> => { let mut facts = vec![if e.mode == Mode::Dark { "Dark" } else { "Light" }.to_string()]; if let Some(base) = self.get(&e.base).filter(|b| !b.custom && b.id != e.mode.default_theme()) { facts.push(format!("based on {}", base.name)); } facts };
+        /// Entry shown for `mode`: the stored id if present in `mode`, else the mode's default.
+        pub fn entry_for(&self, prefs: &ThemePrefs, mode: Mode) -> &ThemeEntry => { let id = prefs.slot(mode); self.of_mode(mode).find(|e| e.id == id).or_else(|| self.get(mode.default_theme())).expect("the default themes are built in") };
     }
 }
 
-/// Read and parse one theme file, stopping one byte past [`MAX_FILE`].
-pub(super) fn read_theme(path: &Path) -> Result<custom::CustomTheme, String> {
-    let io_err = |e| format!("(file): couldn't read ({e})");
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).map_err(io_err)?.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(io_err)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err("(file): larger than 1 MB; not a theme".into());
-    }
-    custom::parse_bytes(&bytes)
+crate::impl_fns! {
+    /// Read and parse one theme file, stopping one byte past [`MAX_FILE`].
+    pub(super) fn read_theme(path: &Path) -> Result<custom::CustomTheme, String> => { let io_err = |e| format!("(file): couldn't read ({e})"); let mut bytes = Vec::new(); std::fs::File::open(path).map_err(io_err)?.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(io_err)?; if bytes.len() as u64 > MAX_FILE { return Err("(file): larger than 1 MB; not a theme".into()); } custom::parse_bytes(&bytes) };
 }
 
 #[cfg(test)]

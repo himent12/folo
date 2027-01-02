@@ -12,7 +12,10 @@ crate::impl_fns! {
     pub(super) fn ok_json(body: &str) -> Vec<u8> => json("200 OK", body);
     pub(super) fn no_content() -> Vec<u8> => http_resp("204 No Content", "", "");
     pub(super) fn png_resp(body: &[u8]) -> Vec<u8> => http_resp("200 OK", "content-type: image/png\r\n", body);
+    pub(super) fn sse_resp(body: &str) -> Vec<u8> => http_resp("200 OK", "content-type: text/event-stream\r\n", body);
     pub(super) fn req_body_json(raw: String) -> serde_json::Value => serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    pub(super) fn recv_json(rx: &Receiver<String>, prefix: &str) -> serde_json::Value => { let raw = rx.recv().unwrap(); assert!(raw.starts_with(prefix), "expected prefix {prefix:?}, got {raw:?}"); req_body_json(raw) };
+    pub(super) fn canned_api(responses: Vec<Vec<u8>>) -> (HttpBackend, Receiver<String>) => { let (url, rx) = canned_server(responses); (HttpBackend::new(&url), rx) };
     pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) => { let got = rx.recv().unwrap(); assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}"); };
     pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) => { let got = rx.recv().unwrap(); assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}"); };
     pub(super) fn assert_api(rx: &Receiver<String>, method: &str, path: &str) => assert_req_line(rx, &format!("{method} /api{path} HTTP/1.1"));
@@ -96,18 +99,13 @@ pub(super) fn http_resp(status: &str, headers: &str, body: impl AsRef<[u8]>) -> 
 fn preemption_retries_are_only_sent_when_creating_a_supported_cloud_run() {
     let run = crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap();
     let created = json("201 Created", &serde_json::to_string(&run).unwrap());
-    let (url, rx) = canned_server(vec![
+    let (api, rx) = canned_api(vec![
         created.clone(),
         created.clone(),
         created,
         json("400 Bad Request", r#"{"code":"invalid_config","message":"test estimate"}"#),
     ]);
-    let api = HttpBackend::new(&url);
-    let read = |path: &str| {
-        let request = rx.recv().unwrap();
-        assert!(request.starts_with(&format!("POST /api/{path} ")));
-        req_body_json(request)
-    };
+    let read = |path: &str| recv_json(&rx, &format!("POST /api/{path} "));
     let mut config = run.config;
     config.compute = None;
     api.create_run_with_options(config.clone(), Some("folo2-n"), Some(0)).unwrap();
@@ -127,44 +125,41 @@ fn preemption_retries_are_only_sent_when_creating_a_supported_cloud_run() {
 
 #[test]
 fn cloud_retry_status_comes_from_run_detail_and_preserves_zero() {
-    let (url, rx) = canned_server(vec![
-        json("200 OK", r#"{"id":"run","cloud_preemption":{"max_retries":0,"retries":0,"recovering":false}}"#),
-        json("200 OK", r#"{"id":"run"}"#),
+    let (api, rx) = canned_api(vec![
+        ok_json(r#"{"id":"run","cloud_preemption":{"max_retries":0,"retries":0,"recovering":false}}"#),
+        ok_json(r#"{"id":"run"}"#),
     ]);
-    let api = HttpBackend::new(&url);
     assert_eq!(api.run_preemption("run").unwrap().unwrap().max_retries, 0);
-    assert!(rx.recv().unwrap().starts_with("GET /api/runs/run "));
+    assert_req(&rx, "GET /api/runs/run ");
     assert_eq!(api.run_preemption("run").unwrap(), None);
 }
 
 #[test]
 fn path_segments_are_encoded() {
-    assert_eq!(seg("ds_8f2c"), "ds_8f2c");
-    assert_eq!(seg("a b/c"), "a%20b%2Fc");
+    assert_eq!((seg("ds_8f2c"), seg("a b/c")), ("ds_8f2c".into(), "a%20b%2Fc".into()));
 }
 
 #[test]
 fn image_routes_escape_segments_and_keep_queries_separate() {
     let png = b"\x89PNG\r\n\x1a\nencoded";
-    let mut responses = vec![json("200 OK", r#"{"total":0,"episodes":[]}"#)];
+    let mut responses = vec![ok_json(r#"{"total":0,"episodes":[]}"#)];
     responses.extend(std::iter::repeat_n(png_resp(png), 5));
-    let (url, reqs) = canned_server(responses);
-    let api = HttpBackend::new(&url);
+    let (api, reqs) = canned_api(responses);
     assert_eq!(api.world_episodes("a/b", None, 3, 5).unwrap().total, 0);
-    assert_req_line(&reqs, "GET /api/world/datasets/a%2Fb/episodes?offset=3&limit=5 HTTP/1.1");
-    let check = |result: ApiResult<ImageData>, line| {
+    assert_api(&reqs, "GET", "/world/datasets/a%2Fb/episodes?offset=3&limit=5");
+    let check = |result: ApiResult<ImageData>, path| {
         assert!(matches!(result.unwrap(), ImageData::Encoded(bytes) if bytes == png));
-        assert_req_line(&reqs, line);
+        assert_api(&reqs, "GET", path);
     };
-    check(api.world_session_frame("s/1", "k?"), "GET /api/world/sessions/s%2F1/frames/k%3F HTTP/1.1");
-    check(api.image("d", "a b", None), "GET /api/datasets/d/images/a%20b HTTP/1.1");
-    check(api.label_image("j", "a#b", Some(96)), "GET /api/label/jobs/j/images/a%23b?thumb=96 HTTP/1.1");
+    check(api.world_session_frame("s/1", "k?"), "/world/sessions/s%2F1/frames/k%3F");
+    check(api.image("d", "a b", None), "/datasets/d/images/a%20b");
+    check(api.label_image("j", "a#b", Some(96)), "/label/jobs/j/images/a%23b?thumb=96");
     check(
         api.bench_image("b", "i", Some(("a&b", 2)), Some(64)),
-        "GET /api/bench/benchmarks/b/images/i?condition=a%26b&severity=2&thumb=64 HTTP/1.1",
+        "/bench/benchmarks/b/images/i?condition=a%26b&severity=2&thumb=64",
     );
     assert_eq!(api.rl_env_preview("r/1", 42).unwrap(), png);
-    assert_req_line(&reqs, "GET /api/rl/envs/r%2F1/preview?seed=42 HTTP/1.1");
+    assert_api(&reqs, "GET", "/rl/envs/r%2F1/preview?seed=42");
 }
 
 #[test]
@@ -256,12 +251,11 @@ fn sse_frames_split_into_events() {
 
 #[test]
 fn weights_revalidate_by_etag_and_a_cut_download_is_unreachable() {
-    let (url, requests) = canned_server(vec![
+    let (api, requests) = canned_api(vec![
         http_resp("200 OK", "etag: \"w1\"\r\n", "FOLO"),
         b"HTTP/1.1 304 Not Modified\r\netag: \"w1\"\r\nconnection: close\r\n\r\n".to_vec(),
         b"HTTP/1.1 200 OK\r\netag: \"w2\"\r\ncontent-length: 100\r\nconnection: close\r\n\r\nFOLO".to_vec(),
     ]);
-    let api = HttpBackend::new(&url);
     let w = api.model_weights("m_1", None).unwrap().expect("weights");
     assert_eq!((w.bytes.as_slice(), w.etag.as_str()), (&b"FOLO"[..], "\"w1\""));
     let first = requests.recv().unwrap();
@@ -281,47 +275,45 @@ fn cloud_calls_hit_their_paths_and_decode() {
     let instance = format!(
         r#"{{ "id": "ci_1", "connection_id": "cc_1", "provider": "runpod", "provider_ref": "abc123", "name": "folo-run_1-4c1a", "run_id": "run_1", "offer": {offer}, "status": "terminating", "created": "2026-11-08T06:00:00Z", "ended": null, "deadline": "2026-11-08T18:00:00Z", "cost_usd": 0.42, "error": null }}"#
     );
-    let (url, reqs) = canned_server(vec![
-        json(
-            "200 OK",
+    let (api, reqs) = canned_api(vec![
+        ok_json(
             r#"{ "providers": [{ "id": "runpod", "name": "RunPod", "about": "GPU pods rented by the hour.", "docs_url": "https://www.runpod.io/console/user/settings", "fields": [{ "key": "api_key", "label": "API key", "secret": true, "required": true }], "provisions": true, "self_terminates": true }] }"#,
         ),
-        json("200 OK", &format!(r#"{{ "connections": [{conn}] }}"#)),
+        ok_json(&format!(r#"{{ "connections": [{conn}] }}"#)),
         json("201 Created", conn),
-        json("200 OK", conn),
-        http_resp("204 No Content", "", ""),
-        json("200 OK", &format!(r#"{{ "offers": [{offer}], "fetched": "2026-11-08T07:00:00Z" }}"#)),
-        json("200 OK", &format!(r#"{{ "instances": [{instance}] }}"#)),
-        json("200 OK", &instance),
+        ok_json(conn),
+        no_content(),
+        ok_json(&format!(r#"{{ "offers": [{offer}], "fetched": "2026-11-08T07:00:00Z" }}"#)),
+        ok_json(&format!(r#"{{ "instances": [{instance}] }}"#)),
+        ok_json(&instance),
         json(
             "409 Conflict",
             r#"{ "error": { "code": "connection_in_use", "message": "this connection has a live instance", "hint": "terminate it first" } }"#,
         ),
     ]);
-    let api = HttpBackend::new(&url);
     let providers = api.cloud_providers().unwrap();
     assert!(providers[0].fields[0].secret && providers[0].provisions);
-    assert_req_line(&reqs, "GET /api/cloud/providers HTTP/1.1");
+    assert_api(&reqs, "GET", "/cloud/providers");
     assert_eq!(api.cloud_connections().unwrap()[0].balance_usd, Some(42.17));
-    assert_req_line(&reqs, "GET /api/cloud/connections HTTP/1.1");
+    assert_api(&reqs, "GET", "/cloud/connections");
     let req = ConnectCloud {
         provider: "runpod".into(),
         name: String::new(),
         values: [("api_key".into(), "rpa_x".into())].into(),
     };
     assert_eq!(api.connect_cloud(&req).unwrap().id, "cc_1");
-    assert_req_line(&reqs, "POST /api/cloud/connections HTTP/1.1");
+    assert_api(&reqs, "POST", "/cloud/connections");
     assert_eq!(api.check_cloud("cc_1").unwrap().status, CloudConnectionStatus::Ok);
-    assert_req_line(&reqs, "POST /api/cloud/connections/cc_1/check HTTP/1.1");
+    assert_api(&reqs, "POST", "/cloud/connections/cc_1/check");
     api.disconnect_cloud("cc_1").unwrap();
-    assert_req_line(&reqs, "DELETE /api/cloud/connections/cc_1 HTTP/1.1");
+    assert_api(&reqs, "DELETE", "/cloud/connections/cc_1");
     let offers = api.cloud_offers("cc_1", true).unwrap();
     assert_eq!((offers.offers[0].gpu_count, offers.offers[0].availability), (1, CloudAvailability::High));
-    assert_req_line(&reqs, "GET /api/cloud/connections/cc_1/offers?refresh=true HTTP/1.1");
+    assert_api(&reqs, "GET", "/cloud/connections/cc_1/offers?refresh=true");
     assert_eq!(api.cloud_instances().unwrap()[0].status, CloudInstanceStatus::Terminating);
-    assert_req_line(&reqs, "GET /api/cloud/instances HTTP/1.1");
+    assert_api(&reqs, "GET", "/cloud/instances");
     assert_eq!(api.terminate_instance("ci_1").unwrap().cost_usd, Some(0.42));
-    assert_req_line(&reqs, "DELETE /api/cloud/instances/ci_1 HTTP/1.1");
+    assert_api(&reqs, "DELETE", "/cloud/instances/ci_1");
     let busy = api.disconnect_cloud("cc_1").unwrap_err();
     assert_eq!(
         (busy.code.as_str(), busy.message.as_str(), busy.hint.as_deref()),
@@ -331,7 +323,7 @@ fn cloud_calls_hit_their_paths_and_decode() {
 
 #[test]
 fn a_pasted_or_bare_server_address_still_connects() {
-    let (url, reqs) = canned_server(vec![json("200 OK", r#"{"providers":[]}"#); 2]);
+    let (url, reqs) = canned_server(vec![ok_json(r#"{"providers":[]}"#); 2]);
     assert!(HttpBackend::new(&format!(" {url}/\r\n")).cloud_providers().is_ok());
     assert_req(&reqs, "GET /api/cloud/providers ");
     let bare = url.trim_start_matches("http://");
@@ -351,12 +343,11 @@ fn unreachable_server_is_a_clean_error() {
 
 #[test]
 fn a_body_cut_off_midway_is_unreachable_and_a_bad_body_is_not() {
-    let (url, _) = canned_server(vec![
+    let (api, _) = canned_api(vec![
         b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 100\r\n\r\n[{\"id\":".to_vec(),
-        json("200 OK", "not json"),
-        json("200 OK", "[{\"id\":"),
+        ok_json("not json"),
+        ok_json("[{\"id\":"),
     ]);
-    let api = HttpBackend::new(&url);
     let errors: Vec<ApiError> = (0..3).map(|_| api.datasets().unwrap_err()).collect();
     let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
     assert_eq!(codes, ["server_unreachable", "bad_response", "bad_response"]);
@@ -375,10 +366,10 @@ fn an_address_that_answers_but_not_as_folo_serve_says_so() {
     };
     let (url, reqs) = canned_server(vec![
         page("200 OK"),
-        json("200 OK", r#"{ "ok": true }"#),
+        ok_json(r#"{ "ok": true }"#),
         page("404 Not Found"),
-        json("200 OK", &health("ok")),
-        json("200 OK", &health("down")),
+        ok_json(&health("ok")),
+        ok_json(&health("down")),
         page("403 Forbidden"),
         page("500 Internal Server Error"),
         json(
@@ -502,7 +493,7 @@ fn an_address_that_is_not_one_says_so_instead_of_blaming_the_server() {
 fn a_token_server_says_what_works_instead_of_asking_for_a_header() {
     let body = r#"{ "error": { "code": "unauthorized", "message": "this server needs a token: send `Authorization: Bearer <token>`", "hint": "send the token the server was started with" } }"#;
     let (url, _) = canned_server(vec![
-        json("200 OK", r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#),
+        ok_json(r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#),
         json("401 Unauthorized", body),
         http_resp("401 Unauthorized", "", ""),
     ]);
@@ -511,7 +502,7 @@ fn a_token_server_says_what_works_instead_of_asking_for_a_header() {
         canned_server(vec![http_resp("200 OK", "content-type: text/html\r\n", "<html></html>\r\n")]);
     assert_eq!(probe(&page), Probe::Answered);
     let (down, _) =
-        canned_server(vec![json("200 OK", r#"{ "status": "down", "version": "0.1.0", "mock": false }"#)]);
+        canned_server(vec![ok_json(r#"{ "status": "down", "version": "0.1.0", "mock": false }"#)]);
     assert_eq!(probe(&down), Probe::Answered);
     let api = HttpBackend::new(&url);
     for e in [api.system().unwrap_err(), api.datasets().unwrap_err()] {
@@ -550,7 +541,7 @@ fn a_server_behind_a_proxy_is_found_although_its_port_is_closed_here() {
         let _ = tx.send(head());
         let _ = sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
         let _ = head();
-        let _ = sock.write_all(&json("200 OK", r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#));
+        let _ = sock.write_all(&ok_json(r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#));
     });
     let url = format!("http://{closed}");
     assert_eq!(super::server::probe_through(&url, Some(ureq::Proxy::new(&proxy_url).unwrap())), Probe::Folo);
@@ -561,7 +552,7 @@ fn a_server_behind_a_proxy_is_found_although_its_port_is_closed_here() {
 
 #[test]
 fn closing_asks_the_apps_server_for_its_runs_and_tells_no_answer_apart() {
-    let (url, reqs) = canned_server(vec![json("200 OK", r#"{ "runs": [] }"#), Vec::new()]);
+    let (url, reqs) = canned_server(vec![ok_json(r#"{ "runs": [] }"#), Vec::new()]);
     assert_eq!(runs_now(&url).map(|r| r.len()), Some(0));
     assert_req(&reqs, "GET /api/runs ");
     assert!(runs_now(&url).is_none());
@@ -660,17 +651,16 @@ fn label_calls_hit_their_paths_page_and_decode_sse_and_conflicts() {
     let img1 = r#"{"id":"li_1","file":"a.jpg","width":640,"height":480,"status":"labeled","boxes":[{"class":0,"x1":10.0,"y1":20.0,"x2":100.0,"y2":120.0}],"source":"agent","error":null,"reviewed":false}"#;
     let img2 = r#"{"id":"li_2","file":"b.jpg","width":640,"height":480,"status":"pending","boxes":[],"source":null,"error":null,"reviewed":false}"#;
     let sse = format!("event: job\ndata: {job_json}\n\nevent: reload\ndata: {{}}\n\n");
-    let (url, reqs) = canned_server(vec![
-        json("200 OK", job_json),
-        json("200 OK", &format!(r#"{{"images":[{img1}],"total":2}}"#)),
-        json("200 OK", &format!(r#"{{"images":[{img2}],"total":2}}"#)),
+    let (api, reqs) = canned_api(vec![
+        ok_json(job_json),
+        ok_json(&format!(r#"{{"images":[{img1}],"total":2}}"#)),
+        ok_json(&format!(r#"{{"images":[{img2}],"total":2}}"#)),
         json(
             "409 Conflict",
             r#"{"error":{"code":"label_boxes_changed","message":"This image's boxes changed since you opened it."}}"#,
         ),
-        http_resp("200 OK", "content-type: text/event-stream\r\n", &sse),
+        sse_resp(&sse),
     ]);
-    let api = HttpBackend::new(&url);
     let update = UpdateLabelJob {
         name: Some("street".into()),
         expect: Some(folo_api::LabelJobExpectation { name: Some("road".into()), ..Default::default() }),
@@ -678,15 +668,9 @@ fn label_calls_hit_their_paths_page_and_decode_sse_and_conflicts() {
     };
     let job = api.update_label_job("lb_1", &update).unwrap();
     assert_eq!(job.classes, ["car", "person"]);
-    let request = reqs.recv().unwrap();
-    assert!(request.starts_with("PUT /api/label/jobs/lb_1 "));
-    let (_, payload) = request.split_once("\r\n\r\n").unwrap();
-    let sent: UpdateLabelJob = serde_json::from_str(payload).unwrap();
-    assert_eq!(sent, update);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(payload).unwrap(),
-        serde_json::json!({"name": "street", "expect": {"name": "road"}})
-    );
+    let payload = recv_json(&reqs, "PUT /api/label/jobs/lb_1 ");
+    assert_eq!(serde_json::from_value::<UpdateLabelJob>(payload.clone()).unwrap(), update);
+    assert_eq!(payload, serde_json::json!({"name": "street", "expect": {"name": "road"}}));
     let page = api.label_images("lb_1", 0, 1000).unwrap();
     assert_eq!(
         (page.total, page.images.len(), page.images[0].id.as_str(), page.images[1].id.as_str()),
@@ -719,13 +703,7 @@ fn label_calls_hit_their_paths_page_and_decode_sse_and_conflicts() {
 fn external_bench_entry_parts_and_finish_hit_their_paths() {
     let open = r#"{"id":"be_ext1","bench_id":"bn_1","name":"yolo26n","contestant":{"kind":"external"},"status":"running","created":"2026-01-01T00:00:00Z","finished":null,"progress":{"done":0,"total":2,"condition":null,"severity":null},"images":2,"conditions":false,"scored":true,"fingerprint":"fp1","missing_classes":[],"score":null,"map50_95":null,"ci95":null,"conditions_run":0,"speed":null,"usage":null,"error":null}"#;
     let done = r#"{"id":"be_ext1","bench_id":"bn_1","name":"yolo26n","contestant":{"kind":"external"},"status":"done","created":"2026-01-01T00:00:00Z","finished":"2026-01-01T00:00:01Z","progress":{"done":2,"total":2,"condition":null,"severity":null},"images":2,"conditions":false,"scored":true,"fingerprint":"fp1","missing_classes":[],"score":{"total":64.2,"partial":true,"axes":[]},"map50_95":0.61,"ci95":[0.55,0.67],"conditions_run":0,"speed":null,"usage":null,"error":null}"#;
-    let (url, reqs) = canned_server(vec![
-        json("200 OK", open),
-        json("200 OK", open),
-        json("200 OK", done),
-        json("200 OK", done),
-    ]);
-    let api = HttpBackend::new(&url);
+    let (api, reqs) = canned_api(vec![ok_json(open), ok_json(open), ok_json(done), ok_json(done)]);
     let opened = api
         .start_bench_entry(
             "bn_1",
@@ -768,8 +746,8 @@ fn external_bench_entry_parts_and_finish_hit_their_paths() {
 #[test]
 fn http_create_generated_bench_posts_exact_generated_source_schema() {
     let bench_json = r#"{"id":"bn_gen1","name":"Synth 16","description":"","classes":["circle","square"],"created":"2026-11-27T00:00:00Z","source":{"kind":"dataset","dataset_id":"generated","split":null},"source_name":"generated (16×320px, varied aspect, seed 9)","images":16,"boxes":48,"class_boxes":[24,24],"plan":{"conditions":[],"rationale":null,"designed_by":null},"seed":9,"fingerprint":"abc","entries":0,"best":null,"active":false}"#;
-    let (url, reqs) = canned_server(vec![json("201 Created", bench_json)]);
-    let created = HttpBackend::new(&url)
+    let (api, reqs) = canned_api(vec![json("201 Created", bench_json)]);
+    let created = api
         .create_generated_bench(&CreateGeneratedBench {
             name: "Synth 16".into(),
             description: String::new(),
@@ -788,9 +766,7 @@ fn http_create_generated_bench_posts_exact_generated_source_schema() {
         (created.id.as_str(), &created.source),
         ("bn_gen1", &BenchSource::Dataset { dataset_id: GENERATED_BENCH_SOURCE_ID.into(), split: None })
     );
-    let raw = reqs.recv().unwrap();
-    assert!(raw.starts_with("POST /api/bench/benchmarks "), "{raw}");
-    let v = req_body_json(raw);
+    let v = recv_json(&reqs, "POST /api/bench/benchmarks ");
     assert_eq!(v["name"], "Synth 16");
     for (k, want) in [
         ("kind", serde_json::json!("generated")),
@@ -806,12 +782,10 @@ fn http_create_generated_bench_posts_exact_generated_source_schema() {
 
 #[test]
 fn prediction_options_match_between_dataset_and_file_requests() {
-    let ok = json(
-        "200 OK",
+    let ok = ok_json(
         r#"{"model_id":"m","image":{"width":12,"height":16},"boxes":[],"timing":{"preprocess_ms":1,"inference_ms":2,"postprocess_ms":3,"total_ms":6},"device":"cpu","cold":false}"#,
     );
-    let (url, requests) = canned_server(vec![ok; 6]);
-    let api = HttpBackend::new(&url);
+    let (api, requests) = canned_api(vec![ok; 6]);
     for options in [
         folo_vision::PredictOptions::default(),
         folo_vision::PredictOptions::with_tile(folo_vision::TileConfig::new(512)),
@@ -830,9 +804,7 @@ fn prediction_options_match_between_dataset_and_file_requests() {
             options,
         };
         api.predict(&req).unwrap();
-        let request = requests.recv().unwrap();
-        assert!(request.starts_with("POST /api/predict "));
-        let body = req_body_json(request);
+        let body = recv_json(&requests, "POST /api/predict ");
         assert_eq!(body.get("preset").and_then(|v| v.as_str()), Some("balanced"));
         assert!(body.get("iou").is_none(), "preset default should omit iou override");
         api.predict(&PredictRequest {
@@ -867,8 +839,7 @@ fn profile_model_posts_budget_and_override_to_profile_route() {
         "budget_ms":16.7,"presets":[],"recommended":"balanced","selected":"fast","overridden":true,
         "meets_budget":true,"reason":"balanced meets budget"
     }"#;
-    let (url, requests) = canned_server(vec![json("200 OK", report)]);
-    let api = HttpBackend::new(&url);
+    let (api, requests) = canned_api(vec![ok_json(report)]);
     let res = api
         .profile_model(
             "m_1",
@@ -879,11 +850,11 @@ fn profile_model_posts_budget_and_override_to_profile_route() {
             },
         )
         .unwrap();
-    let req = requests.recv().unwrap();
-    assert!(req.starts_with("POST /api/models/m_1/profile "));
-    let body = req_body_json(req);
-    assert_eq!(body["budget_ms"], 16.7);
-    assert_eq!(body["override_preset"], "fast");
+    let body = recv_json(&requests, "POST /api/models/m_1/profile ");
+    assert_eq!(
+        (&body["budget_ms"], &body["override_preset"]),
+        (&serde_json::json!(16.7), &serde_json::json!("fast"))
+    );
     assert_eq!(
         (res.recommended, res.selected, res.overridden),
         (InferencePreset::Balanced, InferencePreset::Fast, true)
@@ -902,18 +873,17 @@ fn forget_model_arch_evicts_cached_header_for_reprobe() {
         )
         .into_bytes()
     };
-    let (url, requests) = canned_server(vec![resp("folo2-n"), resp("folo-n")]);
-    let api = HttpBackend::new(&url);
+    let (api, requests) = canned_api(vec![resp("folo2-n"), resp("folo-n")]);
     assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo2-n"));
     assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo2-n"));
-    assert!(requests.recv().unwrap().starts_with("GET /api/models/m_1 "));
+    assert_req(&requests, "GET /api/models/m_1 ");
     assert!(requests.try_recv().is_err());
 
     api.forget_model_arch("m_1", Some("r_1"));
     let (runs, models) = api.known_archs();
     assert!(!runs.contains_key("r_1") && !models.contains_key("m_1"));
     assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo-n"));
-    assert!(requests.recv().unwrap().starts_with("GET /api/models/m_1 "));
+    assert_req(&requests, "GET /api/models/m_1 ");
 }
 
 #[test]

@@ -72,8 +72,10 @@ impl GrowingPoints {
     }
 }
 
-pub(super) fn finite_pt(p: &Point) -> bool {
-    p.0.is_finite() && p.1.is_finite()
+crate::impl_fns! {
+    pub(super) fn finite_pt(p: &Point) -> bool => p.0.is_finite() && p.1.is_finite();
+    /// Append a column's lowest and highest point, from left to right.
+    fn push_range(out: &mut Vec<Point>, (lo, hi): (Point, Point)) => { let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) }; out.push(first); if second != first { out.push(second); } };
 }
 
 /// A result worked out point by point, which can therefore take more points later.
@@ -250,12 +252,13 @@ impl Fold for Bounds {
     }
 }
 
-struct Envelope {
-    x0: f32,
-    span: f32,
-    columns: usize,
+crate::struct_defaults! {
+struct Envelope => fn new(x0: f32, x1: f32, columns: usize) {
+    x0: f32 = x0,
+    span: f32 = x1 - x0,
+    columns: usize = columns,
     /// A series of at most this many points is drawn whole.
-    whole: usize,
+    whole: usize = if columns == 0 || !x0.is_finite() || !x1.is_finite() || x1 <= x0 { usize::MAX } else { columns * 2 },
     taken: usize,
     /// The finite points, while the series is still drawn whole.
     all: Vec<Point>,
@@ -266,43 +269,11 @@ struct Envelope {
     range: Option<(Point, Point)>,
     last: Option<Point>,
 }
-
-impl Envelope {
-    fn new(x0: f32, x1: f32, columns: usize) -> Self {
-        let whole = if columns == 0 || !x0.is_finite() || !x1.is_finite() || x1 <= x0 {
-            usize::MAX
-        } else {
-            columns * 2
-        };
-        Self {
-            x0,
-            span: x1 - x0,
-            columns,
-            whole,
-            taken: 0,
-            all: Vec::new(),
-            done: Vec::new(),
-            column: 0,
-            range: None,
-            last: None,
-        }
-    }
-
-    fn column_end(&self, column: usize) -> f32 {
-        if column + 1 == self.columns {
-            f32::INFINITY
-        } else {
-            self.x0 + self.span * (column + 1) as f32 / self.columns as f32
-        }
-    }
 }
 
-/// Append a column's lowest and highest point, from left to right.
-fn push_range(out: &mut Vec<Point>, (lo, hi): (Point, Point)) {
-    let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) };
-    out.push(first);
-    if second != first {
-        out.push(second);
+impl Envelope {
+    crate::impl_fns! {
+        fn column_end(&self, column: usize) -> f32 => if column + 1 == self.columns { f32::INFINITY } else { self.x0 + self.span * (column + 1) as f32 / self.columns as f32 };
     }
 }
 

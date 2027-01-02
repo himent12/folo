@@ -58,22 +58,17 @@ crate::impl_fns! {
     /// Stable owner hash key (run or model id) so easing never blends across owners.
     pub fn ease_key(id: &str) -> u64 => { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); id.hash(&mut h); h.finish() };
     fn shown(to: &[Points]) -> Vec<Shown> => to.iter().map(Shown::new).collect();
+    /// Snap `s` to its nearest finite point in `[x0, x1]` within 6% of span (or its lone point).
+    pub(super) fn snap_series(s: &Series, hx: f32, x0: f32, x1: f32) -> Option<(f32, f32)> => { let span = x1 - x0; if !hx.is_finite() || !x0.is_finite() || !x1.is_finite() || !span.is_finite() || span < 0.0 { return None; } let data = series_data(s); let (x, y) = data[nearest_in_range(&data, hx, x0, x1)?]; (finite_pt(&(x, y)) && (x0..=x1).contains(&x) && ((x - hx).abs() <= span * 0.06 || s.points.len() <= 1)).then_some((x, y)) };
+    /// Index of the finite point nearest to `x` in a sorted series.
+    pub fn nearest(points: &[(f32, f32)], x: f32) -> Option<usize> => { if points.is_empty() || !x.is_finite() { return None; } let i = points.partition_point(|p| p.0 < x); let idx = if i == 0 { 0 } else if i >= points.len() { points.len() - 1 } else if (points[i].0 - x).abs() < (x - points[i - 1].0).abs() { i } else { i - 1 }; if finite_pt(&points[idx]) { Some(idx) } else { nearest_linear(points, x, None) } };
+    /// Interpolate shared points vertically and slide appended points out from the old tail.
+    fn tween(from: &[(f32, f32)], to: &[(f32, f32)], e: f32) -> Vec<(f32, f32)> => { let lerp = |a: f32, b: f32| a + (b - a) * e; to.iter().enumerate().map(|(i, &(x, y))| match from.get(i) { Some(&(_, fy)) => (x, lerp(fy, y)), None => from.last().map_or((x, y), |&(lx, ly)| (lerp(lx, x), lerp(ly, y))) }).collect() };
+    pub(super) fn ease(spec: &mut LineChart, window: &mut Window, now: Instant) => { let key = (spec.ease_key, spec.series.iter().map(|s| s.name.clone()).collect()); let to: Vec<Points> = spec.series.iter().map(|s| s.points.clone()).collect(); if let Some(pts) = ease_frame(&spec.id, key, &to, now, crate::ui::reduce_motion()) { for (s, p) in spec.series.iter_mut().zip(pts) { s.points = p; } window.request_animation_frame(); } };
 }
 
 thread_local! {
     static EASES: std::cell::RefCell<HashMap<SharedString, Ease>> = std::cell::RefCell::new(HashMap::new());
-}
-
-/// Snap `s` to its nearest finite point in `[x0, x1]` within 6% of span (or its lone point).
-pub(super) fn snap_series(s: &Series, hx: f32, x0: f32, x1: f32) -> Option<(f32, f32)> {
-    let span = x1 - x0;
-    if !hx.is_finite() || !x0.is_finite() || !x1.is_finite() || !span.is_finite() || span < 0.0 {
-        return None;
-    }
-    let data = series_data(s);
-    let (x, y) = data[nearest_in_range(&data, hx, x0, x1)?];
-    (finite_pt(&(x, y)) && (x0..=x1).contains(&x) && ((x - hx).abs() <= span * 0.06 || s.points.len() <= 1))
-        .then_some((x, y))
 }
 
 /// Index of the finite point nearest to `x` with `x0 <= p.0 <= x1`.
@@ -92,24 +87,6 @@ pub(super) fn nearest_in_range(points: &[(f32, f32)], x: f32, x0: f32, x1: f32) 
         }
     }
     nearest_linear(points, x, Some((x0, x1)))
-}
-
-/// Index of the finite point nearest to `x` in a sorted series.
-pub fn nearest(points: &[(f32, f32)], x: f32) -> Option<usize> {
-    if points.is_empty() || !x.is_finite() {
-        return None;
-    }
-    let i = points.partition_point(|p| p.0 < x);
-    let idx = if i == 0 {
-        0
-    } else if i >= points.len() {
-        points.len() - 1
-    } else if (points[i].0 - x).abs() < (x - points[i - 1].0).abs() {
-        i
-    } else {
-        i - 1
-    };
-    if finite_pt(&points[idx]) { Some(idx) } else { nearest_linear(points, x, None) }
 }
 
 struct Ease {
@@ -131,43 +108,10 @@ enum Shown {
 impl Shown {
     crate::impl_fns! {
         fn new(points: &Points) -> Self => match points.source() { Some(s) if points.len() > EASE_MAX_POINTS => Self::Long(Arc::downgrade(s), points.len()), _ => Self::Points(points.clone()) };
+        fn is(&self, points: &Points) -> bool => match self { Self::Points(p) => same_points(p, points), Self::Long(source, len) => source.upgrade().is_some_and(|a| points.source().is_some_and(|b| Arc::ptr_eq(&a, b))) && points.len() == *len };
+        /// Where a series that grew to `new` starts to move from: `None` if it jumps there.
+        fn start(&self, from: Option<&Points>, p: f32, new: &Points) -> Option<Points> => { let Self::Points(old) = self else { return None }; if new.len() > EASE_MAX_POINTS { return None; } let cur = match from { Some(f) if p < 1. => tween(f, old, ease_out(p)).into(), _ => old.clone() }; is_append(&cur, new).then_some(cur) };
     }
-
-    fn is(&self, points: &Points) -> bool {
-        match self {
-            Self::Points(p) => same_points(p, points),
-            Self::Long(source, len) => {
-                let source = source.upgrade();
-                source.is_some_and(|a| points.source().is_some_and(|b| Arc::ptr_eq(&a, b)))
-                    && points.len() == *len
-            }
-        }
-    }
-
-    /// Where a series that grew to `new` starts to move from: `None` if it jumps there.
-    fn start(&self, from: Option<&Points>, p: f32, new: &Points) -> Option<Points> {
-        let Self::Points(old) = self else { return None };
-        if new.len() > EASE_MAX_POINTS {
-            return None;
-        }
-        let cur = match from {
-            Some(f) if p < 1. => tween(f, old, ease_out(p)).into(),
-            _ => old.clone(),
-        };
-        is_append(&cur, new).then_some(cur)
-    }
-}
-
-/// Interpolate shared points vertically and slide appended points out from the old tail.
-fn tween(from: &[(f32, f32)], to: &[(f32, f32)], e: f32) -> Vec<(f32, f32)> {
-    let lerp = |a: f32, b: f32| a + (b - a) * e;
-    to.iter()
-        .enumerate()
-        .map(|(i, &(x, y))| match from.get(i) {
-            Some(&(_, fy)) => (x, lerp(fy, y)),
-            None => from.last().map_or((x, y), |&(lx, ly)| (lerp(lx, x), lerp(ly, y))),
-        })
-        .collect()
 }
 
 impl Ease {
@@ -227,29 +171,15 @@ fn ease_frame(
     })
 }
 
-pub(super) fn ease(spec: &mut LineChart, window: &mut Window, now: Instant) {
-    let key = (spec.ease_key, spec.series.iter().map(|s| s.name.clone()).collect());
-    let to: Vec<Points> = spec.series.iter().map(|s| s.points.clone()).collect();
-    if let Some(pts) = ease_frame(&spec.id, key, &to, now, crate::ui::reduce_motion()) {
-        for (s, p) in spec.series.iter_mut().zip(pts) {
-            s.points = p;
-        }
-        window.request_animation_frame();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::points::GrowingPoints;
     use super::*;
     use std::time::Duration;
 
-    fn series(name: &'static str, pts: Vec<(f32, f32)>) -> Vec<Series> {
-        vec![Series::new(name, folo_ui::hsla(0., 0., 0., 1.), pts)]
-    }
-
-    fn pts(n: usize) -> Points {
-        (0..n).map(|i| (i as f32, i as f32)).collect::<Vec<_>>().into()
+    crate::impl_fns! {
+        fn series(name: &'static str, pts: Vec<(f32, f32)>) -> Vec<Series> => vec![Series::new(name, folo_ui::hsla(0., 0., 0., 1.), pts)];
+        fn pts(n: usize) -> Points => (0..n).map(|i| (i as f32, i as f32)).collect::<Vec<_>>().into();
     }
 
     #[test]

@@ -17,14 +17,26 @@ const THIN: [usize; 3] = [1, 2, 5];
 pub const UNIT_ZOOM_BELOW: f32 = 0.25;
 pub const UNIT_ZOOM_NOTE: &str = "zoomed in · full scale 0–1";
 
-/// Round tick spacing near `range / n`: 1, 2, 2.5 or 5 × 10^k.
-pub fn nice_step(range: f32, n: usize) -> f32 {
-    if range <= 0.0 || !range.is_finite() {
-        return 1.0;
-    }
-    let raw = range / n.max(1) as f32;
-    let mag = 10f32.powf(raw.log10().floor());
-    [1.0, 2.0, 2.5, 5.0].into_iter().find(|&c| raw / mag <= c).unwrap_or(10.0) * mag
+crate::impl_fns! {
+    /// Round tick spacing near `range / n`: 1, 2, 2.5 or 5 × 10^k.
+    pub fn nice_step(range: f32, n: usize) -> f32 => if range <= 0.0 || !range.is_finite() { 1.0 } else { let raw = range / n.max(1) as f32; let mag = 10f32.powf(raw.log10().floor()); [1.0, 2.0, 2.5, 5.0].into_iter().find(|&c| raw / mag <= c).unwrap_or(10.0) * mag };
+    pub fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> => if !lo.is_finite() || !hi.is_finite() || hi < lo { Vec::new() } else { let step = nice_step(hi - lo, n); step_range((lo / step).ceil() * step, hi + step * 1e-3, step, 20, true) };
+    fn pow2_bounds(y0: f32, y1: f32) -> Option<(i32, i32)> => if !y0.is_finite() || !y1.is_finite() { None } else { let (e0, e1) = ((f64::from(y0.max(1e-6)).log2().ceil() as i32).clamp(-20, 127), ((f64::from(y1.max(1e-6)) * 1.0001).log2().floor() as i32).clamp(-20, 127)); (e1 >= e0).then_some((e0, e1)) };
+    pub(super) fn pow2_stride(y0: f32, y1: f32, max: usize) -> i32 => pow2_bounds(y0, y1).map_or(1, |(e0, e1)| ((e1 - e0 + 1).max(1) as usize).div_ceil(max.max(1)) as i32);
+    #[cfg(test)]
+    pub fn pow2_ticks(y0: f32, y1: f32, max: usize) -> Vec<f32> => pow2_ticks_every(y0, y1, pow2_stride(y0, y1, max));
+    pub fn pow2_ticks_every(y0: f32, y1: f32, k: i32) -> Vec<f32> => pow2_bounds(y0, y1).map_or_else(Vec::new, |(e0, e1)| (e0..=e1).filter(|e| (e1 - e) % k.max(1) == 0).map(|e| 2f32.powi(e)).collect());
+    pub fn axis_pow(y0: f32, y1: f32, ticks: usize) -> Option<i32> => { let (step, top) = (nice_step(y1 - y0, ticks), y0.abs().max(y1.abs())); (step > 0. && step < 0.01 && top > 0.).then(|| top.log10().floor() as i32) };
+    pub fn label_pow(fitted: bool, formatted: bool, log_y: bool, y0: f32, y1: f32, ticks: usize) -> Option<i32> => (!fitted && !formatted && !log_y).then(|| axis_pow(y0, y1, ticks)).flatten();
+    /// Stepped y-axis ceiling for a 0–1 metric (max + 5% headroom quantized to a fifth of its decade, ≤ 1).
+    pub fn unit_top(max: f32) -> f32 => unit_top_f64(max) as f32;
+    /// Whether a 0–1 axis fitted to `max` is zoomed below [`UNIT_ZOOM_BELOW`].
+    pub fn unit_zoomed(max: f32) -> bool => unit_top(max) < UNIT_ZOOM_BELOW - 1e-6;
+    pub fn in_pow(x: f64, p: i32) -> String => { let v = x * 10f64.powi(-p); if !x.is_finite() || !v.is_finite() { "–".into() } else { let a = v.abs(); let digits = if a == 0. || a >= 0.1 { 2 } else { (1 - a.log10().floor() as i32).max(2) as usize }; format!("{v:.digits$}×10{}", superscript(p)) } };
+    pub fn superscript(p: i32) -> String => { const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹']; p.to_string().chars().map(|c| if c == '-' { '⁻' } else { DIGITS[c.to_digit(10).unwrap_or(9) as usize] }).collect() };
+    /// Decimal places needed to represent `step` cleanly.
+    pub fn step_decimals(step: f64) -> usize => if !step.is_finite() || step <= 0. { 0 } else { let first = (-step.log10().floor()).max(0.) as usize; (first..=first + 8).find(|&d| { let x = step * 10f64.powi(d as i32); (x - x.round()).abs() < 1e-6 * x.abs().max(1.) }).unwrap_or(first + 8) };
+    fn unit_top_f64(max: f32) -> f64 => { let max = max as f64; if !max.is_finite() || max <= 0. { 1. } else { let h = max * 1.05; let q = 10f64.powf(h.log10().floor()) / 5.; let top = ((h / q - 1e-9).ceil() * q).min(1.); let p = 10f64.powi(5 - top.log10().floor() as i32); (top * p).round() / p } };
 }
 
 fn step_range(start: f32, limit: f32, step: f32, cap: usize, inclusive: bool) -> Vec<f32> {
@@ -38,14 +50,6 @@ fn step_range(start: f32, limit: f32, step: f32, cap: usize, inclusive: bool) ->
         v = next;
     }
     out
-}
-
-pub fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> {
-    if !lo.is_finite() || !hi.is_finite() || hi < lo {
-        return Vec::new();
-    }
-    let step = nice_step(hi - lo, n);
-    step_range((lo / step).ceil() * step, hi + step * 1e-3, step, 20, true)
 }
 
 pub fn even_ticks(lo: f32, hi: f32, max_n: usize) -> Vec<f32> {
@@ -131,46 +135,6 @@ pub fn format_step(v: f32, step: f32) -> String {
     format!("{v:.d$}")
 }
 
-fn pow2_bounds(y0: f32, y1: f32) -> Option<(i32, i32)> {
-    if !y0.is_finite() || !y1.is_finite() {
-        return None;
-    }
-    let e0 = (f64::from(y0.max(1e-6)).log2().ceil() as i32).clamp(-20, 127);
-    let e1 = ((f64::from(y1.max(1e-6)) * 1.0001).log2().floor() as i32).clamp(-20, 127);
-    (e1 >= e0).then_some((e0, e1))
-}
-
-crate::impl_fns! {
-    pub(super) fn pow2_stride(y0: f32, y1: f32, max: usize) -> i32 => pow2_bounds(y0, y1).map_or(1, |(e0, e1)| ((e1 - e0 + 1).max(1) as usize).div_ceil(max.max(1)) as i32);
-    #[cfg(test)]
-    pub fn pow2_ticks(y0: f32, y1: f32, max: usize) -> Vec<f32> => pow2_ticks_every(y0, y1, pow2_stride(y0, y1, max));
-    pub fn pow2_ticks_every(y0: f32, y1: f32, k: i32) -> Vec<f32> => pow2_bounds(y0, y1).map_or_else(Vec::new, |(e0, e1)| (e0..=e1).filter(|e| (e1 - e) % k.max(1) == 0).map(|e| 2f32.powi(e)).collect());
-    pub fn axis_pow(y0: f32, y1: f32, ticks: usize) -> Option<i32> => { let (step, top) = (nice_step(y1 - y0, ticks), y0.abs().max(y1.abs())); (step > 0. && step < 0.01 && top > 0.).then(|| top.log10().floor() as i32) };
-    pub fn label_pow(fitted: bool, formatted: bool, log_y: bool, y0: f32, y1: f32, ticks: usize) -> Option<i32> => (!fitted && !formatted && !log_y).then(|| axis_pow(y0, y1, ticks)).flatten();
-    /// Stepped y-axis ceiling for a 0–1 metric (max + 5% headroom quantized to a fifth of its decade, ≤ 1).
-    pub fn unit_top(max: f32) -> f32 => unit_top_f64(max) as f32;
-    /// Whether a 0–1 axis fitted to `max` is zoomed below [`UNIT_ZOOM_BELOW`].
-    pub fn unit_zoomed(max: f32) -> bool => unit_top(max) < UNIT_ZOOM_BELOW - 1e-6;
-}
-
-pub fn in_pow(x: f64, p: i32) -> String {
-    let v = x * 10f64.powi(-p);
-    if !x.is_finite() || !v.is_finite() {
-        return "–".into();
-    }
-    let a = v.abs();
-    let digits = if a == 0. || a >= 0.1 { 2 } else { (1 - a.log10().floor() as i32).max(2) as usize };
-    format!("{v:.digits$}×10{}", superscript(p))
-}
-
-pub fn superscript(p: i32) -> String {
-    const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
-    p.to_string()
-        .chars()
-        .map(|c| if c == '-' { '⁻' } else { DIGITS[c.to_digit(10).unwrap_or(9) as usize] })
-        .collect()
-}
-
 pub fn format_tick(v: f32) -> String {
     if !v.is_finite() {
         return "–".into();
@@ -191,32 +155,6 @@ pub fn format_tick(v: f32) -> String {
     } else {
         format!("{v:.0e}")
     }
-}
-
-/// Decimal places needed to represent `step` cleanly.
-pub fn step_decimals(step: f64) -> usize {
-    if !step.is_finite() || step <= 0. {
-        return 0;
-    }
-    let first = (-step.log10().floor()).max(0.) as usize;
-    (first..=first + 8)
-        .find(|&d| {
-            let x = step * 10f64.powi(d as i32);
-            (x - x.round()).abs() < 1e-6 * x.abs().max(1.)
-        })
-        .unwrap_or(first + 8)
-}
-
-fn unit_top_f64(max: f32) -> f64 {
-    let max = max as f64;
-    if !max.is_finite() || max <= 0. {
-        return 1.;
-    }
-    let h = max * 1.05;
-    let q = 10f64.powf(h.log10().floor()) / 5.;
-    let top = ((h / q - 1e-9).ceil() * q).min(1.);
-    let p = 10f64.powi(5 - top.log10().floor() as i32);
-    (top * p).round() / p
 }
 
 /// Fit a 0–1 metric axis to `max` and `plot_px`, keeping 3–5 round ticks thinned for short plots.

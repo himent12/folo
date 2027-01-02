@@ -37,16 +37,7 @@ impl FoloApp {
         let (name, images) = (text_input("shapes", default_name, cx), text_input("1000", "1000", cx));
         window.focus(&name.read(cx).focus_handle(cx));
         self.synth_seq += 1;
-        self.synth = Some(SynthForm {
-            id: self.synth_seq,
-            name,
-            images,
-            imgsz: 1,
-            classes: 0,
-            submitting: false,
-            sent_name: String::new(),
-            error: None,
-        });
+        self.synth = Some(SynthForm::new(self.synth_seq, name, images));
         cx.notify();
     }
 

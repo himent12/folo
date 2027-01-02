@@ -89,6 +89,14 @@ crate::impl_fns! {
     fn mask(s: &str) -> String => std::iter::repeat_n(BULLET, s.chars().count()).collect();
     fn masked_offset(s: &str, offset: usize) -> usize => s.get(..offset).map_or(s.chars().count(), |h| h.chars().count()) * BULLET.len_utf8();
     fn unmasked_offset(s: &str, offset: usize) -> usize => s.char_indices().nth(offset / BULLET.len_utf8()).map_or(s.len(), |(i, _)| i);
+    fn follow_caret(scroll: Pixels, caret: Pixels, text_w: Pixels, width: Pixels, margin: Pixels) -> Pixels => {
+        let mut s = scroll;
+        if caret - s > width - margin { s = caret - width + margin; }
+        if caret - s < px(0.) { s = caret; }
+        s.min((text_w - width + margin).max(px(0.))).max(px(0.))
+    };
+    fn one_line(s: &str) -> String => s.replace("\r\n", " ").chars().filter_map(|c| match c { '\r' | '\n' | '\t' => Some(' '), c if c.is_control() => None, c => Some(c) }).collect();
+    fn utf16_to_utf8(s: &str, offset: usize) -> usize => { let (mut utf8, mut utf16) = (0, 0); for ch in s.chars() { if utf16 >= offset { break; } utf16 += ch.len_utf16(); utf8 += ch.len_utf8(); } utf8 };
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -115,6 +123,17 @@ impl TextInput {
         fn prev_char(&self) -> usize => self.content[..self.cursor_offset()].char_indices().next_back().map_or(0, |(i, _)| i);
         fn next_char(&self, offset: usize) -> usize => self.content[offset..].chars().next().map_or(self.content.len(), |c| offset + c.len_utf8());
         fn changed(&mut self, cx: &mut Context<Self>) => { cx.emit(InputEvent::Changed(self.content.clone())); cx.notify(); };
+        fn copy_selection(&self, cx: &mut Context<Self>) -> bool => if self.selected_range.is_empty() || self.masked { false } else { cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string())); true };
+        fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) => if self.is_selecting { if event.pressed_button == Some(MouseButton::Left) { self.select_to(self.index_for_mouse_position(event.position), cx); } else { self.is_selecting = false; } };
+        fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize => { let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref()) else { return 0 }; if self.content.is_empty() || position.y < bounds.top() { 0 } else if position.y > bounds.bottom() { self.content.len() } else { self.unshown(line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)) } };
+        fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) => {
+            if self.selection_reversed { self.selected_range.start = offset; } else { self.selected_range.end = offset; }
+            if self.selected_range.end < self.selected_range.start { self.selection_reversed = !self.selection_reversed; self.selected_range = self.selected_range.end..self.selected_range.start; }
+            cx.notify();
+        };
+        fn offset_to_utf16(&self, offset: usize) -> usize => { let (mut utf16, mut utf8) = (0, 0); for ch in self.content.chars() { if utf8 >= offset { break; } utf8 += ch.len_utf8(); utf16 += ch.len_utf16(); } utf16 };
+        fn prev_word(&self) -> usize => if self.masked { 0 } else { let trimmed = self.content[..self.cursor_offset()].trim_end_matches(|c: char| !c.is_alphanumeric()); trimmed.rfind(|c: char| !c.is_alphanumeric()).map_or(0, |i| i + trimmed[i..].chars().next().map_or(1, |c| c.len_utf8())) };
+        fn next_word(&self) -> usize => if self.masked { self.content.len() } else { let offset = self.cursor_offset(); let s = &self.content[offset..]; let skip = s.len() - s.trim_start_matches(|c: char| !c.is_alphanumeric()).len(); let rest = &s[skip..]; offset + skip + rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len()) };
     }
 
     fn accessible_role(&self) -> Option<(&'static str, folo_ui::AccessibleRole)> {
@@ -140,16 +159,6 @@ impl TextInput {
         })
     }
 
-    fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
-        if self.selected_range.is_empty() || self.masked {
-            return false;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            self.content[self.selected_range.clone()].to_string(),
-        ));
-        true
-    }
-
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle);
         if event.modifiers.shift {
@@ -163,75 +172,6 @@ impl TextInput {
             self.is_selecting = true;
             self.move_to(self.index_for_mouse_position(event.position), cx);
         }
-    }
-
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
-            if event.pressed_button == Some(MouseButton::Left) {
-                self.select_to(self.index_for_mouse_position(event.position), cx);
-            } else {
-                self.is_selecting = false;
-            }
-        }
-    }
-
-    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref()) else {
-            return 0;
-        };
-        if self.content.is_empty() || position.y < bounds.top() {
-            return 0;
-        }
-        if position.y > bounds.bottom() {
-            return self.content.len();
-        }
-        self.unshown(line.closest_index_for_x(position.x - bounds.left() + self.scroll_x))
-    }
-
-    fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        if self.selection_reversed {
-            self.selected_range.start = offset;
-        } else {
-            self.selected_range.end = offset;
-        }
-        if self.selected_range.end < self.selected_range.start {
-            self.selection_reversed = !self.selection_reversed;
-            self.selected_range = self.selected_range.end..self.selected_range.start;
-        }
-        cx.notify();
-    }
-
-    fn offset_to_utf16(&self, offset: usize) -> usize {
-        let (mut utf16, mut utf8) = (0, 0);
-        for ch in self.content.chars() {
-            if utf8 >= offset {
-                break;
-            }
-            utf8 += ch.len_utf8();
-            utf16 += ch.len_utf16();
-        }
-        utf16
-    }
-
-    fn prev_word(&self) -> usize {
-        if self.masked {
-            return 0;
-        }
-        let trimmed = self.content[..self.cursor_offset()].trim_end_matches(|c: char| !c.is_alphanumeric());
-        trimmed
-            .rfind(|c: char| !c.is_alphanumeric())
-            .map_or(0, |i| i + trimmed[i..].chars().next().map_or(1, |c| c.len_utf8()))
-    }
-
-    fn next_word(&self) -> usize {
-        if self.masked {
-            return self.content.len();
-        }
-        let offset = self.cursor_offset();
-        let s = &self.content[offset..];
-        let skip = s.len() - s.trim_start_matches(|c: char| !c.is_alphanumeric()).len();
-        let rest = &s[skip..];
-        offset + skip + rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len())
     }
 }
 
@@ -345,17 +285,6 @@ struct PrepaintState {
     selection: Vec<PaintQuad>,
     scroll_x: Pixels,
     text_dx: Pixels,
-}
-
-fn follow_caret(scroll: Pixels, caret: Pixels, text_w: Pixels, width: Pixels, margin: Pixels) -> Pixels {
-    let mut s = scroll;
-    if caret - s > width - margin {
-        s = caret - width + margin;
-    }
-    if caret - s < px(0.) {
-        s = caret;
-    }
-    s.min((text_w - width + margin).max(px(0.))).max(px(0.))
 }
 
 impl IntoElement for TextElement {
@@ -574,17 +503,6 @@ impl Focusable for TextInput {
     }
 }
 
-fn one_line(s: &str) -> String {
-    s.replace("\r\n", " ")
-        .chars()
-        .filter_map(|c| match c {
-            '\r' | '\n' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
-}
-
 fn one_line_utf16_to_utf8(raw: &str, offset: usize) -> usize {
     let (mut raw_utf16, mut clean_utf8, mut chars) = (0, 0, raw.chars().peekable());
     while let Some(ch) = chars.next() {
@@ -606,18 +524,6 @@ fn one_line_utf16_to_utf8(raw: &str, offset: usize) -> usize {
         }
     }
     clean_utf8
-}
-
-fn utf16_to_utf8(s: &str, offset: usize) -> usize {
-    let (mut utf8, mut utf16) = (0, 0);
-    for ch in s.chars() {
-        if utf16 >= offset {
-            break;
-        }
-        utf16 += ch.len_utf16();
-        utf8 += ch.len_utf8();
-    }
-    utf8
 }
 
 #[cfg(test)]

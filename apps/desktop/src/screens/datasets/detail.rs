@@ -26,27 +26,13 @@ pub enum ImageSort {
 impl ImageSort {
     pub const ALL: [Self; 5] =
         [Self::Default, Self::NameAsc, Self::NameDesc, Self::MostBoxes, Self::FewestBoxes];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Order",
-            Self::NameAsc => "Name A–Z",
-            Self::NameDesc => "Name Z–A",
-            Self::MostBoxes => "Most boxes",
-            Self::FewestBoxes => "Fewest boxes",
-        }
+    crate::impl_fns! {
+        pub fn label(self) -> &'static str => match self { Self::Default => "Order", Self::NameAsc => "Name A–Z", Self::NameDesc => "Name Z–A", Self::MostBoxes => "Most boxes", Self::FewestBoxes => "Fewest boxes" };
     }
 }
 
-fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        a.bytes()
-            .map(|c| c.to_ascii_lowercase())
-            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-            .then_with(|| a.cmp(b))
-    } else {
-        a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
-    }
+crate::impl_fns! {
+    fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering => if a.is_ascii() && b.is_ascii() { a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase())).then_with(|| a.cmp(b)) } else { a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)) };
 }
 
 /// Cache key and result for filtered and sorted dataset image indices.
@@ -139,44 +125,14 @@ impl FoloApp {
         )
     }
 
-    pub fn class_filter(&self, id: &str) -> Option<u32> {
-        let (of, class) = self.ds_class.as_ref()?;
-        let ds =
-            self.store.dataset.get(id).and_then(|l| l.ready()).or_else(|| self.store.dataset_summary(id))?;
-        (of == id && (*class as usize) < ds.classes.len()).then_some(*class)
-    }
-
-    pub fn empty_only(&self, id: &str) -> bool {
-        self.ds_empty_of.as_deref() == Some(id)
-    }
-
-    pub fn img_query(&self, id: &str) -> &str {
-        if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_query.as_str() } else { "" }
-    }
-
-    pub fn img_sort(&self, id: &str) -> ImageSort {
-        if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_sort } else { ImageSort::Default }
-    }
-
-    pub fn dataset_image_filters_active(&self, id: &str) -> bool {
-        self.ds_split.is_some()
-            || self.class_filter(id).is_some()
-            || self.empty_only(id)
-            || !self.img_query(id).trim().is_empty()
-            || self.img_sort(id) != ImageSort::Default
-    }
-
-    pub fn reset_dataset_image_filters(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.ds_split = None;
-        self.clear_class_for(id);
-        self.clear_empty_for(id);
-        if self.ds_img_dataset.as_deref() == Some(id) {
-            self.ds_img_query.clear();
-            self.ds_img_search.update(cx, |i, cx| i.set_text("", cx));
-            self.ds_img_sort = ImageSort::Default;
-        }
-        self.reset_grid_scroll();
-        cx.notify();
+    crate::impl_fns! {
+        pub fn class_filter(&self, id: &str) -> Option<u32> => { let (of, class) = self.ds_class.as_ref()?; let ds = self.store.dataset.get(id).and_then(|l| l.ready()).or_else(|| self.store.dataset_summary(id))?; (of == id && (*class as usize) < ds.classes.len()).then_some(*class) };
+        pub fn empty_only(&self, id: &str) -> bool => self.ds_empty_of.as_deref() == Some(id);
+        pub fn img_query(&self, id: &str) -> &str => if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_query.as_str() } else { "" };
+        pub fn img_sort(&self, id: &str) -> ImageSort => if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_sort } else { ImageSort::Default };
+        pub fn dataset_image_filters_active(&self, id: &str) -> bool => self.ds_split.is_some() || self.class_filter(id).is_some() || self.empty_only(id) || !self.img_query(id).trim().is_empty() || self.img_sort(id) != ImageSort::Default;
+        pub fn reset_dataset_image_filters(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ds_split = None; self.clear_class_for(id); self.clear_empty_for(id); if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_query.clear(); self.ds_img_search.update(cx, |i, cx| i.set_text("", cx)); self.ds_img_sort = ImageSort::Default; } self.reset_grid_scroll(); cx.notify(); };
+        pub fn filtered_image(&self, id: &str, n: usize) -> Option<&ImageInfo> => self.ready_images(id)?.get(*self.filtered_indices(id).get(n)?);
     }
 
     pub fn filtered_indices(&self, id: &str) -> Rc<Vec<usize>> {
@@ -228,10 +184,6 @@ impl FoloApp {
         }
         *self.ds_split_counts.borrow_mut() = Some(((id.to_string(), split, len, ptr, classes), v.clone()));
         v
-    }
-
-    pub fn filtered_image(&self, id: &str, n: usize) -> Option<&ImageInfo> {
-        self.ready_images(id)?.get(*self.filtered_indices(id).get(n)?)
     }
 
     pub fn dataset(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -383,15 +335,8 @@ mod tests {
     use super::{ImageSort, filter_and_sort_images};
     use crate::api::{BBox, ImageInfo, Split};
 
-    fn img(id: &str, file: &str, split: Split, boxes: usize) -> ImageInfo {
-        ImageInfo {
-            id: id.into(),
-            file: file.into(),
-            split,
-            width: 640,
-            height: 480,
-            boxes: (0..boxes).map(|_| BBox { class: 0, x1: 0., y1: 0., x2: 10., y2: 10. }).collect(),
-        }
+    crate::impl_fns! {
+        fn img(id: &str, file: &str, split: Split, boxes: usize) -> ImageInfo => ImageInfo { id: id.into(), file: file.into(), split, width: 640, height: 480, boxes: (0..boxes).map(|_| BBox { class: 0, x1: 0., y1: 0., x2: 10., y2: 10. }).collect() };
     }
 
     #[test]

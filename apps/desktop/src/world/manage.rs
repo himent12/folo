@@ -30,16 +30,7 @@ impl FoloApp {
         self.world.form_seq += 1;
         let name = text_input("arena-synth", "arena-custom", cx);
         window.focus(&name.read(cx).focus_handle(cx));
-        self.world.synth_form = Some(WorldSynthForm {
-            seq: self.world.form_seq,
-            name,
-            env_idx: 0,
-            episodes_idx: 1,
-            steps_idx: 1,
-            res_idx: 0,
-            submitting: false,
-            error: None,
-        });
+        self.world.synth_form = Some(WorldSynthForm::new(self.world.form_seq, name));
         cx.notify();
     }
 
@@ -52,10 +43,8 @@ impl FoloApp {
             f.error = Some(ApiError::new("invalid_body", "Enter a dataset name"));
             return cx.notify();
         }
-        f.submitting = true;
-        f.error = None;
+        (f.submitting, f.error) = (true, None);
         let seq = f.seq;
-        let epoch = self.world.epoch;
         let env = WORLD_ENV_OPTIONS[f.env_idx % WORLD_ENV_OPTIONS.len()].to_string();
         let req = SyntheticWorldDataset {
             name: raw_name,
@@ -67,13 +56,10 @@ impl FoloApp {
             seed: self.world.seed,
         };
         cx.notify();
-        self.fetch(
+        self.fetch_world(
             cx,
             move |api| api.world_create_synthetic_dataset(&req),
             move |this, r, cx| {
-                if this.world.epoch != epoch {
-                    return;
-                }
                 let mine = this.world.synth_form.as_ref().is_some_and(|f| f.seq == seq);
                 match r {
                     Ok(ds) => {
@@ -91,8 +77,7 @@ impl FoloApp {
                     }
                     Err(e) if mine => {
                         if let Some(f) = this.world.synth_form.as_mut() {
-                            f.submitting = false;
-                            f.error = Some(e);
+                            (f.submitting, f.error) = (false, Some(e));
                         }
                     }
                     Err(e) => this.toast_api_err(e, cx),
@@ -112,12 +97,8 @@ impl FoloApp {
         if !set(&mut self.world).insert(key.clone()) {
             return;
         }
-        let epoch = self.world.epoch;
         cx.notify();
-        self.fetch(cx, call, move |this, r, cx| {
-            if this.world.epoch != epoch {
-                return;
-            }
+        self.fetch_world(cx, call, move |this, r, cx| {
             set(&mut this.world).remove(&key);
             match r {
                 Ok(v) => on_ok(this, v, cx),
@@ -161,12 +142,12 @@ impl FoloApp {
             self.world.metrics_stale.remove(run_id);
             self.world.run_metrics.insert(run_id.to_string(), Load::Loading);
         }
-        let (req_id, key, epoch) = (run_id.to_string(), run_id.to_string(), self.world.epoch);
-        self.fetch(
+        let (req_id, key) = (run_id.to_string(), run_id.to_string());
+        self.fetch_world(
             cx,
             move |api| api.world_run_metrics(&req_id),
             move |this, r, cx| {
-                if this.world.epoch != epoch || !this.world.metrics_ticket_matches(&key, ticket) {
+                if !this.world.metrics_ticket_matches(&key, ticket) {
                     return;
                 }
                 if in_place {
@@ -356,10 +337,8 @@ impl FoloApp {
 
         let vae_text = f.vae_id.read(cx).text().trim().to_string();
         let vae_id = (!is_cloud && !vae_text.is_empty()).then_some(vae_text);
-        f.submitting = true;
-        f.error = None;
+        (f.submitting, f.error) = (true, None);
         let seq = f.seq;
-        let epoch = self.world.epoch;
         let cfg = WorldTrainConfig {
             name: f.name.read(cx).text().trim().to_string(),
             dataset_id: ds.id.clone(),
@@ -392,13 +371,10 @@ impl FoloApp {
             compute,
         };
         cx.notify();
-        self.fetch(
+        self.fetch_world(
             cx,
             move |api| api.world_create_run(&cfg),
             move |this, r, cx| {
-                if this.world.epoch != epoch {
-                    return;
-                }
                 let mine = this.world.new_run_form.as_ref().is_some_and(|f| f.seq == seq);
                 match r {
                     Ok(run) => {
@@ -423,8 +399,7 @@ impl FoloApp {
                     }
                     Err(e) if mine => {
                         if let Some(f) = this.world.new_run_form.as_mut() {
-                            f.submitting = false;
-                            f.error = Some(e);
+                            (f.submitting, f.error) = (false, Some(e));
                         }
                     }
                     Err(e) => this.toast_api_err(e, cx),
@@ -503,7 +478,6 @@ impl FoloApp {
         }
         self.world.selected_model_detail_id = Some(id.clone());
         self.world.eval_reports.insert(id.clone(), Load::Loading);
-        let epoch = self.world.epoch;
         let req_id = id.clone();
         let req = WorldEvalRequest {
             rollout_horizon: Some(8),
@@ -513,27 +487,22 @@ impl FoloApp {
             ..Default::default()
         };
         cx.notify();
-        self.fetch(
+        self.fetch_world(
             cx,
             move |api| api.world_eval_model(&req_id, &req),
-            move |this, r, cx| {
-                if this.world.epoch != epoch {
-                    return;
+            move |this, r, cx| match r {
+                Ok(report) => {
+                    if let Some(list) = this.world.models.ready_mut()
+                        && let Some(m) = list.models.iter_mut().find(|m| m.id == id)
+                    {
+                        m.eval = Some(report.clone());
+                    }
+                    this.world.eval_reports.insert(id, Load::Ready(report));
+                    this.toast(Tone::Success, "World model evaluated", None, cx);
                 }
-                match r {
-                    Ok(report) => {
-                        if let Some(list) = this.world.models.ready_mut()
-                            && let Some(m) = list.models.iter_mut().find(|m| m.id == id)
-                        {
-                            m.eval = Some(report.clone());
-                        }
-                        this.world.eval_reports.insert(id, Load::Ready(report));
-                        this.toast(Tone::Success, "World model evaluated", None, cx);
-                    }
-                    Err(e) => {
-                        this.world.eval_reports.insert(id, Load::Failed(e.clone()));
-                        this.toast_api_err(e, cx);
-                    }
+                Err(e) => {
+                    this.world.eval_reports.insert(id, Load::Failed(e.clone()));
+                    this.toast_api_err(e, cx);
                 }
             },
         );

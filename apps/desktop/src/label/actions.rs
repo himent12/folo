@@ -66,22 +66,6 @@ enum LabelFormKind {
 }
 
 impl FoloApp {
-    /// Returns the filtered images of `job_id` under the current status + class filters.
-    pub fn current_filtered_label_images(&self, job_id: &str) -> Vec<LabelImage> {
-        let Some(all) = self.label.images.get(job_id).and_then(|l| l.ready()) else { return Vec::new() };
-        filter_label_images(all, self.label.img_filter, self.label.class_filter)
-            .into_iter()
-            .cloned()
-            .collect()
-    }
-
-    pub(super) fn dirty_editor_image_id(&self, job_id: &str) -> Option<&str> {
-        let dirty_id = self.label.editor.image_id.as_deref().filter(|_| {
-            self.label.editor.is_dirty() && self.label.editor.job_id.as_deref() == Some(job_id)
-        })?;
-        self.label_image_by_id(job_id, dirty_id).map(|_| dirty_id)
-    }
-
     /// Ensures `label.selected_image` points to a valid image in the current filtered set (keeping
     /// an image with unsaved local edits selected while it still exists in the job).
     pub fn reconcile_selected_label_image(&mut self, job_id: &str) {
@@ -169,18 +153,21 @@ impl FoloApp {
         self.send_label_image_update(job_id, image_id, req, next_after, None, cx);
     }
 
-    pub(super) fn next_image_after(&self, job_id: &str, current_id: &str) -> Option<String> {
-        let shown = self.current_filtered_label_images(job_id);
-        let pos = shown.iter().position(|im| im.id == current_id)?;
-        shown.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|p| shown.get(p))).map(|im| im.id.clone())
-    }
-
     crate::impl_fns! {
+        /// Returns the filtered images of `job_id` under the current status + class filters.
+        pub fn current_filtered_label_images(&self, job_id: &str) -> Vec<LabelImage> => self.label.images.get(job_id).and_then(|l| l.ready()).map_or_else(Vec::new, |all| filter_label_images(all, self.label.img_filter, self.label.class_filter).into_iter().cloned().collect());
+        pub(super) fn dirty_editor_image_id(&self, job_id: &str) -> Option<&str> => { let id = self.label.editor.image_id.as_deref().filter(|_| self.label.editor.is_dirty() && self.label.editor.job_id.as_deref() == Some(job_id))?; self.label_image_by_id(job_id, id).map(|_| id) };
+        pub(super) fn next_image_after(&self, job_id: &str, current_id: &str) -> Option<String> => { let shown = self.current_filtered_label_images(job_id); let pos = shown.iter().position(|im| im.id == current_id)?; shown.get(pos + 1).or_else(|| pos.checked_sub(1).and_then(|p| shown.get(p))).map(|im| im.id.clone()) };
         fn begin_label_mutation(&mut self) -> u64 => { self.label.mutating = true; self.label.mutating_seq += 1; self.label.review_error = None; self.label.mutating_seq };
         fn end_label_mutation(&mut self, seq: u64) => if self.label.mutating_seq == seq { self.label.mutating = false; };
         pub(super) fn job_event_seq(&self, job_id: &str) -> u64 => self.label.job_event_seq.get(job_id).copied().unwrap_or(0);
         fn upsert_label_job_if_fresh(&mut self, job: LabelJob, seen_seq: u64) => if self.job_event_seq(&job.id) == seen_seq { self.upsert_label_job(job, false); };
         pub(super) fn selected_box_is(&self, image_id: &str) -> bool => self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image_id);
+        pub(super) fn drop_label_job_cache(&mut self, job_id: &str) => { self.label.jobs_seq += 1; if let Some(list) = self.label.jobs.ready_mut() { list.retain(|j| j.id != job_id); } self.label.images.remove(job_id); self.label.logs.remove(job_id); self.label.logs_reqs.remove(job_id); self.label.pending_log_events.remove(job_id); };
+        fn capture_label_return_focus(&self, openers: &[&'static str], w: &Window, cx: &Cx<'_>) -> Option<FocusHandle> => { let fh = w.focused(cx)?; openers.iter().any(|k| self.focus.borrow().get(*k).is_some_and(|h| h.id == fh.id)).then_some(fh) };
+        fn restore_label_focus(&mut self, target: Option<FocusHandle>, fallback_key: &'static str, w: &mut Window, cx: &mut Cx<'_>) => { let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx)); w.focus(&fh); self.verify_focus = Some(fh); cx.notify(); };
+        /// Counts exclude some image statuses. Any stored box still references a class index.
+        pub(crate) fn label_job_has_boxes(&self, id: &str) -> bool => self.label_job_by_id(id).is_some_and(|job| job.counts.boxes > 0) || self.label.images.get(id).and_then(|l| l.ready()).is_some_and(|imgs| imgs.iter().any(|im| !im.boxes.is_empty()));
         /// Opens the inline New labeling job form.
         pub fn open_new_label_job(&mut self, window: &mut Window, cx: &mut Cx<'_>) => if self.label_on() { self.open_job_fields(None, window, cx); };
         /// Closes the job form and restores focus.
@@ -443,17 +430,6 @@ impl FoloApp {
         });
     }
 
-    pub(super) fn drop_label_job_cache(&mut self, job_id: &str) {
-        self.label.jobs_seq += 1;
-        if let Some(list) = self.label.jobs.ready_mut() {
-            list.retain(|j| j.id != job_id);
-        }
-        self.label.images.remove(job_id);
-        self.label.logs.remove(job_id);
-        self.label.logs_reqs.remove(job_id);
-        self.label.pending_log_events.remove(job_id);
-    }
-
     /// Deletes a labeling job (two-click confirmed).
     pub fn delete_label_job(&mut self, job_id: &str, cx: &mut Cx<'_>) {
         if self.label.busy.contains(job_id) {
@@ -472,29 +448,6 @@ impl FoloApp {
             }
             Err(e) => this.toast_detail(Tone::Danger, format!("Couldn't delete {name}"), e.message, cx),
         });
-    }
-
-    fn capture_label_return_focus(
-        &self,
-        openers: &[&'static str],
-        w: &Window,
-        cx: &Cx<'_>,
-    ) -> Option<FocusHandle> {
-        let fh = w.focused(cx)?;
-        openers.iter().any(|k| self.focus.borrow().get(*k).is_some_and(|h| h.id == fh.id)).then_some(fh)
-    }
-
-    fn restore_label_focus(
-        &mut self,
-        target: Option<FocusHandle>,
-        fallback_key: &'static str,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx));
-        w.focus(&fh);
-        self.verify_focus = Some(fh);
-        cx.notify();
     }
 
     fn browse_label_folder(
@@ -532,25 +485,17 @@ impl FoloApp {
     }
 
     fn fail_label_form(&mut self, kind: LabelFormKind, seq: u64, err: ApiError, cx: &mut Cx<'_>) {
+        let l = &mut self.label;
         let slot = match kind {
-            LabelFormKind::NewJob => self
-                .label
-                .new_job
-                .as_mut()
-                .filter(|f| f.seq == seq)
-                .map(|f| (&mut f.submitting, &mut f.error)),
-            LabelFormKind::AddFolder => self
-                .label
-                .add_folder
-                .as_mut()
-                .filter(|f| f.seq == seq)
-                .map(|f| (&mut f.submitting, &mut f.error)),
-            LabelFormKind::ExportDs => self
-                .label
-                .export_ds
-                .as_mut()
-                .filter(|f| f.seq == seq)
-                .map(|f| (&mut f.submitting, &mut f.error)),
+            LabelFormKind::NewJob => {
+                l.new_job.as_mut().filter(|f| f.seq == seq).map(|f| (&mut f.submitting, &mut f.error))
+            }
+            LabelFormKind::AddFolder => {
+                l.add_folder.as_mut().filter(|f| f.seq == seq).map(|f| (&mut f.submitting, &mut f.error))
+            }
+            LabelFormKind::ExportDs => {
+                l.export_ds.as_mut().filter(|f| f.seq == seq).map(|f| (&mut f.submitting, &mut f.error))
+            }
         };
         if let Some((submitting, error)) = slot {
             (*submitting, *error) = (false, Some(err));
@@ -620,17 +565,6 @@ impl FoloApp {
         }
         self.label.new_job = Some(form);
         cx.notify();
-    }
-
-    /// Counts exclude some image statuses. Any stored box still references a class index.
-    pub(crate) fn label_job_has_boxes(&self, id: &str) -> bool {
-        self.label_job_by_id(id).is_some_and(|job| job.counts.boxes > 0)
-            || self
-                .label
-                .images
-                .get(id)
-                .and_then(|load| load.ready())
-                .is_some_and(|images| images.iter().any(|image| !image.boxes.is_empty()))
     }
 
     /// Validates and submits the New labeling job form.

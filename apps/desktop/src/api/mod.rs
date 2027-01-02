@@ -117,20 +117,16 @@ pub struct CreateGeneratedBench {
     pub plan: Option<BenchPlan>,
 }
 
+crate::struct_defaults! {
 /// Options for `POST /api/models/{id}/export` (`folo-f16` or `onnx` with switches).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ModelExportOptions {
-    pub format: &'static str,
+pub struct ModelExportOptions => pub fn plain(format: &'static str) {
+    pub format: &'static str = format,
     pub decode: bool,
     pub dynamic_batch: bool,
     pub dynamic_hw: bool,
     pub half: bool,
 }
-
-impl ModelExportOptions {
-    pub fn plain(format: &'static str) -> Self {
-        Self { format, decode: false, dynamic_batch: false, dynamic_hw: false, half: false }
-    }
 }
 
 macro_rules! unsupported_methods {
@@ -365,21 +361,20 @@ pub mod types {
         fn failed_epoch(&self) -> u32;
     }
 
-    /// `close_mosaic` capped at half the run, matching `folo-vision`.
-    pub fn capped_close_mosaic(close_mosaic: u32, epochs: u32) -> u32 {
-        close_mosaic.min(epochs / 2)
-    }
-
-    // Same fallback as Studio's runProgress. The server may report the active epoch before its first step.
-    fn run_progress(run: &Run) -> f64 {
-        let planned = f64::from(run.epochs.max(1));
-        if run.steps_per_epoch > 0 {
-            (run.step as f64 / (planned * run.steps_per_epoch as f64)).min(1.)
-        } else if run.status == RunStatus::Completed {
-            1.
-        } else {
-            (f64::from(run.epoch.saturating_sub(1)) / planned).min(1.)
-        }
+    crate::impl_fns! {
+        /// `close_mosaic` capped at half the run, matching `folo-vision`.
+        pub fn capped_close_mosaic(close_mosaic: u32, epochs: u32) -> u32 => close_mosaic.min(epochs / 2);
+        // Same fallback as Studio's runProgress. The server may report the active epoch before its first step.
+        fn run_progress(run: &Run) -> f64 => {
+            let planned = f64::from(run.epochs.max(1));
+            if run.steps_per_epoch > 0 { (run.step as f64 / (planned * run.steps_per_epoch as f64)).min(1.) }
+            else if run.status == RunStatus::Completed { 1. }
+            else { (f64::from(run.epoch.saturating_sub(1)) / planned).min(1.) }
+        };
+        /// Local run currently holding the training device (running or stopping), other than `except`.
+        pub fn training_now<'a>(runs: &'a [Run], except: &str) -> Option<&'a Run> => runs.iter().find(|r| r.id != except && r.cloud.is_none() && matches!(r.status, RunStatus::Running | RunStatus::Stopping));
+        /// Whether a newly queued run waits behind another run rather than starting immediately.
+        pub fn waits_to_start(run: &Run, runs: &[Run]) -> bool => run.status == RunStatus::Queued && (run.queue_position.is_some_and(|p| p > 1) || training_now(runs, &run.id).is_some() || runs.iter().any(|r| r.id != run.id && r.cloud.is_none() && r.status == RunStatus::Queued && r.queue_position.is_none()));
     }
 
     impl RunExt for Run {
@@ -417,28 +412,6 @@ pub mod types {
                 (false, _, false) => "It never trained, so nothing was saved.",
             }
         }
-    }
-
-    /// Local run currently holding the training device (running or stopping), other than `except`.
-    pub fn training_now<'a>(runs: &'a [Run], except: &str) -> Option<&'a Run> {
-        runs.iter().find(|r| {
-            r.id != except
-                && r.cloud.is_none()
-                && matches!(r.status, RunStatus::Running | RunStatus::Stopping)
-        })
-    }
-
-    /// Whether a newly queued run waits behind another run rather than starting immediately.
-    pub fn waits_to_start(run: &Run, runs: &[Run]) -> bool {
-        run.status == RunStatus::Queued
-            && (run.queue_position.is_some_and(|p| p > 1)
-                || training_now(runs, &run.id).is_some()
-                || runs.iter().any(|r| {
-                    r.id != run.id
-                        && r.cloud.is_none()
-                        && r.status == RunStatus::Queued
-                        && r.queue_position.is_none()
-                }))
     }
 
     pub trait SplitsExt {

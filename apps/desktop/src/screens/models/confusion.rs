@@ -30,53 +30,23 @@ pub(super) struct Page {
 }
 
 impl Page {
-    pub(super) fn new(classes: usize, capacity: usize, anchor: usize) -> Self {
-        let size = capacity.max(1).min(classes.max(1));
-        let start = anchor.min(classes.saturating_sub(1)) / size * size;
-        Self { start, size, classes }
-    }
-
-    pub(super) fn end(self) -> usize {
-        (self.start + self.size).min(self.classes)
-    }
-
-    pub(super) fn indices(self) -> impl Iterator<Item = usize> {
-        (self.start..self.end()).chain(std::iter::once(self.classes))
-    }
-
-    fn step(self, next: bool) -> usize {
-        if next {
-            if self.end() < self.classes { self.end() } else { 0 }
-        } else if self.start > 0 {
-            self.start - self.size
-        } else {
-            self.classes.saturating_sub(1) / self.size * self.size
-        }
+    crate::impl_fns! {
+        pub(super) fn new(classes: usize, capacity: usize, anchor: usize) -> Self => { let size = capacity.max(1).min(classes.max(1)); Self { start: anchor.min(classes.saturating_sub(1)) / size * size, size, classes } };
+        pub(super) fn end(self) -> usize => (self.start + self.size).min(self.classes);
+        pub(super) fn indices(self) -> impl Iterator<Item = usize> => (self.start..self.end()).chain(std::iter::once(self.classes));
+        fn step(self, next: bool) -> usize => if next { if self.end() < self.classes { self.end() } else { 0 } } else if self.start > 0 { self.start - self.size } else { self.classes.saturating_sub(1) / self.size * self.size };
     }
 }
 
 impl FoloApp {
-    // Leaving the grid or entering a gap only clears a pointer-owned reading.
-    fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Cx<'_>) {
-        if cell.is_none() && !self.cm_hovered {
-            return;
-        }
-        self.cm_hovered = cell.is_some();
-        if self.cm_cell != cell {
-            self.cm_cell = cell;
-            cx.notify();
-        }
-    }
-
-    fn reveal_cell(&mut self, (r, c): (usize, usize), classes: usize) {
-        if r < classes {
-            self.cm_anchor.0 = r;
-        }
-        if c < classes {
-            self.cm_anchor.1 = c;
-        }
-        self.cm_cell = Some((r, c));
-        self.cm_hovered = false;
+    crate::impl_fns! {
+        // Leaving the grid or entering a gap only clears a pointer-owned reading.
+        fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Cx<'_>) => if cell.is_some() || self.cm_hovered { self.cm_hovered = cell.is_some(); if self.cm_cell != cell { self.cm_cell = cell; cx.notify(); } };
+        fn reveal_cell(&mut self, (r, c): (usize, usize), classes: usize) => {
+            if r < classes { self.cm_anchor.0 = r; }
+            if c < classes { self.cm_anchor.1 = c; }
+            (self.cm_cell, self.cm_hovered) = (Some((r, c)), false);
+        };
     }
 
     fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Cx<'_>) -> El {
@@ -523,24 +493,10 @@ impl FoloApp {
     }
 }
 
-// Publish class positions without exposing user-supplied class names.
-fn cell_description(r: usize, c: usize, classes: usize, count: u32, share: f32) -> String {
-    let pct = if count == 0 { "0".into() } else { share_pct(share) };
-    match (r == classes, c == classes) {
-        (true, true) => "No object and no prediction. No value.".into(),
-        (true, false) => {
-            format!("No actual object, predicted class {}. {count}, {pct}% of false positives.", c + 1)
-        }
-        (false, true) => format!("Actual class {}, missed. {count}, {pct}% of this class.", r + 1),
-        (false, false) => {
-            format!("Actual class {}, predicted class {}. {count}, {pct}% of this class.", r + 1, c + 1)
-        }
-    }
-}
-
-fn short_name(name: &str) -> String {
-    let short: String = name.chars().take(3).collect();
-    if short.chars().count() < name.chars().count() { format!("{short}.") } else { short }
+crate::impl_fns! {
+    // Publish class positions without exposing user-supplied class names.
+    fn cell_description(r: usize, c: usize, classes: usize, count: u32, share: f32) -> String => { let pct = if count == 0 { "0".into() } else { share_pct(share) }; match (r == classes, c == classes) { (true, true) => "No object and no prediction. No value.".into(), (true, false) => format!("No actual object, predicted class {}. {count}, {pct}% of false positives.", c + 1), (false, true) => format!("Actual class {}, missed. {count}, {pct}% of this class.", r + 1), (false, false) => format!("Actual class {}, predicted class {}. {count}, {pct}% of this class.", r + 1, c + 1) } };
+    fn short_name(name: &str) -> String => { let short: String = name.chars().take(3).collect(); if short.chars().count() < name.chars().count() { format!("{short}.") } else { short } };
 }
 
 #[cfg(test)]

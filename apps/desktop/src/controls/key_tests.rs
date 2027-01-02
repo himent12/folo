@@ -162,23 +162,7 @@ fn buttons_selects_tabs_sliders_and_modal_focus_trap() {
 
     h.drive_frame(|this, w, cx| {
         this.store.images.insert("loading-ds".into(), crate::store::Load::Loading);
-        this.inspector = Some(crate::app::Inspector {
-            dataset: "loading-ds".into(),
-            index: 0,
-            sample: None,
-            sample_snapshot: None,
-            shortcuts_open: false,
-            zoom: 1.0,
-            pan: (0., 0.),
-            boxes: true,
-            labels: true,
-            hover_box: None,
-            hover_from_stage: false,
-            focused_box: None,
-            drag_from: None,
-            want: None,
-            shown: None,
-        });
+        this.inspector = Some(crate::app::Inspector::new("loading-ds".into(), 0));
         w.focus(&this.inspector_focus);
         cx.notify();
     });

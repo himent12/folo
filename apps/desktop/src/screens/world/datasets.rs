@@ -4,7 +4,6 @@
 use super::action_space_summary;
 use crate::screens::kit::prelude::*;
 use crate::screens::overview::kit::*;
-use crate::screens::th;
 use crate::theme::{Theme, radius, size as tsize, space, ty};
 use crate::world::{WORLD_ENV_OPTIONS, WORLD_EPISODES_OPTIONS, WORLD_RES_OPTIONS, WORLD_STEPS_OPTIONS};
 
@@ -36,10 +35,19 @@ impl FoloApp {
                 let datasets = list.datasets.clone();
                 let selected_id = self.world.selected_dataset_id.clone();
                 let deleting = self.world.deleting_datasets.clone();
-                let head = dense_table_row(t, space::S_3)
-                    .trio(flex_cell(th(t, "Dataset")), fixed_cell(space::S_16 + space::S_6, th(t, "Env")), fixed_cell(space::S_16 + space::S_4, th(t, "Res")))
-                    .child(fixed_cell(space::S_16 * 2., th(t, "Action Space")))
-                    .trio(right_cell(space::S_16 + space::S_4, th(t, "Episodes")), right_cell(space::S_16 + space::S_6, th(t, "Frames")), right_cell(space::S_16 + space::S_8, th(t, "Action")));
+                let head = dense_th_row(
+                    t,
+                    space::S_3,
+                    &[
+                        ("Dataset", 0., false),
+                        ("Env", space::S_16 + space::S_6, false),
+                        ("Res", space::S_16 + space::S_4, false),
+                        ("Action Space", space::S_16 * 2., false),
+                        ("Episodes", space::S_16 + space::S_4, true),
+                        ("Frames", space::S_16 + space::S_6, true),
+                        ("Action", space::S_16 + space::S_8, true),
+                    ],
+                );
 
                 let rows: Vec<AnyElement> = datasets
                     .into_iter()

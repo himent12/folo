@@ -5,7 +5,6 @@ use crate::screens::kit::prelude::*;
 
 use crate::api::*;
 use crate::rl::RlTab;
-use crate::screens::th;
 use crate::theme::{Theme, size as tsize, space, ty};
 
 use super::{base_kind_tone, rl_action_space_summary};
@@ -26,17 +25,18 @@ impl FoloApp {
             ),
             Load::Ready(policies) => {
                 let policies = policies.clone();
-                let head = dense_table_row(t, space::S_3)
-                    .trio(
-                        flex_cell(th(t, "Policy")),
-                        fixed_cell(160., th(t, "Base model")),
-                        fixed_cell(112., th(t, "Actions")),
-                    )
-                    .trio(
-                        right_cell(76., th(t, "Return")),
-                        right_cell(76., th(t, "Size")),
-                        right_cell(188., th(t, "Operations")),
-                    );
+                let head = dense_th_row(
+                    t,
+                    space::S_3,
+                    &[
+                        ("Policy", 0., false),
+                        ("Base model", 160., false),
+                        ("Actions", 112., false),
+                        ("Return", 76., true),
+                        ("Size", 76., true),
+                        ("Operations", 188., true),
+                    ],
+                );
 
                 let rows: Vec<AnyElement> = policies
                     .into_iter()

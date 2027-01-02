@@ -9,10 +9,7 @@ pub(super) fn is_final(ev: &RlEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        HttpBackend,
-        tests::{assert_api, canned_server, http_resp, json, no_content, ok_json, png_resp},
-    };
+    use super::super::tests::{assert_api, canned_api, json, no_content, ok_json, png_resp, sse_resp};
     use crate::api::*;
 
     #[test]
@@ -29,7 +26,7 @@ mod tests {
         let sse = "event: phase\ndata: {\"phase\":\"training_rl\"}\n\nevent: done\ndata: {\"mean_return\":12.4,\"best_return\":12.4,\"policy_id\":\"rlpol_1\"}\n\n";
         let fake_png = b"\x89PNG\r\n\x1a\nRLPNG";
 
-        let (url, reqs) = canned_server(vec![
+        let (api, reqs) = canned_api(vec![
             ok_json(&format!(r#"{{"agents":[{agent_j}]}}"#)),
             ok_json(&format!(r#"{{"models":[{base_j}]}}"#)),
             json("201 Created", base_j),
@@ -47,12 +44,11 @@ mod tests {
             ok_json(&run_j),
             ok_json(&run_j.replace("\"running\"", "\"stopped\"")),
             ok_json(metrics_j),
-            http_resp("200 OK", "content-type: text/event-stream\r\n", sse),
+            sse_resp(sse),
             no_content(),
             ok_json(&format!(r#"{{"policies":[{policy_j}]}}"#)),
             no_content(),
         ]);
-        let api = HttpBackend::new(&url);
 
         assert_eq!(api.rl_agents().unwrap()[0].id, LabelAgentId::Codex);
         assert_api(&reqs, "GET", "/rl/agents");
@@ -125,9 +121,8 @@ mod tests {
             let sse = format!(
                 "event: status\ndata: {{\"status\":\"running\"}}\n\nevent: status\ndata: {{\"status\":\"{wire}\"}}\n\nevent: phase\ndata: {{\"phase\":\"training_rl\"}}\n\n"
             );
-            let (url, _reqs) =
-                canned_server(vec![http_resp("200 OK", "content-type: text/event-stream\r\n", &sse)]);
-            let sub = HttpBackend::new(&url).rl_run_events("rlrun_1").unwrap();
+            let (api, _reqs) = canned_api(vec![sse_resp(&sse)]);
+            let sub = api.rl_run_events("rlrun_1").unwrap();
             let evs: Vec<RlEvent> = std::iter::from_fn(|| sub.recv().ok()).collect();
             assert_eq!(evs.len(), 2, "stream should stop after terminal status {wire}");
             assert!(matches!(&evs[0], RlEvent::Status(s) if s.status == RunStatus::Running));

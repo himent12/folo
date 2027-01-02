@@ -27,15 +27,11 @@ const TINY_SIZE: f64 = 0.05;
 const TINY_WARN: f64 = 0.1;
 const EMPTY_WARN: f64 = 0.1;
 
-fn share_below(h: &Histogram, limit: f64) -> f64 {
-    let (mut below, mut total) = (0u64, 0u64);
-    for (i, &c) in h.counts.iter().enumerate() {
-        total += c;
-        if h.edges.get(i + 1).is_some_and(|&e| e <= limit + 1e-12) {
-            below += c;
-        }
-    }
-    if total == 0 { 0. } else { below as f64 / total as f64 }
+crate::impl_fns! {
+    fn share_below(h: &Histogram, limit: f64) -> f64 => { let (mut below, mut total) = (0u64, 0u64); for (i, &c) in h.counts.iter().enumerate() { total += c; if h.edges.get(i + 1).is_some_and(|&e| e <= limit + 1e-12) { below += c; } } if total == 0 { 0. } else { below as f64 / total as f64 } };
+    pub fn finding_count(items: &[Finding]) -> usize => items.iter().filter(|f| f.severity != Severity::Ok).count();
+    fn words_w(s: &str) -> f32 => { let mut w = 0.; while may_overflow(s, ty::SM.size, w) { w += 4.; } w };
+    pub fn findings_text(items: &[Finding]) -> String => items.iter().map(|f| format!("{}: {}", f.short, f.detail)).collect::<Vec<_>>().join(" · ");
 }
 
 /// What `stats.broken_labels` counts and costs (docs/API.md).
@@ -158,18 +154,6 @@ pub fn health_checks(d: &Dataset, s: &DatasetStats, counts: Option<&IssueCounts>
     out
 }
 
-pub fn finding_count(items: &[Finding]) -> usize {
-    items.iter().filter(|f| f.severity != Severity::Ok).count()
-}
-
-fn words_w(s: &str) -> f32 {
-    let mut w = 0.;
-    while may_overflow(s, ty::SM.size, w) {
-        w += 4.;
-    }
-    w
-}
-
 pub fn findings_that_fit(items: &[Finding], width: f32) -> usize {
     let mut room = width - 32. - 64. - 72.;
     let mut n = 0;
@@ -223,23 +207,14 @@ pub fn health_line(t: &Theme, items: &[Finding], width: f32) -> folo_ui::Div {
         })
 }
 
-pub fn findings_text(items: &[Finding]) -> String {
-    items.iter().map(|f| format!("{}: {}", f.short, f.detail)).collect::<Vec<_>>().join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::{Backend, mock::MockBackend};
 
-    fn mock_ds() -> (Dataset, DatasetStats) {
-        let d = MockBackend::new(4200, true).dataset("ds_3b91").unwrap();
-        let s = d.stats.clone().unwrap();
-        (d, s)
-    }
-
-    fn hist(edges: &[f64], counts: &[u64]) -> Histogram {
-        Histogram { edges: edges.to_vec(), counts: counts.to_vec() }
+    crate::impl_fns! {
+        fn mock_ds() -> (Dataset, DatasetStats) => { let d = MockBackend::new(4200, true).dataset("ds_3b91").unwrap(); let s = d.stats.clone().unwrap(); (d, s) };
+        fn hist(edges: &[f64], counts: &[u64]) -> Histogram => Histogram { edges: edges.to_vec(), counts: counts.to_vec() };
     }
 
     #[test]
