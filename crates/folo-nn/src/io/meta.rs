@@ -488,6 +488,12 @@ impl ModelConfig {
                             "unknown {field} `{name}` (expected {})",
                             valid.join(", ")
                         );
+                        if field == "convnext_backbone" {
+                            check!(
+                                self.vit_backbone.is_none(),
+                                "convnext_backbone and vit_backbone cannot be combined"
+                            );
+                        }
                         check!(
                             self.spec == FOLO2_SPEC,
                             "{field} is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
@@ -501,10 +507,6 @@ impl ModelConfig {
                         );
                     }
                 }
-                check!(
-                    self.convnext_backbone.is_none() || self.vit_backbone.is_none(),
-                    "convnext_backbone and vit_backbone cannot be combined"
-                );
                 check!(
                     !self.sta_rich.unwrap_or(false) || self.vit_backbone.is_some(),
                     "sta_rich requires vit_backbone"

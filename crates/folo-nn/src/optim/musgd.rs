@@ -536,7 +536,7 @@ fn muon_step_cpu(
         Ok(Some(PreparedMat { p, u, v, g }))
     };
 
-    let mut mats = MatBatch::with_capacity(ps.len(), c);
+    let mut mats = MatBatch::with_capacity(dws.iter().filter(|&&dw| !dw).count(), c);
     if can_par {
         let prepared: Vec<Option<PreparedMat<'_>>> = folo_core::cpu::in_pool(|| {
             (0..ps.len())
@@ -646,7 +646,7 @@ fn muon_step_tensor_ops(
     } else {
         bs.iter().map(|b| b.mul_scalar(1.0)).collect::<folo_core::Result<Vec<_>>>()?
     };
-    let mut mats = MatBatch::with_capacity(ps.len(), c);
+    let mut mats = MatBatch::with_capacity(dws.iter().filter(|&&dw| !dw).count(), c);
     for (i, ((&p, u), &dw)) in ps.iter().zip(us).zip(dws).enumerate() {
         let v = vs.get(i).copied().flatten();
         let g = cautious_snaps.get(i).and_then(Option::as_ref).unwrap_or_else(|| gs[i].as_tensor());

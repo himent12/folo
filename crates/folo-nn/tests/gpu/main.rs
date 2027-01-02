@@ -695,7 +695,7 @@ fn check_amp_grads(got: &Grads, want: &Grads, leaves: &[&Tensor], f32_seed: Opti
         assert_eq!(got.get(t).is_some(), t.requires_grad(), "{what}: {:?}", t.dims());
         if let Some(g) = got.get(t) {
             let w = want.get(t).unwrap();
-            assert_eq!(g.dtype(), t.dtype(), "{what}: {:?}", t.dims());
+            assert_eq!((g.dtype(), w.dtype()), (t.dtype(), t.dtype()), "{what}: {:?}", t.dims());
             assert_bits_eq(g, w, &format!("{what}: {:?}", t.dims()));
             if let Some(wide) = f32_seed {
                 let s = wide.get(t).unwrap();

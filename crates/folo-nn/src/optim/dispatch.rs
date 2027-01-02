@@ -497,7 +497,7 @@ pub(crate) fn collect_f16_shadow_indices(
     let (mut out, mut cached_dev) = (Vec::new(), None);
     for (gi, grp) in groups.iter().enumerate() {
         for (pi, (_, p)) in grp.params.iter().enumerate() {
-            if grads.grad(p).is_some() {
+            if !p.device().is_cpu() && p.has_f16_cache() && grads.grad(p).is_some() {
                 record_f16_shadow(p, gi, pi, &mut cached_dev, &mut out);
             }
         }

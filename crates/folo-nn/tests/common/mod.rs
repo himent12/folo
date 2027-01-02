@@ -263,17 +263,17 @@ pub fn check_amp_fwd_bwd(
     assert!(f32s(ga.get(input_gpu).unwrap()).iter().all(|v| v.is_finite()), "{label}: non-finite grad");
 }
 
+/// Minimal [`Module`] backed by a flat list of named parameters and buffers.
 pub struct TensorModule(pub Vec<(String, Tensor, TensorKind)>);
 
 impl TensorModule {
+    /// Build a module whose tensors are all [`TensorKind::Parameter`].
     pub fn params<S: Into<String>>(items: impl IntoIterator<Item = (S, Tensor)>) -> Self {
         Self(items.into_iter().map(|(n, t)| (n.into(), t, TensorKind::Parameter)).collect())
     }
+    /// Build a single-parameter module.
     pub fn single(name: &str, t: Tensor) -> Self {
         Self::params([(name, t)])
-    }
-    pub fn from_named(items: Vec<(&str, Tensor, TensorKind)>) -> Self {
-        Self(items.into_iter().map(|(n, t, k)| (n.into(), t, k)).collect())
     }
 }
 
@@ -283,31 +283,38 @@ impl Module for TensorModule {
     }
 }
 
+/// Construct an `F32` tensor from a slice and shape.
 pub fn t_f32<const N: usize>(v: &[f32], s: [usize; N]) -> Tensor {
     Tensor::from_slice(v, s).unwrap()
 }
 
+/// Construct an `I64` tensor from a slice and shape.
 pub fn t_i64<const N: usize>(v: &[i64], s: [usize; N]) -> Tensor {
     Tensor::from_slice(v, s).unwrap()
 }
 
+/// Borrow a slice of tensors as `Vec<&Tensor>`.
 pub fn refs(v: &[Tensor]) -> Vec<&Tensor> {
     v.iter().collect()
 }
 
+/// Run `f` inside a `no_grad()` guard.
 pub fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
     let _g = no_grad();
     f()
 }
 
+/// Clone `t` into a fresh CPU leaf tensor with `requires_grad = true`.
 pub fn clone_leaf(t: &Tensor) -> Tensor {
     Tensor::from_vec(f32s(t), t.shape().clone()).unwrap().requires_grad_()
 }
 
+/// Clone each tensor in `init` into paired CPU and `dev` leaf tensors.
 pub fn paired_leaves(init: &[Tensor], dev: Device) -> (Vec<Tensor>, Vec<Tensor>) {
     (init.iter().map(clone_leaf).collect(), init.iter().map(|t| to_gpu_leaf(t, dev)).collect())
 }
 
+/// Assert `res` is `Err` and its display message contains `needle`.
 #[track_caller]
 pub fn assert_err_contains<T, E: std::fmt::Display>(res: std::result::Result<T, E>, needle: &str) {
     let err = match res {
@@ -317,10 +324,12 @@ pub fn assert_err_contains<T, E: std::fmt::Display>(res: std::result::Result<T, 
     assert!(err.contains(needle), "expected `{needle}` in error: {err}");
 }
 
+/// Snapshot a module's named tensors as `(name, f32_bits)` pairs.
 pub fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
     m.named_tensors().into_iter().map(|nt| (nt.name, bits(&nt.tensor))).collect()
 }
 
+/// Construct a boxed optimizer of `kind` over `groups`.
 pub fn mk_opt(kind: OptimKind, groups: Vec<ParamGroup>) -> Box<dyn Optimizer> {
     match kind {
         OptimKind::Sgd => Box::new(Sgd::new(groups).unwrap()),
@@ -329,6 +338,7 @@ pub fn mk_opt(kind: OptimKind, groups: Vec<ParamGroup>) -> Box<dyn Optimizer> {
     }
 }
 
+/// Build paired CPU/GPU gradients via `mk_g` and step both optimizers.
 pub fn step_opt_pair(
     oc: &mut dyn Optimizer,
     og: &mut dyn Optimizer,

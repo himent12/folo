@@ -18,7 +18,7 @@ use folo_nn::*;
 use folo_test_support::TestFile;
 use serde_json::Value;
 
-pub(crate) use common::{TensorModule, assert_err_contains, assert_max_diff, bits, f32s, mk_opt, state_bits};
+pub(crate) use common::{TensorModule, assert_err_contains, assert_max_diff, bits, mk_opt, state_bits};
 
 pub(crate) fn tmp(name: &str) -> TestFile {
     TestFile::new("nn-tests", name)
