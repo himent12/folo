@@ -100,6 +100,15 @@ impl WindowInner {
         pub(crate) fn with_callback[C: ?Sized, R](&self, slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>, f: impl FnOnce(&mut Box<C>) -> R) -> Option<R> => with_slot(&self.state, |s| slot(&mut s.t.callbacks), f);
         pub(crate) fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> => self.with_callback(|c| &mut c.input, |f| f(input));
         pub(crate) fn with_input_handler<R>(&self, f: impl FnOnce(&mut dyn PlatformInputHandler) -> R) -> Option<R> => with_slot(&self.state, |s| &mut s.t.input_handler, |h| f(h.as_mut()));
+        pub(crate) fn is_visible(&self) -> bool => unsafe {
+            // SAFETY: plain visibility query.
+            IsWindowVisible(self.hwnd)
+        }.as_bool();
+        pub(crate) fn is_maximized(&self) -> bool => {
+            let s = self.state.borrow();
+            // SAFETY: plain query on our window.
+            !s.is_fullscreen() && if self.offscreen { s.offscreen_maximized } else { unsafe { IsZoomed(self.hwnd) }.as_bool() }
+        };
     }
 
     pub(crate) fn draw(&self, expose: bool, force_render: bool) -> bool {
@@ -114,15 +123,6 @@ impl WindowInner {
             |f| f(RequestFrameOptions { require_presentation: expose, force_render }),
         )
         .is_some()
-    }
-
-    pub(crate) fn is_maximized(&self) -> bool {
-        let s = self.state.borrow();
-        if self.offscreen {
-            return !s.is_fullscreen() && s.offscreen_maximized;
-        }
-        // SAFETY: plain query on our window.
-        !s.is_fullscreen() && unsafe { IsZoomed(self.hwnd) }.as_bool()
     }
 
     pub(crate) fn calculate_window_bounds(&self) -> (Bounds<Pixels>, bool) {
@@ -516,21 +516,20 @@ impl PlatformWindow for WindowsWindow {
         }
     }
     fn zoom(&self) {
-        // SAFETY: plain visibility query.
-        let visible = unsafe { IsWindowVisible(self.0.hwnd) }.as_bool();
-        if visible && self.0.offscreen {
+        if !self.0.is_visible() {
+            if let Some((_, state)) = self.0.state.borrow_mut().initial_placement.as_mut() {
+                *state = WindowOpenState::Maximized;
+            }
+        } else if self.0.offscreen {
             self.post_self(|inner| inner.offscreen_toggle_zoom());
-        } else if visible {
+        } else {
             let cmd = if self.0.is_maximized() { SW_RESTORE } else { SW_MAXIMIZE };
             // SAFETY: showing our own window.
             let _ = unsafe { ShowWindowAsync(self.0.hwnd, cmd) };
-        } else if let Some((_, state)) = self.0.state.borrow_mut().initial_placement.as_mut() {
-            *state = WindowOpenState::Maximized;
         }
     }
     fn toggle_fullscreen(&self) {
-        // SAFETY: plain visibility query.
-        if unsafe { IsWindowVisible(self.0.hwnd) }.as_bool() {
+        if self.0.is_visible() {
             self.post_self(|inner| inner.toggle_fullscreen_now());
         } else if let Some((_, state)) = self.0.state.borrow_mut().initial_placement.as_mut() {
             *state = WindowOpenState::Fullscreen;

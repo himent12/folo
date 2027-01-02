@@ -69,6 +69,8 @@ impl FoloApp {
         fn reload_label_job_data(&mut self, id: &str, cx: &mut Cx<'_>) => { self.reload_label_images(id, cx); self.reload_label_logs(id, cx); self.refresh_label_jobs(cx); };
         fn buffer_image_event(&mut self, id: &str, ev: impl FnOnce() -> PendingImageEvent) => if self.label.images_reqs.contains_key(id) { self.label.pending_image_events.entry(id.to_string()).or_default().push(ev()); };
         pub(super) fn upsert_label_image(&mut self, job_id: &str, image: LabelImage) => if let Some(list) = self.label.images.get_mut(job_id).and_then(|l| l.ready_mut()) { upsert_by_id(list, image, |i| i.id.as_str(), false); };
+        /// Picks the first available agent if none is selected yet (or the selected one is unavailable).
+        pub(crate) fn sync_default_label_agent(&mut self, agents: &[LabelAgent]) => if let Some(first) = crate::screens::kit::pick_default_agent(agents, self.label.agent_id) { (self.label.agent_id, self.label.model_idx, self.label.effort, self.label.fast) = (Some(first.id), 0, first.default_effort, false); };
     }
 
     /// Loads the labeling jobs list and available coding agents once each.
@@ -92,14 +94,6 @@ impl FoloApp {
                     this.label.agents = r.into();
                 },
             );
-        }
-    }
-
-    /// Picks the first available agent if none is selected yet (or the selected one is unavailable).
-    pub(crate) fn sync_default_label_agent(&mut self, agents: &[LabelAgent]) {
-        if let Some(first) = crate::screens::kit::pick_default_agent(agents, self.label.agent_id) {
-            (self.label.agent_id, self.label.model_idx, self.label.effort, self.label.fast) =
-                (Some(first.id), 0, first.default_effort, false);
         }
     }
 

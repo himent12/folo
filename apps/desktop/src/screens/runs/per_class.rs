@@ -15,12 +15,10 @@ pub(super) struct ClassRow {
     pub delta: Option<f32>,
 }
 
-pub(super) fn class_rows(epochs: &[Epoch]) -> Vec<ClassRow> {
-    super::export::latest_per_class_ranked(
-        epochs,
-        |c, delta| ClassRow { class: c.class, ap: c.map50_95, delta },
-        |r| (r.ap, r.class),
-    )
+crate::impl_fns! {
+    pub(super) fn class_rows(epochs: &[Epoch]) -> Vec<ClassRow> => super::export::latest_per_class_ranked(epochs, |c, delta| ClassRow { class: c.class, ap: c.map50_95, delta }, |r| (r.ap, r.class));
+    pub(super) fn delta_text(d: f32) -> String => { let s = (d * 1000.).round() / 1000.; if s > 0. { format!("▲{s:.3}") } else if s < 0. { format!("▼{:.3}", -s) } else { "0.000".into() } };
+    fn beside_min_h(rows: usize) -> f32 => HEAD + rows.min(BESIDE_ROWS) as f32 * ROW;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,26 +44,11 @@ pub(super) fn per_class_state(load: Option<&Load<RunData>>) -> PerClass {
     }
 }
 
-pub(super) fn delta_text(d: f32) -> String {
-    let shown = (d * 1000.).round() / 1000.;
-    if shown > 0. {
-        format!("▲{shown:.3}")
-    } else if shown < 0. {
-        format!("▼{:.3}", -shown)
-    } else {
-        "0.000".into()
-    }
-}
-
 const AP_W: f32 = 64.;
 const DELTA_W: f32 = 64.;
 const ROW: f32 = 32.;
 const HEAD: f32 = 32.;
 const BESIDE_ROWS: usize = 8;
-
-fn beside_min_h(rows: usize) -> f32 {
-    HEAD + rows.min(BESIDE_ROWS) as f32 * ROW
-}
 
 impl FoloApp {
     pub(super) fn per_class_panel(&mut self, r: &Run, beside: bool, w: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -189,14 +172,8 @@ mod tests {
     use super::*;
     use crate::api::{Backend, ClassMetrics, mock::MockBackend};
 
-    fn epoch(n: u32, aps: &[(u32, f32)]) -> Epoch {
-        let mut e = MockBackend::new(4200, true).metrics("run_52e8").unwrap().epochs.remove(0);
-        e.epoch = n;
-        e.val.per_class = aps
-            .iter()
-            .map(|&(class, ap)| ClassMetrics { class, map50: ap, map50_95: ap, precision: 0.5, recall: 0.5 })
-            .collect();
-        e
+    crate::impl_fns! {
+        fn epoch(n: u32, aps: &[(u32, f32)]) -> Epoch => { let mut e = MockBackend::new(4200, true).metrics("run_52e8").unwrap().epochs.remove(0); e.epoch = n; e.val.per_class = aps.iter().map(|&(class, ap)| ClassMetrics { class, map50: ap, map50_95: ap, precision: 0.5, recall: 0.5 }).collect(); e };
     }
 
     #[test]

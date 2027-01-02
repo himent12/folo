@@ -35,8 +35,9 @@ pub trait GlyphPainter {
 struct Span<T>(Option<(Point<Pixels>, T)>);
 
 impl<T> Span<T> {
-    fn new() -> Self {
-        Self(None)
+    crate::impl_fns! {
+        fn new() -> Self => Self(None);
+        fn finish(&mut self, end_x: Pixels, half_w: Pixels, paint: impl FnMut(Point<Pixels>, Pixels, &T)) => Self::flush(self.0.take().as_ref(), end_x, half_w, false, paint);
     }
 
     fn flush_wrap(
@@ -70,10 +71,6 @@ impl<T> Span<T> {
             }
             paint(o, w, style);
         }
-    }
-
-    fn finish(&mut self, end_x: Pixels, half_w: Pixels, paint: impl FnMut(Point<Pixels>, Pixels, &T)) {
-        Self::flush(self.0.take().as_ref(), end_x, half_w, false, paint);
     }
 }
 
@@ -324,21 +321,10 @@ pub fn paint_line_background(
     })
 }
 
-fn aligned_origin_x(
-    origin: Point<Pixels>,
-    align_width: Pixels,
-    last_glyph_x: Pixels,
-    align: &TextAlign,
-    layout: &LineLayout,
-    wrap_boundary: Option<&&WrapBoundary>,
-) -> Pixels {
-    let end_of_line = wrap_boundary.map_or(layout.width, |WrapBoundary { run_ix, glyph_ix }| {
-        layout.runs[*run_ix].glyphs[*glyph_ix].position.x
-    });
-    let line_width = end_of_line - last_glyph_x;
-    match align {
-        TextAlign::Left => origin.x,
-        TextAlign::Center => (origin.x * 2.0 + align_width - line_width) / 2.0,
-        TextAlign::Right => origin.x + align_width - line_width,
-    }
+crate::impl_fns! {
+    fn aligned_origin_x(origin: Point<Pixels>, align_width: Pixels, last_glyph_x: Pixels, align: &TextAlign, layout: &LineLayout, wrap_boundary: Option<&&WrapBoundary>) -> Pixels => {
+        let end = wrap_boundary.map_or(layout.width, |b| layout.runs[b.run_ix].glyphs[b.glyph_ix].position.x);
+        let w = end - last_glyph_x;
+        match align { TextAlign::Left => origin.x, TextAlign::Center => (origin.x * 2.0 + align_width - w) / 2.0, TextAlign::Right => origin.x + align_width - w }
+    };
 }

@@ -103,17 +103,10 @@ fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla, Hsla) {
             crate::theme::over(t.bg_raised, t.bg_hover),
             crate::theme::over(t.bg_raised, t.bg_active),
         ),
-        Btn::Danger => (
+        Btn::Danger | Btn::DangerCommit => (
             t.danger_muted,
             t.danger_text,
-            None,
-            crate::theme::alpha(t.danger_solid, 0.2),
-            crate::theme::alpha(t.danger_solid, 0.28),
-        ),
-        Btn::DangerCommit => (
-            t.danger_muted,
-            t.danger_text,
-            Some(t.danger_solid),
+            (kind == Btn::DangerCommit).then_some(t.danger_solid),
             crate::theme::alpha(t.danger_solid, 0.2),
             crate::theme::alpha(t.danger_solid, 0.28),
         ),

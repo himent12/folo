@@ -24,15 +24,11 @@ pub struct Context<'a, T> {
 
 impl<T> Deref for Context<'_, T> {
     type Target = App;
-    fn deref(&self) -> &App {
-        self.app
-    }
+    crate::impl_fns! { fn deref(&self) -> &App => self.app; }
 }
 
 impl<T> DerefMut for Context<'_, T> {
-    fn deref_mut(&mut self) -> &mut App {
-        self.app
-    }
+    crate::impl_fns! { fn deref_mut(&mut self) -> &mut App => self.app; }
 }
 
 impl<'a, T: 'static> Context<'a, T> {
@@ -310,16 +306,18 @@ impl App {
         }
     }
 
-    /// Calls `on_notify` whenever `entity` notifies, while the subscription lives.
-    pub fn observe<W: 'static>(
-        &mut self,
-        entity: &Entity<W>,
-        mut on_notify: impl FnMut(Entity<W>, &mut App) + 'static,
-    ) -> Subscription {
-        self.observe_internal(entity, move |e, cx| {
-            on_notify(e, cx);
-            true
-        })
+    crate::impl_fns! {
+        /// Calls `on_notify` whenever `entity` notifies, while the subscription lives.
+        pub fn observe[W: 'static](&mut self, entity: &Entity<W>, mut on_notify: impl FnMut(Entity<W>, &mut App) + 'static) -> Subscription => self.observe_internal(entity, move |e, cx| { on_notify(e, cx); true });
+        /// Calls `on_event` with each event of type `Evt` that `entity` emits, while the subscription lives.
+        pub fn subscribe[T: 'static + EventEmitter<Evt>, Evt: 'static](&mut self, entity: &Entity<T>, mut on_event: impl FnMut(Entity<T>, &Evt, &mut App) + 'static) -> Subscription => self.subscribe_internal(entity, move |e, ev, cx| { on_event(e, ev, cx); true });
+        /// Calls `f` whenever global `G` is set or updated, while the subscription lives.
+        pub fn observe_global<G: Global>(&mut self, mut f: impl FnMut(&mut App) + 'static) -> Subscription => self.observe_global_internal::<G>(move |cx| { f(cx); true });
+        pub(crate) fn observe_global_internal<G: Global>(&mut self, f: impl FnMut(&mut App) -> bool + 'static) -> Subscription => { let (sub, activate) = self.global_observers.insert(TypeId::of::<G>(), Box::new(f)); self.defer(move |_| activate()); sub };
+        /// Registers an app-level handler for action `A`.
+        pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut App) + 'static) => self.global_action_listeners.entry(TypeId::of::<A>()).or_default().push(Rc::new(move |action, phase, cx| if phase == DispatchPhase::Bubble { listener(action.downcast_ref().expect("action type"), cx) }));
+        /// Registers `on_quit` to run when the app quits; the quit waits briefly for the returned future.
+        pub fn on_app_quit[Fut: 'static + Future<Output = ()>](&self, mut on_quit: impl FnMut(&mut App) -> Fut + 'static) -> Subscription => { let (sub, activate) = self.quit_observers.insert((), Box::new(move |cx| Box::pin(on_quit(cx)) as LocalBoxFuture)); activate(); sub };
     }
 
     pub(crate) fn observe_internal<W: 'static>(
@@ -334,18 +332,6 @@ impl App {
         );
         self.defer(move |_| activate());
         sub
-    }
-
-    /// Calls `on_event` with each event of type `Evt` that `entity` emits, while the subscription lives.
-    pub fn subscribe<T: 'static + EventEmitter<Evt>, Evt: 'static>(
-        &mut self,
-        entity: &Entity<T>,
-        mut on_event: impl FnMut(Entity<T>, &Evt, &mut App) + 'static,
-    ) -> Subscription {
-        self.subscribe_internal(entity, move |e, ev, cx| {
-            on_event(e, ev, cx);
-            true
-        })
     }
 
     pub(crate) fn subscribe_internal<T: 'static + EventEmitter<Evt>, Evt: 'static>(
@@ -368,14 +354,6 @@ impl App {
         sub
     }
 
-    crate::impl_fns! {
-        /// Calls `f` whenever global `G` is set or updated, while the subscription lives.
-        pub fn observe_global<G: Global>(&mut self, mut f: impl FnMut(&mut App) + 'static) -> Subscription => self.observe_global_internal::<G>(move |cx| { f(cx); true });
-        pub(crate) fn observe_global_internal<G: Global>(&mut self, f: impl FnMut(&mut App) -> bool + 'static) -> Subscription => { let (sub, activate) = self.global_observers.insert(TypeId::of::<G>(), Box::new(f)); self.defer(move |_| activate()); sub };
-        /// Registers an app-level handler for action `A`.
-        pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut App) + 'static) => self.global_action_listeners.entry(TypeId::of::<A>()).or_default().push(Rc::new(move |action, phase, cx| if phase == DispatchPhase::Bubble { listener(action.downcast_ref().expect("action type"), cx) }));
-    }
-
     pub(crate) fn dispatch_global_action(&mut self, action: &dyn Action, phase: DispatchPhase) -> bool {
         if phase == DispatchPhase::Capture {
             self.propagate_event = true;
@@ -394,16 +372,5 @@ impl App {
             DispatchPhase::Capture => listeners.iter().all(&mut run),
             DispatchPhase::Bubble => listeners.iter().rev().all(&mut run),
         }
-    }
-
-    /// Registers `on_quit` to run when the app quits; the quit waits briefly for the returned future.
-    pub fn on_app_quit<Fut: 'static + Future<Output = ()>>(
-        &self,
-        mut on_quit: impl FnMut(&mut App) -> Fut + 'static,
-    ) -> Subscription {
-        let (sub, activate) =
-            self.quit_observers.insert((), Box::new(move |cx| Box::pin(on_quit(cx)) as LocalBoxFuture));
-        activate();
-        sub
     }
 }

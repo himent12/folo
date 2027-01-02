@@ -30,10 +30,11 @@ crate::impl_fns! {
 }
 
 impl FoloApp {
-    fn sync_compare_ids(&mut self) {
-        if let Some(runs) = self.store.runs.ready() {
-            self.run_compare.ids = reconcile_compare_runs(&self.run_compare.ids, runs);
-        }
+    crate::impl_fns! {
+        fn sync_compare_ids(&mut self) => if let Some(runs) = self.store.runs.ready() { self.run_compare.ids = reconcile_compare_runs(&self.run_compare.ids, runs); };
+        pub fn run_compare_add(&mut self, id: String, cx: &mut Cx<'_>) => { self.sync_compare_ids(); if !self.run_compare.ids.contains(&id) && self.run_compare.ids.len() < RUN_COMPARE_MAX { self.run_compare.ids.push(id); self.run_compare.seeded = true; cx.notify(); } };
+        pub fn run_compare_remove(&mut self, id: &str, cx: &mut Cx<'_>) => { self.run_compare.ids.retain(|x| x != id); self.run_compare.seeded = true; if self.run_compare.pinned_run.as_deref() == Some(id) { self.run_compare.pinned_run = None; } cx.notify(); };
+        pub fn run_compare_make_baseline(&mut self, id: &str, cx: &mut Cx<'_>) => if compare_make_baseline(&mut self.run_compare.ids, id) { cx.notify(); };
     }
 
     pub fn open_run_compare(&mut self, preferred: Option<&str>, window: &mut Window, cx: &mut Cx<'_>) {
@@ -80,30 +81,6 @@ impl FoloApp {
         self.run_compare.ids.push(id);
         self.run_compare.seeded = true;
         cx.notify();
-    }
-
-    pub fn run_compare_add(&mut self, id: String, cx: &mut Cx<'_>) {
-        self.sync_compare_ids();
-        if !self.run_compare.ids.contains(&id) && self.run_compare.ids.len() < RUN_COMPARE_MAX {
-            self.run_compare.ids.push(id);
-            self.run_compare.seeded = true;
-            cx.notify();
-        }
-    }
-
-    pub fn run_compare_remove(&mut self, id: &str, cx: &mut Cx<'_>) {
-        self.run_compare.ids.retain(|x| x != id);
-        self.run_compare.seeded = true;
-        if self.run_compare.pinned_run.as_deref() == Some(id) {
-            self.run_compare.pinned_run = None;
-        }
-        cx.notify();
-    }
-
-    pub fn run_compare_make_baseline(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if compare_make_baseline(&mut self.run_compare.ids, id) {
-            cx.notify();
-        }
     }
 
     pub fn run_compare_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -676,10 +653,12 @@ impl FoloApp {
                 n,
                 if n == 1 { "setting" } else { "settings" }
             );
-            let ic = if show_same { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" };
-            let toggle = self.kit(window, cx).sec("run-cmp-same-toggle", lbl, ic, |this, _, _| {
-                this.run_compare.show_identical = !this.run_compare.show_identical
-            });
+            let toggle = self.kit(window, cx).sec(
+                "run-cmp-same-toggle",
+                lbl,
+                chevron_up_down(show_same),
+                |this, _, _| this.run_compare.show_identical = !this.run_compare.show_identical,
+            );
             rows = rows
                 .child(div().pad_xy(16., 6.).rule_b(&t).child(toggle))
                 .when(show_same, |d| d.children(same_rows.iter().map(|hp| hp_row(hp, false))));

@@ -29,33 +29,19 @@ pub(crate) use sync::merge_log_lines;
 #[cfg(test)]
 pub use sync::route_label;
 
-/// True when `im` still needs labels (`Pending` or `Failed`), matching `unlabeled_count`.
-pub fn is_unlabeled_image(im: &LabelImage) -> bool {
-    matches!(im.status, LabelImageStatus::Pending | LabelImageStatus::Failed)
-}
-
-/// Finds the next unlabeled image after `current_id` in the job sequence (wrapping around).
-pub fn next_unlabeled_image_id(images: &[LabelImage], current_id: Option<&str>) -> Option<String> {
-    let n = images.len();
-    let (start, count) = current_id
-        .and_then(|cid| images.iter().position(|im| im.id == cid))
-        .map_or((0, n), |cur| (cur + 1, n.saturating_sub(1)));
-    (0..count).map(|off| &images[(start + off) % n]).find(|im| is_unlabeled_image(im)).map(|im| im.id.clone())
-}
-
-/// Finds the nearest preceding labeled image with at least one box before `current_id`.
-pub fn previous_labeled_frame<'a>(images: &'a [LabelImage], current_id: &str) -> Option<&'a LabelImage> {
-    let cur = images.iter().position(|im| im.id == current_id)?;
-    images[..cur].iter().rev().find(|im| im.status == LabelImageStatus::Labeled && !im.boxes.is_empty())
+crate::impl_fns! {
+    /// True when `im` still needs labels (`Pending` or `Failed`), matching `unlabeled_count`.
+    pub fn is_unlabeled_image(im: &LabelImage) -> bool => matches!(im.status, LabelImageStatus::Pending | LabelImageStatus::Failed);
+    /// Finds the next unlabeled image after `current_id` in the job sequence (wrapping around).
+    pub fn next_unlabeled_image_id(images: &[LabelImage], current_id: Option<&str>) -> Option<String> => { let n = images.len(); let (start, count) = current_id.and_then(|cid| images.iter().position(|im| im.id == cid)).map_or((0, n), |cur| (cur + 1, n.saturating_sub(1))); (0..count).map(|off| &images[(start + off) % n]).find(|im| is_unlabeled_image(im)).map(|im| im.id.clone()) };
+    /// Finds the nearest preceding labeled image with at least one box before `current_id`.
+    pub fn previous_labeled_frame<'a>(images: &'a [LabelImage], current_id: &str) -> Option<&'a LabelImage> => { let cur = images.iter().position(|im| im.id == current_id)?; images[..cur].iter().rev().find(|im| im.status == LabelImageStatus::Labeled && !im.boxes.is_empty()) };
+    /// Parses a comma- or newline-separated class list into trimmed non-empty names.
+    pub fn parse_class_list(raw: &str) -> Vec<String> => raw.split([',', '\n', '\r']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
 }
 
 /// Validation split shares offered when exporting a labeling job to a YOLO dataset.
 pub const LABEL_VAL_FRACTIONS: [f32; 3] = [0.1, 0.2, 0.3];
-
-/// Parses a comma- or newline-separated class list into trimmed non-empty names.
-pub fn parse_class_list(raw: &str) -> Vec<String> {
-    raw.split([',', '\n', '\r']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
-}
 
 /// Validates the New Labeling Job fields before submitting to `/api/label/jobs`.
 pub fn validate_new_job(name: &str, classes_raw: &str, instructions: &str) -> Result<Vec<String>, String> {

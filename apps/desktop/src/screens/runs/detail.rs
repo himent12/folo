@@ -359,7 +359,7 @@ impl FoloApp {
                 .sec(
                     "run-error-details",
                     if expanded { "Hide details" } else { "Technical details" },
-                    if expanded { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" },
+                    chevron_up_down(expanded),
                     move |a, _, _| a.run_error_details = (!expanded).then(|| id.clone()),
                 )
                 .h(px(24.))
@@ -693,13 +693,14 @@ mod tests {
         assert_eq!(super::retry_label(1, 1), "New run from this config");
         assert_eq!(super::failed_title(0, 2), "Failed before training started");
         assert_eq!(super::failed_title(2, 3), "Failed in epoch 2 of 3");
-        assert!(super::is_gpu_oom(Some("gpu_out_of_memory"), Some("Allocation failed")));
-        assert!(super::is_gpu_oom(Some("gpu_out_of_memory"), None));
-        assert!(super::is_gpu_oom(
-            None,
-            Some("the GPU ran out of memory (Out of Memory: tried to allocate 2.1 GiB)")
-        ));
-        assert!(super::is_gpu_oom(None, Some("wgpu: OutOfMemory")));
-        assert!(!super::is_gpu_oom(None, Some("invalid dataset: no training images")));
+        for (c, m, w) in [
+            (Some("gpu_out_of_memory"), Some("Allocation failed"), true),
+            (Some("gpu_out_of_memory"), None, true),
+            (None, Some("the GPU ran out of memory (Out of Memory: tried to allocate 2.1 GiB)"), true),
+            (None, Some("wgpu: OutOfMemory"), true),
+            (None, Some("invalid dataset: no training images"), false),
+        ] {
+            assert_eq!(super::is_gpu_oom(c, m), w);
+        }
     }
 }

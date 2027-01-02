@@ -70,16 +70,11 @@ impl Application {
         Ok(Application(app, None))
     }
 
-    /// An app on the headless platform (tests, `--shot`). Prefer `HeadlessApp`, which also drives it.
-    pub fn headless(options: crate::HeadlessOptions) -> Self {
-        let platform = crate::platform::headless::HeadlessPlatform::from_options(options);
-        Application(App::new_app(Rc::new(platform), Arc::new(())), None)
-    }
-
-    /// Where `svg()` and other assets load from.
-    pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
-        self.0.borrow_mut().asset_source = Arc::new(asset_source);
-        self
+    crate::impl_fns! {
+        /// An app on the headless platform (tests, `--shot`). Prefer `HeadlessApp`, which also drives it.
+        pub fn headless(options: crate::HeadlessOptions) -> Self => Application(App::new_app(Rc::new(crate::platform::headless::HeadlessPlatform::from_options(options)), Arc::new(())), None);
+        /// Where `svg()` and other assets load from.
+        pub fn with_assets(self, asset_source: impl AssetSource) -> Self => { self.0.borrow_mut().asset_source = Arc::new(asset_source); self };
     }
 
     /// Runs the platform's loop; `on_finish_launching` runs once it is up. Returns when the app quits.
@@ -477,49 +472,13 @@ pub trait AppContext {
 impl AppContext for App {
     type Result<T> = T;
 
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.update(|cx| {
-            let handle = cx.entities.reserve::<T>();
-            let state = build_entity(&mut Context::new_context(cx, handle.downgrade()));
-            cx.entities.insert(&handle, state);
-            handle
-        })
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        self.update(|cx| {
-            let mut lease = cx.entities.lease(handle);
-            let result = update(lease.state_mut(), &mut Context::new_context(cx, handle.downgrade()));
-            cx.entities.end_lease(lease);
-            result
-        })
-    }
-
-    fn read_entity<T: 'static, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R {
-        read(self.entities.read(handle), self)
-    }
-
-    fn update_window<T, F: FnOnce(AnyView, &mut Window, &mut App) -> T>(
-        &mut self,
-        window: AnyWindowHandle,
-        f: F,
-    ) -> anyhow::Result<T> {
-        self.update_window_id(window, f)
-    }
-
-    fn background_spawn<R: Send + 'static>(
-        &self,
-        future: impl Future<Output = R> + Send + 'static,
-    ) -> crate::Task<R> {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G: Global, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R {
-        callback(self.global::<G>(), self)
+    crate::impl_fns! {
+        fn new[T: 'static](&mut self, build: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> => self.update(|cx| { let h = cx.entities.reserve::<T>(); let s = build(&mut Context::new_context(cx, h.downgrade())); cx.entities.insert(&h, s); h });
+        fn update_entity[T: 'static, R](&mut self, h: &Entity<T>, update: impl FnOnce(&mut T, &mut Context<T>) -> R) -> R => self.update(|cx| { let mut lease = cx.entities.lease(h); let r = update(lease.state_mut(), &mut Context::new_context(cx, h.downgrade())); cx.entities.end_lease(lease); r });
+        fn read_entity[T: 'static, R](&self, h: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R => read(self.entities.read(h), self);
+        fn update_window[T, F: FnOnce(AnyView, &mut Window, &mut App) -> T](&mut self, w: AnyWindowHandle, f: F) -> anyhow::Result<T> => self.update_window_id(w, f);
+        fn background_spawn[R: Send + 'static](&self, future: impl Future<Output = R> + Send + 'static) -> crate::Task<R> => self.background_executor.spawn(future);
+        fn read_global[G: Global, R](&self, cb: impl FnOnce(&G, &App) -> R) -> R => cb(self.global::<G>(), self);
     }
 }
 
@@ -536,14 +495,16 @@ pub(crate) mod trace {
 
     static PENDING: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-    pub(crate) fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("FOLO_UI_TRACE").is_ok_and(|v| !v.is_empty() && v != "0"))
-    }
-
-    pub(crate) fn first_render() {
-        static DONE: AtomicBool = AtomicBool::new(false);
-        once(&DONE, "first-render");
+    crate::impl_fns! {
+        pub(crate) fn enabled() -> bool => { static ON: OnceLock<bool> = OnceLock::new(); *ON.get_or_init(|| std::env::var("FOLO_UI_TRACE").is_ok_and(|v| !v.is_empty() && v != "0")) };
+        pub(crate) fn first_render() => { static DONE: AtomicBool = AtomicBool::new(false); once(&DONE, "first-render"); };
+        /// With `FOLO_UI_TRACE` set, prints `<label> <ms since process start>` to stderr now.
+        pub fn trace_point(label: &str) => if enabled() { eprintln!("{label} {:.1}", since_process_start_ms()); };
+        /// With `FOLO_UI_TRACE` set, prints `<label> <ms>` when the next frame is presented.
+        pub fn trace_at_next_frame(label: &'static str) => if enabled() { PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(label); };
+        fn once(done: &AtomicBool, label: &str) => if enabled() && !done.swap(true, Ordering::Relaxed) { eprintln!("{label} {:.1}", since_process_start_ms()); };
+        pub(crate) fn mark_start() -> Instant => crate::platform::services::mark_process_start();
+        fn since_process_start_ms() -> f64 => crate::platform::services::process_age().unwrap_or_else(|| mark_start().elapsed()).as_secs_f64() * 1000.0;
     }
 
     /// Prints `first-frame` once, and flushes any labels left by [`trace_at_next_frame`].
@@ -556,34 +517,5 @@ pub(crate) mod trace {
                 eprintln!("{label} {:.1}", since_process_start_ms());
             }
         }
-    }
-
-    /// With `FOLO_UI_TRACE` set, prints `<label> <ms since process start>` to stderr now.
-    pub fn trace_point(label: &str) {
-        if enabled() {
-            eprintln!("{label} {:.1}", since_process_start_ms());
-        }
-    }
-
-    /// With `FOLO_UI_TRACE` set, prints `<label> <ms>` when the next frame is presented.
-    pub fn trace_at_next_frame(label: &'static str) {
-        if enabled() {
-            PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(label);
-        }
-    }
-
-    fn once(done: &AtomicBool, label: &str) {
-        if enabled() && !done.swap(true, Ordering::Relaxed) {
-            eprintln!("{label} {:.1}", since_process_start_ms());
-        }
-    }
-
-    pub(crate) fn mark_start() -> Instant {
-        crate::platform::services::mark_process_start()
-    }
-
-    fn since_process_start_ms() -> f64 {
-        crate::platform::services::process_age().unwrap_or_else(|| mark_start().elapsed()).as_secs_f64()
-            * 1000.0
     }
 }

@@ -61,10 +61,7 @@ impl Rgba {
 }
 
 impl From<Rgba> for u32 {
-    fn from(rgba: Rgba) -> Self {
-        let [r, g, b, a] = [rgba.r, rgba.g, rgba.b, rgba.a].map(|c| (c * 255.0) as u32);
-        (r << 24) | (g << 16) | (b << 8) | a
-    }
+    crate::impl_fns! { fn from(rgba: Rgba) -> Self => { let [r, g, b, a] = [rgba.r, rgba.g, rgba.b, rgba.a].map(|c| (c * 255.0) as u32); (r << 24) | (g << 16) | (b << 8) | a }; }
 }
 
 impl From<Hsla> for Rgba {
@@ -348,8 +345,8 @@ impl_fill_from!(Hsla, Rgba, Background);
 mod tests {
     use super::*;
 
-    fn close(a: Rgba, [r, g, b, alpha]: [f32; 4]) {
-        assert!([a.r - r, a.g - g, a.b - b, a.a - alpha].iter().all(|d| d.abs() < 1e-5), "{a:?}");
+    crate::impl_fns! {
+        fn close(a: Rgba, [r, g, b, alpha]: [f32; 4]) => assert!([a.r - r, a.g - g, a.b - b, a.a - alpha].iter().all(|d| d.abs() < 1e-5), "{a:?}");
     }
 
     #[test]

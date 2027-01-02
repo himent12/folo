@@ -532,17 +532,12 @@ impl FoloApp {
 
     fn retry_image(&mut self, key: ImgKey, wait: Duration, token: u64, cx: &mut Cx<'_>) {
         let generation = self.backend_gen;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            this.update(cx, |this, cx| {
-                if this.backend_gen == generation {
-                    this.store.images_px.forget(&key, token);
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+        self.spawn_after(wait, cx, move |this, cx| {
+            if this.backend_gen == generation {
+                this.store.images_px.forget(&key, token);
+                cx.notify();
+            }
+        });
     }
 
     // ---- Live run event subscriptions, stream draining, lost-stream recovery, and pump ----
@@ -706,15 +701,14 @@ impl FoloApp {
         match self.store.samples.get(id) {
             Some(Load::Ready(_)) if self.picked_epoch(id).is_none() => {
                 self.store.samples_stale.insert(id.to_string());
-                self.history_tickets.remove(&(id.to_string(), "samples"));
             }
             Some(_) => {
                 self.store.samples.insert(id.to_string(), Load::Idle);
                 self.store.samples_stale.remove(id);
-                self.history_tickets.remove(&(id.to_string(), "samples"));
             }
-            None => {}
+            None => return,
         }
+        self.history_tickets.remove(&(id.to_string(), "samples"));
     }
 
     /// Retries failed final-history fetches and settles lost streams whose runs have since ended.

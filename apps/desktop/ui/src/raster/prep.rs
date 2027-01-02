@@ -35,22 +35,10 @@ pub(crate) struct Caches {
 }
 
 impl Caches {
-    pub fn new() -> Self {
-        Self {
-            shadows: ByteCache::new(BUDGETS[0], MAX_IDLE),
-            paths: ByteCache::new(BUDGETS[1], MAX_IDLE),
-            images: ByteCache::new(BUDGETS[2], MAX_IDLE),
-            luts: ByteCache::new(BUDGETS[3], MAX_IDLE),
-            gradients: ByteCache::new(BUDGETS[4], MAX_IDLE),
-        }
-    }
-
-    pub fn end_frame(&mut self) {
-        self.shadows.end_frame();
-        self.paths.end_frame();
-        self.images.end_frame();
-        self.luts.end_frame();
-        self.gradients.end_frame();
+    crate::impl_fns! {
+        pub(crate) fn new() -> Self => Self { shadows: ByteCache::new(BUDGETS[0], MAX_IDLE), paths: ByteCache::new(BUDGETS[1], MAX_IDLE), images: ByteCache::new(BUDGETS[2], MAX_IDLE), luts: ByteCache::new(BUDGETS[3], MAX_IDLE), gradients: ByteCache::new(BUDGETS[4], MAX_IDLE) };
+        pub(crate) fn end_frame(&mut self) => { self.shadows.end_frame(); self.paths.end_frame(); self.images.end_frame(); self.luts.end_frame(); self.gradients.end_frame(); };
+        pub(crate) fn bytes(&self) -> usize => self.shadows.bytes() + self.paths.bytes() + self.images.bytes() + self.luts.bytes() + self.gradients.bytes();
     }
 
     pub fn set_budget(&mut self, total: usize) {
@@ -61,14 +49,6 @@ impl Caches {
         self.images.set_budget(part(2));
         self.luts.set_budget(part(3));
         self.gradients.set_budget(part(4));
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.shadows.bytes()
-            + self.paths.bytes()
-            + self.images.bytes()
-            + self.luts.bytes()
-            + self.gradients.bytes()
     }
 
     fn gradient(&mut self, bg: &Background, p: &Paint) -> GradientSpan {
@@ -133,8 +113,9 @@ impl GlyphTables {
     }
 }
 
-fn origin_of(b: &crate::Bounds<crate::ScaledPixels>) -> (i32, i32) {
-    (raster_span(b.origin.x.0, 0.).0, raster_span(b.origin.y.0, 0.).0)
+crate::impl_fns! {
+    fn origin_of(b: &crate::Bounds<crate::ScaledPixels>) -> (i32, i32) => (raster_span(b.origin.x.0, 0.).0, raster_span(b.origin.y.0, 0.).0);
+    fn shadow_prep(s: &Shadow, mask: Arc<ShadowMask>, origin: (i32, i32)) -> Prep => { let c = rgba(s.color); Prep::Shadow { mask, origin, tint: Tint::new(c), alpha: alpha16(c[3]) } };
 }
 
 pub(crate) enum Prepared {
@@ -232,11 +213,6 @@ fn shadow_shape(s: &Shadow, frame: IRect) -> ((i32, i32), ShadowShape) {
             h: m.height(),
         },
     )
-}
-
-fn shadow_prep(s: &Shadow, mask: Arc<ShadowMask>, origin: (i32, i32)) -> Prep {
-    let c = rgba(s.color);
-    Prep::Shadow { mask, origin, tint: Tint::new(c), alpha: alpha16(c[3]) }
 }
 
 fn image_key(m: &Image, frame: IRect) -> ((i32, i32), ImageKey, [f32; 4]) {

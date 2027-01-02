@@ -12,43 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-fn shadow_color() -> Hsla {
-    hsla(0., 0., 0., 0.25)
-}
-fn shadow(dx: f32, dy: f32, blur: f32, spread: f32) -> BoxShadow {
-    BoxShadow {
-        color: shadow_color(),
-        offset: point(px(dx), px(dy)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-    }
-}
-fn masked_cx(scale: f32, x: f32, y: f32, w: f32, h: f32) -> StylePaint {
-    StylePaint { content_mask: ContentMask { bounds: lbounds(x, y, w, h) }, ..paint_cx(scale, 1.) }
-}
-fn card() -> Style {
-    refined(|s| {
-        s.bg(red()).border_1().border_color(blue()).rounded(px(8.)).shadow(vec![shadow(0., 2., 4., -1.)])
-    })
-}
-
-#[track_caller]
-fn as_quad(p: &Primitive) -> &Quad {
-    let Primitive::Quad(q) = p else { panic!("expected Quad") };
-    q
-}
-
-#[track_caller]
-fn as_shadow(p: &Primitive) -> &Shadow {
-    let Primitive::Shadow(s) = p else { panic!("expected Shadow") };
-    s
-}
-
-fn paint(style: &Style, bounds: Bounds<Pixels>, cx: &StylePaint) -> Scene {
-    let mut scene = Scene::new();
-    style.paint_before_children(bounds, cx, &mut scene);
-    style.paint_after_children(bounds, cx, &mut scene);
-    scene
+folo_ui::impl_fns! {
+    fn shadow_color() -> Hsla => hsla(0., 0., 0., 0.25);
+    fn shadow(dx: f32, dy: f32, blur: f32, spread: f32) -> BoxShadow => BoxShadow { color: shadow_color(), offset: point(px(dx), px(dy)), blur_radius: px(blur), spread_radius: px(spread) };
+    fn masked_cx(scale: f32, x: f32, y: f32, w: f32, h: f32) -> StylePaint => StylePaint { content_mask: ContentMask { bounds: lbounds(x, y, w, h) }, ..paint_cx(scale, 1.) };
+    fn card() -> Style => refined(|s| s.bg(red()).border_1().border_color(blue()).rounded(px(8.)).shadow(vec![shadow(0., 2., 4., -1.)]));
+    #[track_caller] fn as_quad(p: &Primitive) -> &Quad => { let Primitive::Quad(q) = p else { panic!("expected Quad") }; q };
+    #[track_caller] fn as_shadow(p: &Primitive) -> &Shadow => { let Primitive::Shadow(s) = p else { panic!("expected Shadow") }; s };
+    fn paint(style: &Style, bounds: Bounds<Pixels>, cx: &StylePaint) -> Scene => { let mut scene = Scene::new(); style.paint_before_children(bounds, cx, &mut scene); style.paint_after_children(bounds, cx, &mut scene); scene };
 }
 
 #[test]

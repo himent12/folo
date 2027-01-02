@@ -242,14 +242,11 @@ crate::impl_fns! {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn pct_labels() {
-        assert_eq!(super::pct(0.025), "2.5");
-        assert_eq!(super::pct(0.1), "10");
-        assert_eq!(super::pct(0.0), "0");
-    }
-
-    #[test]
-    fn last_bin_is_open() {
+    fn pct_and_open_last_bin_labels() {
+        assert_eq!(
+            (super::pct(0.025), super::pct(0.1), super::pct(0.0)),
+            ("2.5".into(), "10".into(), "0".into())
+        );
         let h =
             |edges: &[f64]| crate::api::Histogram { edges: edges.to_vec(), counts: vec![0; edges.len() - 1] };
         assert_eq!(

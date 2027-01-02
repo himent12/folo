@@ -135,7 +135,7 @@ mod tests {
     use crate::store::Load;
 
     #[test]
-    fn routes_round_trip() {
+    fn routes_round_trip_and_benchmark_opens_on_three_tabs() {
         for (raw, want) in [
             ("benchmarks", Some(Route::Benches)),
             ("bench:bn_1", Some(Route::Bench("bn_1".into()))),
@@ -145,12 +145,11 @@ mod tests {
             assert_eq!(Route::parse(raw), want);
         }
         assert_eq!(Route::BenchEntry("b".into(), "e".into()).section(), crate::app::Section::Benchmarks);
-    }
-
-    #[test]
-    fn a_benchmark_opens_on_three_underline_tabs() {
-        let mut h = AppHarness::on(Route::Bench("bn_3c90".into()));
-        h.assert_keys(&["bench-tab-0", "bench-tab-1", "bench-tab-2"]);
+        AppHarness::on(Route::Bench("bn_3c90".into())).assert_keys(&[
+            "bench-tab-0",
+            "bench-tab-1",
+            "bench-tab-2",
+        ]);
     }
 
     #[test]

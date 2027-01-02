@@ -69,12 +69,7 @@ impl<T> Future for Task<T> {
 }
 
 impl<T> fmt::Debug for Task<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match &self.0 {
-            TaskState::Ready(_) => "Task::Ready",
-            TaskState::Spawned(_) => "Task::Spawned",
-        })
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.write_str(match &self.0 { TaskState::Ready(_) => "Task::Ready", TaskState::Spawned(_) => "Task::Spawned" }); }
 }
 
 impl BackgroundExecutor {
@@ -111,11 +106,9 @@ impl BackgroundExecutor {
 
 struct ThreadWaker(Thread);
 impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
+    crate::impl_fns! {
+        fn wake(self: Arc<Self>) => self.wake_by_ref();
+        fn wake_by_ref(self: &Arc<Self>) => self.0.unpark();
     }
 }
 

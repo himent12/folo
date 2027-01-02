@@ -8,12 +8,9 @@ use crate::{Boundary, LineFragment, LineWrapper, SharedString, TextRun, TextSyst
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
-fn build_wrapper() -> crate::LineWrapperHandle {
-    text_system().line_wrapper(mono(), px(16.))
-}
-
-fn wrap(w: &mut LineWrapper, frags: &[LineFragment], width: f32) -> Vec<Boundary> {
-    w.wrap_line(frags, px(width)).collect()
+crate::impl_fns! {
+    fn build_wrapper() -> crate::LineWrapperHandle => text_system().line_wrapper(mono(), px(16.));
+    fn wrap(w: &mut LineWrapper, frags: &[LineFragment], width: f32) -> Vec<Boundary> => w.wrap_line(frags, px(width)).collect();
 }
 
 fn assert_covers(text: &str, runs: &[TextRun]) {

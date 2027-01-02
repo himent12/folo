@@ -40,10 +40,12 @@ pub(crate) const WORLD_SOLVER_LABELS: [&str; WORLD_SOLVERS.len()] = ["Euler", "M
 
 const WORLD_ENV_LABELS: [&str; WORLD_ENV_OPTIONS.len()] = ["Arena", "Breakout", "Drive"];
 
-pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32) -> String {
-    let w = width.unwrap_or(imgsz);
-    let h = height.unwrap_or(imgsz);
-    format!("{w}×{h}")
+crate::impl_fns! {
+    pub(super) fn fmt_world_size(width: Option<u32>, height: Option<u32>, imgsz: u32) -> String => format!("{}×{}", width.unwrap_or(imgsz), height.unwrap_or(imgsz));
+    pub(super) fn world_cloud_badge(t: &Theme, cloud: &RunCloud) -> El => badge(t, format!("Cloud · {}", cloud.phase.label()), match cloud.phase { CloudPhase::Training => Tone::Accent, CloudPhase::Released => Tone::Neutral, CloudPhase::Unknown => Tone::Warning, _ => Tone::Info }).any();
+    pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String => match v { Some(x) if x.is_finite() => format!("{x:.digits$}"), _ => "–".into() };
+    pub(super) fn fmt_pct(v: f32) -> String => if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() };
+    pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div => hstack(space::S_6).children(items.iter().map(|(l, v, u)| flex_cell(stat_at(t, l, v.clone(), u, None, KPI_VALUE))));
 }
 
 pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> {
@@ -55,32 +57,6 @@ pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_spa
         out.push(badge(t, "Latent VAE", Tone::Accent).any());
     }
     out
-}
-
-pub(super) fn world_cloud_badge(t: &Theme, cloud: &RunCloud) -> El {
-    let tone = match cloud.phase {
-        CloudPhase::Training => Tone::Accent,
-        CloudPhase::Released => Tone::Neutral,
-        CloudPhase::Unknown => Tone::Warning,
-        _ => Tone::Info,
-    };
-    badge(t, format!("Cloud · {}", cloud.phase.label()), tone).any()
-}
-
-pub(super) fn fmt_opt_f32(v: Option<f32>, digits: usize) -> String {
-    match v {
-        Some(x) if x.is_finite() => format!("{x:.digits$}"),
-        _ => "–".into(),
-    }
-}
-
-pub(super) fn fmt_pct(v: f32) -> String {
-    if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() }
-}
-
-pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div {
-    hstack(space::S_6)
-        .children(items.iter().map(|(l, v, u)| flex_cell(stat_at(t, l, v.clone(), u, None, KPI_VALUE))))
 }
 
 pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
@@ -161,7 +137,15 @@ impl FoloApp {
         self.ensure_world(cx);
 
         if self.store.system.ready().is_some() && !self.world_on() {
-            return self.world_unsupported_frame(&t, window, cx);
+            return self.unsupported_frame(
+                &t,
+                "World Models",
+                "world-settings",
+                "This server does not support world models",
+                "World Models require a `folo serve` advertising the `world_models` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.",
+                window,
+                cx,
+            );
         }
         if let Some(err) = self.store.system.error().cloned()
             && self.world.models.ready().is_none()
@@ -210,17 +194,5 @@ impl FoloApp {
 
         let body = vstack(space::S_4).pair(div().w_full().rule_b(&t).child(tab_bar), tab_content);
         self.page_frame(&t, header, body, cx)
-    }
-
-    fn world_unsupported_frame(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
-        self.unsupported_frame(
-            t,
-            "World Models",
-            "world-settings",
-            "This server does not support world models",
-            "World Models require a `folo serve` advertising the `world_models` feature, or the built-in demo. Upgrade `folo serve` or switch data source in Settings.",
-            window,
-            cx,
-        )
     }
 }

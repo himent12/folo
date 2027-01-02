@@ -45,14 +45,9 @@ pub(crate) struct TouchWrappedGuard<'a> {
 }
 
 impl TouchWrappedGuard<'_> {
-    /// Marks every non-evicted wrapped-line key in `keys` as used in the current frame.
-    #[inline]
-    pub(crate) fn touch(&mut self, keys: &[TextCacheKey]) {
-        let frame = self.state.frame;
-        let wrapped = &mut self.state.wrapped_lines;
-        for key in keys {
-            mark_key_used(&key.0, frame, &mut wrapped.used_this_frame);
-        }
+    crate::impl_fns! {
+        /// Marks every non-evicted wrapped-line key in `keys` as used in the current frame.
+        #[inline] pub(crate) fn touch(&mut self, keys: &[TextCacheKey]) => { let (frame, wrapped) = (self.state.frame, &mut self.state.wrapped_lines); for key in keys { mark_key_used(&key.0, frame, &mut wrapped.used_this_frame); } };
     }
 }
 
@@ -159,17 +154,7 @@ crate::impl_borrowed_key!(
 );
 
 impl AsCacheKeyRef for CacheKey {
-    fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
-        CacheKeyRef {
-            text: &self.text,
-            font_size: self.font_size,
-            runs: self.runs.as_slice(),
-            wrap_width: self.wrap_width,
-            max_lines: self.max_lines,
-            force_width: self.force_width,
-            font_generation: self.font_generation,
-        }
-    }
+    crate::impl_fns! { fn as_cache_key_ref(&self) -> CacheKeyRef<'_> => CacheKeyRef { text: &self.text, font_size: self.font_size, runs: self.runs.as_slice(), wrap_width: self.wrap_width, max_lines: self.max_lines, force_width: self.force_width, font_generation: self.font_generation }; }
 }
 
 fn push_decoration(runs: &mut SmallVec<[DecorationRun; 2]>, len: u32, run: &TextRun) -> bool {
@@ -213,9 +198,7 @@ pub struct WindowTextSystem {
 
 impl Deref for WindowTextSystem {
     type Target = Arc<TextSystem>;
-    fn deref(&self) -> &Self::Target {
-        &self.text_system
-    }
+    crate::impl_fns! { fn deref(&self) -> &Self::Target => &self.text_system; }
 }
 
 impl WindowTextSystem {

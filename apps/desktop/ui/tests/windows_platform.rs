@@ -25,13 +25,8 @@ impl PlatformTextSystem for NoText {
     fn glyph_blend(&self) -> GlyphBlend { GlyphBlend::IDENTITY }
 }
 
-fn spawn_detached<F: Future<Output = ()> + Send + 'static>(
-    fut: F,
-    sched: impl Fn(async_task::Runnable) + Send + Sync + 'static,
-) {
-    let (r, t) = async_task::spawn(fut, sched);
-    t.detach();
-    r.schedule();
+folo_ui::impl_fns! {
+    fn spawn_detached[F: Future<Output = ()> + Send + 'static](fut: F, sched: impl Fn(async_task::Runnable) + Send + Sync + 'static) => { let (r, t) = async_task::spawn(fut, sched); t.detach(); r.schedule(); };
 }
 
 #[test]

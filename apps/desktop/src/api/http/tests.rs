@@ -8,6 +8,7 @@ const SSE_HEAD: &[u8] =
 
 crate::impl_fns! {
     fn chunk(data: &[u8]) -> Vec<u8> => [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat();
+    pub(super) fn http_resp(status: &str, headers: &str, body: impl AsRef<[u8]>) -> Vec<u8> => { let b = body.as_ref(); [format!("HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n", b.len()).as_bytes(), b].concat() };
     pub(super) fn json(status: &str, body: &str) -> Vec<u8> => http_resp(status, "content-type: application/json\r\n", body);
     pub(super) fn ok_json(body: &str) -> Vec<u8> => json("200 OK", body);
     pub(super) fn no_content() -> Vec<u8> => http_resp("204 No Content", "", "");
@@ -19,27 +20,10 @@ crate::impl_fns! {
         serde_json::from_str(&recv_body(rx, prefix)).unwrap();
     pub(super) fn assert_api(rx: &Receiver<String>, method: &str, path: &str) =>
         assert_req_line(rx, &format!("{method} /api{path} HTTP/1.1"));
-}
-
-pub(super) fn recv_body(rx: &Receiver<String>, prefix: &str) -> String {
-    let raw = rx.recv().unwrap();
-    assert!(raw.starts_with(prefix), "expected prefix {prefix:?}, got {raw:?}");
-    raw.split_once("\r\n\r\n").unwrap().1.to_owned()
-}
-
-pub(super) fn canned_api(responses: Vec<Vec<u8>>) -> (HttpBackend, Receiver<String>) {
-    let (url, rx) = canned_server(responses);
-    (HttpBackend::new(&url), rx)
-}
-
-pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) {
-    let got = rx.recv().unwrap();
-    assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}");
-}
-
-pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) {
-    let got = rx.recv().unwrap();
-    assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}");
+    pub(super) fn canned_api(responses: Vec<Vec<u8>>) -> (HttpBackend, Receiver<String>) => { let (url, rx) = canned_server(responses); (HttpBackend::new(&url), rx) };
+    pub(super) fn assert_req(rx: &Receiver<String>, prefix: &str) => { let got = rx.recv().unwrap(); assert!(got.starts_with(prefix), "expected prefix {prefix:?}, got {got:?}"); };
+    pub(super) fn assert_req_line(rx: &Receiver<String>, expected: &str) => { let got = rx.recv().unwrap(); assert_eq!(got.lines().next().unwrap_or_default(), expected, "raw request: {got:?}"); };
+    pub(super) fn recv_body(rx: &Receiver<String>, prefix: &str) -> String => { let raw = rx.recv().unwrap(); assert!(raw.starts_with(prefix), "expected prefix {prefix:?}, got {raw:?}"); raw.split_once("\r\n\r\n").unwrap().1.to_owned() };
 }
 
 fn tcp_once(f: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
@@ -107,17 +91,8 @@ pub(super) fn canned_server(responses: Vec<Vec<u8>>) -> (String, Receiver<String
     (format!("http://{addr}"), rx)
 }
 
-pub(super) fn http_resp(status: &str, headers: &str, body: impl AsRef<[u8]>) -> Vec<u8> {
-    let body = body.as_ref();
-    let mut response =
-        format!("HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n", body.len())
-            .into_bytes();
-    response.extend_from_slice(body);
-    response
-}
-
 #[test]
-fn preemption_retries_are_only_sent_when_creating_a_supported_cloud_run() {
+fn preemption_retries_and_run_detail_status() {
     let run = crate::api::mock::MockBackend::new(4200, true).run("run_a19f").unwrap();
     let created = json("201 Created", &serde_json::to_string(&run).unwrap());
     let (api, rx) = canned_api(vec![
@@ -125,43 +100,33 @@ fn preemption_retries_are_only_sent_when_creating_a_supported_cloud_run() {
         created.clone(),
         created,
         json("400 Bad Request", r#"{"code":"invalid_config","message":"test estimate"}"#),
+        ok_json(r#"{"id":"run","cloud_preemption":{"max_retries":0,"retries":0,"recovering":false}}"#),
+        ok_json(r#"{"id":"run"}"#),
     ]);
     let read = |path: &str| recv_json(&rx, &format!("POST /api/{path} "));
     let mut config = run.config;
     config.compute = None;
     api.create_run_with_options(config.clone(), Some("folo2-n"), Some(0)).unwrap();
     let local = read("runs");
-    assert_eq!(local["arch"], "folo2-n");
-    assert!(local.get("max_preempt_retries").is_none());
+    assert!(local["arch"] == "folo2-n" && local.get("max_preempt_retries").is_none());
     config.compute = crate::cloud::form_compute(true, Some("c"), Some("gpu"), 1.);
     api.create_run_with_options(config.clone(), None, Some(0)).unwrap();
     let opted_out = read("runs");
-    assert_eq!(opted_out["max_preempt_retries"], 0);
-    assert!(opted_out["compute"].get("max_preempt_retries").is_none());
+    assert!(
+        opted_out["max_preempt_retries"] == 0 && opted_out["compute"].get("max_preempt_retries").is_none()
+    );
     api.create_run_with_options(config.clone(), None, None).unwrap();
     assert!(read("runs").get("max_preempt_retries").is_none());
     let _ = api.estimate_run_with_arch(&config, None);
     assert!(read("runs/estimate").get("max_preempt_retries").is_none());
-}
-
-#[test]
-fn cloud_retry_status_comes_from_run_detail_and_preserves_zero() {
-    let (api, rx) = canned_api(vec![
-        ok_json(r#"{"id":"run","cloud_preemption":{"max_retries":0,"retries":0,"recovering":false}}"#),
-        ok_json(r#"{"id":"run"}"#),
-    ]);
     assert_eq!(api.run_preemption("run").unwrap().unwrap().max_retries, 0);
     assert_req(&rx, "GET /api/runs/run ");
     assert_eq!(api.run_preemption("run").unwrap(), None);
 }
 
 #[test]
-fn path_segments_are_encoded() {
-    assert_eq!((seg("ds_8f2c"), seg("a b/c")), ("ds_8f2c".into(), "a%20b%2Fc".into()));
-}
-
-#[test]
 fn image_routes_escape_segments_and_keep_queries_separate() {
+    assert_eq!((seg("ds_8f2c"), seg("a b/c")), ("ds_8f2c".into(), "a%20b%2Fc".into()));
     let png = b"\x89PNG\r\n\x1a\nencoded";
     let mut responses = vec![ok_json(r#"{"total":0,"episodes":[]}"#)];
     responses.extend(std::iter::repeat_n(png_resp(png), 5));
@@ -181,15 +146,6 @@ fn image_routes_escape_segments_and_keep_queries_separate() {
     );
     assert_eq!(api.rl_env_preview("r/1", 42).unwrap(), png);
     assert_api(&reqs, "GET", "/rl/envs/r%2F1/preview?seed=42");
-}
-
-#[test]
-fn server_messages_read_as_sentences() {
-    assert_eq!(sentence("the dataset has no training images"), "The dataset has no training images.");
-    assert_eq!(sentence("  'D:/x' does not exist. "), "'D:/x' does not exist.");
-    assert_eq!(sentence("`claude` printed no result"), "`claude` printed no result.");
-    assert_eq!(sentence("étiquettes manquantes!"), "Étiquettes manquantes!");
-    assert_eq!(sentence(""), "");
 }
 
 #[test]
@@ -312,29 +268,30 @@ fn cloud_calls_hit_their_paths_and_decode() {
             r#"{ "error": { "code": "connection_in_use", "message": "this connection has a live instance", "hint": "terminate it first" } }"#,
         ),
     ]);
+    let hit = |m: &str, p: &str| assert_api(&reqs, m, p);
     let providers = api.cloud_providers().unwrap();
     assert!(providers[0].fields[0].secret && providers[0].provisions);
-    assert_api(&reqs, "GET", "/cloud/providers");
+    hit("GET", "/cloud/providers");
     assert_eq!(api.cloud_connections().unwrap()[0].balance_usd, Some(42.17));
-    assert_api(&reqs, "GET", "/cloud/connections");
+    hit("GET", "/cloud/connections");
     let req = ConnectCloud {
         provider: "runpod".into(),
         name: String::new(),
         values: [("api_key".into(), "rpa_x".into())].into(),
     };
     assert_eq!(api.connect_cloud(&req).unwrap().id, "cc_1");
-    assert_api(&reqs, "POST", "/cloud/connections");
+    hit("POST", "/cloud/connections");
     assert_eq!(api.check_cloud("cc_1").unwrap().status, CloudConnectionStatus::Ok);
-    assert_api(&reqs, "POST", "/cloud/connections/cc_1/check");
+    hit("POST", "/cloud/connections/cc_1/check");
     api.disconnect_cloud("cc_1").unwrap();
-    assert_api(&reqs, "DELETE", "/cloud/connections/cc_1");
+    hit("DELETE", "/cloud/connections/cc_1");
     let offers = api.cloud_offers("cc_1", true).unwrap();
     assert_eq!((offers.offers[0].gpu_count, offers.offers[0].availability), (1, CloudAvailability::High));
-    assert_api(&reqs, "GET", "/cloud/connections/cc_1/offers?refresh=true");
+    hit("GET", "/cloud/connections/cc_1/offers?refresh=true");
     assert_eq!(api.cloud_instances().unwrap()[0].status, CloudInstanceStatus::Terminating);
-    assert_api(&reqs, "GET", "/cloud/instances");
+    hit("GET", "/cloud/instances");
     assert_eq!(api.terminate_instance("ci_1").unwrap().cost_usd, Some(0.42));
-    assert_api(&reqs, "DELETE", "/cloud/instances/ci_1");
+    hit("DELETE", "/cloud/instances/ci_1");
     let busy = api.disconnect_cloud("cc_1").unwrap_err();
     assert_eq!(
         (busy.code.as_str(), busy.message.as_str(), busy.hint.as_deref()),
@@ -343,35 +300,42 @@ fn cloud_calls_hit_their_paths_and_decode() {
 }
 
 #[test]
-fn a_pasted_or_bare_server_address_still_connects() {
+fn address_error_sentences_and_truncated_bodies() {
+    for (raw, want) in [
+        ("the dataset has no training images", "The dataset has no training images."),
+        ("  'D:/x' does not exist. ", "'D:/x' does not exist."),
+        ("`claude` printed no result", "`claude` printed no result."),
+        ("étiquettes manquantes!", "Étiquettes manquantes!"),
+        ("", ""),
+    ] {
+        assert_eq!(sentence(raw), want);
+    }
     let (url, reqs) = canned_server(vec![ok_json(r#"{"providers":[]}"#); 2]);
     assert!(HttpBackend::new(&format!(" {url}/\r\n")).cloud_providers().is_ok());
     assert_req(&reqs, "GET /api/cloud/providers ");
     let bare = url.trim_start_matches("http://");
     assert!(HttpBackend::new(bare).cloud_providers().is_ok());
     assert_eq!(HttpBackend::new(bare).describe(), bare);
-}
 
-#[test]
-fn unreachable_server_is_a_clean_error() {
-    let (url, _) = canned_server(vec![Vec::new()]);
-    let e = HttpBackend::new(&url).health().unwrap_err();
-    assert_eq!(e.code, "server_unreachable");
-    assert!(!e.is_bad_address());
-    let hint = e.hint.unwrap();
-    assert!(hint.starts_with("Start it with `folo serve`") && !hint.contains('('));
-}
-
-#[test]
-fn a_body_cut_off_midway_is_unreachable_and_a_bad_body_is_not() {
     let (api, _) = canned_api(vec![
+        Vec::new(),
         b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 100\r\n\r\n[{\"id\":".to_vec(),
         ok_json("not json"),
         ok_json("[{\"id\":"),
     ]);
+    let e = api.health().unwrap_err();
+    let hint = e.hint.as_deref().unwrap();
+    assert!(
+        e.code == "server_unreachable"
+            && !e.is_bad_address()
+            && hint.starts_with("Start it with `folo serve`")
+            && !hint.contains('(')
+    );
     let errors: Vec<ApiError> = (0..3).map(|_| api.datasets().unwrap_err()).collect();
-    let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
-    assert_eq!(codes, ["server_unreachable", "bad_response", "bad_response"]);
+    assert_eq!(
+        errors.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(),
+        ["server_unreachable", "bad_response", "bad_response"]
+    );
     assert!(
         errors[1].message.starts_with("Unexpected response from folo serve: ") && errors[1].hint.is_none()
     );
@@ -528,9 +492,13 @@ fn a_token_server_says_what_works_instead_of_asking_for_a_header() {
     let api = HttpBackend::new(&url);
     for e in [api.system().unwrap_err(), api.datasets().unwrap_err()] {
         assert_eq!((e.code.as_str(), e.message.as_str()), ("unauthorized", "This server needs a token"));
-        let hint = e.hint.unwrap();
+        let hint = e.hint.as_deref().unwrap();
         assert!(hint.contains("--token") && !hint.contains("Authorization"));
     }
+    let (runs_url, reqs) = canned_server(vec![ok_json(r#"{ "runs": [] }"#), Vec::new()]);
+    assert_eq!(runs_now(&runs_url).map(|r| r.len()), Some(0));
+    assert_req(&reqs, "GET /api/runs ");
+    assert!(runs_now(&runs_url).is_none());
 }
 
 #[test]
@@ -569,14 +537,6 @@ fn a_server_behind_a_proxy_is_found_although_its_port_is_closed_here() {
     assert_req(&connects, &format!("CONNECT {closed} "));
     #[cfg(windows)]
     assert_eq!(super::server::probe_through(&url, None), Probe::Nothing);
-}
-
-#[test]
-fn closing_asks_the_apps_server_for_its_runs_and_tells_no_answer_apart() {
-    let (url, reqs) = canned_server(vec![ok_json(r#"{ "runs": [] }"#), Vec::new()]);
-    assert_eq!(runs_now(&url).map(|r| r.len()), Some(0));
-    assert_req(&reqs, "GET /api/runs ");
-    assert!(runs_now(&url).is_none());
 }
 
 #[test]
@@ -856,14 +816,15 @@ fn prediction_options_match_between_dataset_and_file_requests() {
 }
 
 #[test]
-fn profile_model_posts_budget_and_override_to_profile_route() {
-    let report = r#"{
-        "model_id":"m_1","arch":"folo-n","device":"gpu:0","precision":"f32","task":"predict",
-        "probe_size":{"width":640,"height":480},"probe_source":"synthetic","warmup":5,"repeats":20,
-        "budget_ms":16.7,"presets":[],"recommended":"balanced","selected":"fast","overridden":true,
-        "meets_budget":true,"reason":"balanced meets budget"
-    }"#;
-    let (api, requests) = canned_api(vec![ok_json(report)]);
+fn profile_model_and_forget_model_arch_reprobe() {
+    let report = r#"{"model_id":"m_1","arch":"folo-n","device":"gpu:0","precision":"f32","task":"predict","probe_size":{"width":640,"height":480},"probe_source":"synthetic","warmup":5,"repeats":20,"budget_ms":16.7,"presets":[],"recommended":"balanced","selected":"fast","overridden":true,"meets_budget":true,"reason":"balanced meets budget"}"#;
+    let mut fixture = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0);
+    (fixture.id, fixture.run_id) = ("m_1".into(), Some("r_1".into()));
+    let model = serde_json::to_string(&fixture).unwrap();
+    let arch_resp = |arch: &str| {
+        http_resp("200 OK", &format!("Content-Type: application/json\r\nX-Folo-Arch: {arch}\r\n"), &model)
+    };
+    let (api, requests) = canned_api(vec![ok_json(report), arch_resp("folo2-n"), arch_resp("folo-n")]);
     let res = api
         .profile_model(
             "m_1",
@@ -876,30 +837,19 @@ fn profile_model_posts_budget_and_override_to_profile_route() {
         .unwrap();
     let body = recv_json(&requests, "POST /api/models/m_1/profile ");
     assert_eq!(
-        (&body["budget_ms"], &body["override_preset"]),
-        (&serde_json::json!(16.7), &serde_json::json!("fast"))
+        (&body["budget_ms"], &body["override_preset"], res.recommended, res.selected, res.overridden),
+        (
+            &serde_json::json!(16.7),
+            &serde_json::json!("fast"),
+            InferencePreset::Balanced,
+            InferencePreset::Fast,
+            true
+        )
     );
     assert_eq!(
-        (res.recommended, res.selected, res.overridden),
-        (InferencePreset::Balanced, InferencePreset::Fast, true)
+        (api.model_arch("m_1").unwrap().as_deref(), api.model_arch("m_1").unwrap().as_deref()),
+        (Some("folo2-n"), Some("folo2-n"))
     );
-}
-
-#[test]
-fn forget_model_arch_evicts_cached_header_for_reprobe() {
-    let mut fixture = crate::api::mock::MockBackend::new(4200, true).models().unwrap().remove(0);
-    (fixture.id, fixture.run_id) = ("m_1".into(), Some("r_1".into()));
-    let model = serde_json::to_string(&fixture).unwrap();
-    let resp = |arch: &str| {
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Folo-Arch: {arch}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{model}",
-            model.len()
-        )
-        .into_bytes()
-    };
-    let (api, requests) = canned_api(vec![resp("folo2-n"), resp("folo-n")]);
-    assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo2-n"));
-    assert_eq!(api.model_arch("m_1").unwrap().as_deref(), Some("folo2-n"));
     assert_req(&requests, "GET /api/models/m_1 ");
     assert!(requests.try_recv().is_err());
 

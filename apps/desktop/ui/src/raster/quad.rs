@@ -27,38 +27,18 @@ pub(crate) struct QuadShader {
     pub dashed: bool,
 }
 
-#[inline]
-fn corner_index(c2p: [f32; 2]) -> usize {
-    match (c2p[0] < 0., c2p[1] < 0.) {
-        (true, true) => 0,
-        (false, true) => 1,
-        (false, false) => 2,
-        (true, false) => 3,
-    }
-}
-
-#[inline]
-pub(crate) fn pick_corner_radius(c2p: [f32; 2], radii: &[f32; 4]) -> f32 {
-    radii[corner_index(c2p)]
-}
-
-#[inline]
-pub(crate) fn quad_sdf_impl(cctp: [f32; 2], r: f32) -> f32 {
-    if r == 0. {
-        cctp[0].max(cctp[1])
-    } else {
-        let (mx, my) = (cctp[0].max(0.), cctp[1].max(0.));
-        (mx * mx + my * my).sqrt() + cctp[0].max(cctp[1]).min(0.) - r
-    }
-}
-
-#[inline]
-pub(crate) fn quad_sdf(p: [f32; 2], origin: [f32; 2], size: [f32; 2], radii: &[f32; 4]) -> f32 {
-    let half = [size[0] / 2., size[1] / 2.];
-    let c2p = [p[0] - (origin[0] + half[0]), p[1] - (origin[1] + half[1])];
-    let r = pick_corner_radius(c2p, radii);
-    let ctp = [c2p[0].abs() - half[0], c2p[1].abs() - half[1]];
-    quad_sdf_impl([ctp[0] + r, ctp[1] + r], r)
+crate::impl_fns! {
+    #[inline] fn corner_index(c2p: [f32; 2]) -> usize => match (c2p[0] < 0., c2p[1] < 0.) { (true, true) => 0, (false, true) => 1, (false, false) => 2, (true, false) => 3 };
+    #[inline] pub(crate) fn pick_corner_radius(c2p: [f32; 2], radii: &[f32; 4]) -> f32 => radii[corner_index(c2p)];
+    #[inline] pub(crate) fn quad_sdf_impl(cctp: [f32; 2], r: f32) -> f32 => if r == 0. { cctp[0].max(cctp[1]) } else { let (mx, my) = (cctp[0].max(0.), cctp[1].max(0.)); (mx * mx + my * my).sqrt() + cctp[0].max(cctp[1]).min(0.) - r };
+    #[inline] pub(crate) fn quad_sdf(p: [f32; 2], origin: [f32; 2], size: [f32; 2], radii: &[f32; 4]) -> f32 => { let half = [size[0] / 2., size[1] / 2.]; let c2p = [p[0] - (origin[0] + half[0]), p[1] - (origin[1] + half[1])]; let r = pick_corner_radius(c2p, radii); let ctp = [c2p[0].abs() - half[0], c2p[1].abs() - half[1]]; quad_sdf_impl([ctp[0] + r, ctp[1] + r], r) };
+    fn corner_dash_velocity(dv1: f32, dv2: f32) -> f32 => if dv1 == 0.0 { dv2 } else if dv2 == 0.0 { dv1 } else { dv1.min(dv2) };
+    fn dash_alpha(t: f32, period: f32, length: f32, dash_velocity: f32, aa: f32) -> f32 => { let (hp, hl) = (period / 2.0, length / 2.0); sat(aa - (((t + hp - hl) % period - hp).abs() - hl) / dash_velocity) };
+    fn quarter_ellipse_sdf(pt: [f32; 2], radii: [f32; 2]) -> f32 => { let v = [pt[0] / radii[0], pt[1] / radii[1]]; ((v[0] * v[0] + v[1] * v[1]).sqrt() - 1.0) * (radii[0] + radii[1]) * -0.5 };
+    #[inline(always)] fn reduced_w(w: f32) -> f32 => if w == 0. { -AA } else { w };
+    #[inline(always)] fn reduced_border(w: [f32; 4], c2p: [f32; 2]) -> [f32; 2] => [reduced_w(if c2p[0] < 0. { w[3] } else { w[1] }), reduced_w(if c2p[1] < 0. { w[0] } else { w[2] })];
+    #[inline(always)] fn inner_sdf(cctp: [f32; 2], sbic: [f32; 2], reduced: [f32; 2], r: f32, outer: f32) -> f32 => if cctp[0] <= 0. || cctp[1] <= 0. { -sbic[0].max(sbic[1]) } else if sbic[0] > 0. || sbic[1] > 0. { -1.0 } else if reduced[0] == reduced[1] { -(outer + reduced[0]) } else { quarter_ellipse_sdf(cctp, [(r - reduced[0]).max(0.), (r - reduced[1]).max(0.)]) };
+    #[inline(always)] fn blend_slice(row: &mut [u32], srcs: &[Src]) => for (p, s) in row.iter_mut().zip(srcs) { if !s.is_noop() { *p = s.over(*p); } };
 }
 
 fn over(below: [f32; 4], above: [f32; 4]) -> [f32; 4] {
@@ -73,60 +53,6 @@ fn over(below: [f32; 4], above: [f32; 4]) -> [f32; 4] {
         (above[2] * above[3] + below[2] * k) / alpha,
         alpha,
     ]
-}
-
-fn corner_dash_velocity(dv1: f32, dv2: f32) -> f32 {
-    if dv1 == 0.0 {
-        dv2
-    } else if dv2 == 0.0 {
-        dv1
-    } else {
-        dv1.min(dv2)
-    }
-}
-
-fn dash_alpha(t: f32, period: f32, length: f32, dash_velocity: f32, aa: f32) -> f32 {
-    let (half_period, half_length) = (period / 2.0, length / 2.0);
-    let centered = (t + half_period - half_length) % period - half_period;
-    sat(aa - (centered.abs() - half_length) / dash_velocity)
-}
-
-fn quarter_ellipse_sdf(pt: [f32; 2], radii: [f32; 2]) -> f32 {
-    let v = [pt[0] / radii[0], pt[1] / radii[1]];
-    ((v[0] * v[0] + v[1] * v[1]).sqrt() - 1.0) * (radii[0] + radii[1]) * -0.5
-}
-
-#[inline(always)]
-fn reduced_w(w: f32) -> f32 {
-    if w == 0. { -AA } else { w }
-}
-
-#[inline(always)]
-fn reduced_border(widths: [f32; 4], c2p: [f32; 2]) -> [f32; 2] {
-    let [w_t, w_r, w_b, w_l] = widths;
-    [reduced_w(if c2p[0] < 0. { w_l } else { w_r }), reduced_w(if c2p[1] < 0. { w_t } else { w_b })]
-}
-
-#[inline(always)]
-fn inner_sdf(cctp: [f32; 2], sbic: [f32; 2], reduced: [f32; 2], r: f32, outer: f32) -> f32 {
-    if cctp[0] <= 0. || cctp[1] <= 0. {
-        -sbic[0].max(sbic[1])
-    } else if sbic[0] > 0. || sbic[1] > 0. {
-        -1.0
-    } else if reduced[0] == reduced[1] {
-        -(outer + reduced[0])
-    } else {
-        quarter_ellipse_sdf(cctp, [(r - reduced[0]).max(0.), (r - reduced[1]).max(0.)])
-    }
-}
-
-#[inline(always)]
-fn blend_slice(row: &mut [u32], srcs: &[Src]) {
-    for (p, s) in row.iter_mut().zip(srcs) {
-        if !s.is_noop() {
-            *p = s.over(*p);
-        }
-    }
 }
 
 impl QuadShader {
@@ -289,34 +215,11 @@ pub(crate) struct QuadPrep {
     outside2: [f32; 4],
 }
 
-#[inline]
-fn band_inset(r: f32, w: f32) -> f32 {
-    r.max(reduced_w(w) + AA).max(AA)
-}
-
-#[inline]
-fn quad_insets(r: [f32; 4], w: [f32; 4]) -> [f32; 4] {
-    [
-        band_inset(r[0].max(r[3]), w[3]),
-        band_inset(r[1].max(r[2]), w[1]),
-        band_inset(r[0].max(r[1]), w[0]),
-        band_inset(r[3].max(r[2]), w[2]),
-    ]
-}
-
-#[inline]
-pub(crate) fn is_plain_quad(q: &Quad) -> bool {
-    let (r, w) = (&q.corner_radii, &q.border_widths);
-    [r.top_left, r.top_right, r.bottom_right, r.bottom_left, w.top, w.right, w.bottom, w.left]
-        .iter()
-        .all(|v| v.0 == 0.)
-}
-
-#[inline]
-fn ctp(i: i32, origin: f32, size: f32) -> (f32, bool) {
-    let half = size / 2.;
-    let c2p = (i as f32 + 0.5 - origin) - half;
-    (c2p.abs() - half, c2p < 0.)
+crate::impl_fns! {
+    #[inline] fn band_inset(r: f32, w: f32) -> f32 => r.max(reduced_w(w) + AA).max(AA);
+    #[inline] fn quad_insets(r: [f32; 4], w: [f32; 4]) -> [f32; 4] => [band_inset(r[0].max(r[3]), w[3]), band_inset(r[1].max(r[2]), w[1]), band_inset(r[0].max(r[1]), w[0]), band_inset(r[3].max(r[2]), w[2])];
+    #[inline] pub(crate) fn is_plain_quad(q: &Quad) -> bool => { let (r, w) = (&q.corner_radii, &q.border_widths); [r.top_left, r.top_right, r.bottom_right, r.bottom_left, w.top, w.right, w.bottom, w.left].iter().all(|v| v.0 == 0.) };
+    #[inline] fn ctp(i: i32, origin: f32, size: f32) -> (f32, bool) => { let half = size / 2.; let c2p = (i as f32 + 0.5 - origin) - half; (c2p.abs() - half, c2p < 0.) };
 }
 
 fn snap_edge(mut v: i32, lo: i32, hi: i32, left: impl Fn(i32) -> bool) -> i32 {
@@ -330,29 +233,35 @@ fn snap_edge(mut v: i32, lo: i32, hi: i32, left: impl Fn(i32) -> bool) -> i32 {
     v
 }
 
+fn snap_span(
+    origin: f32,
+    size: f32,
+    (lo, hi, split): (i32, i32, i32),
+    (t_low, t_high): (f32, f32),
+    free: impl Fn(i32) -> bool,
+) -> (i32, i32) {
+    let a = snap_edge(((origin + t_low - 0.5).floor() as i32).saturating_add(1), lo, split, |i| !free(i));
+    let b = snap_edge((origin + size - t_high - 0.5).ceil() as i32, split, hi, free);
+    if a == split && b == split { (split, split) } else { (a, b) }
+}
+
 fn free_range(origin: f32, size: f32, t_low: f32, t_high: f32) -> (i32, i32, i32) {
     let (lo, hi) = raster_span(origin, origin + size);
-    let free = |i: i32| {
+    let split = snap_edge((origin + size / 2. - 0.5).ceil() as i32, lo, hi, |i| ctp(i, origin, size).1);
+    let (f0, f1) = snap_span(origin, size, (lo, hi, split), (t_low, t_high), |i| {
         let (c, low) = ctp(i, origin, size);
         c < -(if low { t_low } else { t_high })
-    };
-    let split = snap_edge((origin + size / 2. - 0.5).ceil() as i32, lo, hi, |i| ctp(i, origin, size).1);
-    let f0 = snap_edge(((origin + t_low - 0.5).floor() as i32).saturating_add(1), lo, split, |i| !free(i));
-    let f1 = snap_edge((origin + size - t_high - 0.5).ceil() as i32, split, hi, free);
-    if f0 == split && f1 == split { (split, split, split) } else { (f0, f1, split) }
+    });
+    (f0, f1, split)
 }
 
 fn border_free_range(origin: f32, size: f32, split: i32, w_low: f32, w_high: f32) -> (i32, i32) {
     let (lo, hi) = raster_span(origin, origin + size);
     let (red_low, red_high) = (reduced_w(w_low), reduced_w(w_high));
-    let (t_low, t_high) = ((red_low + AA).max(AA), (red_high + AA).max(AA));
-    let free = |i: i32| {
+    snap_span(origin, size, (lo, hi, split), ((red_low + AA).max(AA), (red_high + AA).max(AA)), |i| {
         let (c, low) = ctp(i, origin, size);
         c + (if low { red_low } else { red_high }) < -AA
-    };
-    let b0 = snap_edge(((origin + t_low - 0.5).floor() as i32).saturating_add(1), lo, split, |i| !free(i));
-    let b1 = snap_edge((origin + size - t_high - 0.5).ceil() as i32, split, hi, free);
-    if b0 == split && b1 == split { (split, split) } else { (b0, b1) }
+    })
 }
 
 impl QuadPrep {
@@ -429,9 +338,12 @@ impl QuadPrep {
         }
     }
 
-    #[inline]
-    fn rep_row(&self, half: usize) -> i32 {
-        if half == 0 { self.fy0 } else { self.fy1 - 1 }
+    crate::impl_fns! {
+        #[inline] fn rep_row(&self, half: usize) -> i32 => if half == 0 { self.fy0 } else { self.fy1 - 1 };
+        fn eval(&self, x: i32, y: i32) -> Src => if matches!(self.mode, QuadMode::Bands) { self.eval_bands_px(x, y) } else { Src::new(self.sh.eval(x, y)) };
+        fn clamp_cols(r: &IRect, x0: i32, x1: i32) -> (i32, i32) => { let a = x0.clamp(r.x0, r.x1); (a, x1.clamp(a, r.x1)) };
+        fn free_cols(&self, r: &IRect) -> (i32, i32) => Self::clamp_cols(r, self.fx0, self.fx1);
+        fn border_cols(&self, r: &IRect) -> (i32, i32) => Self::clamp_cols(r, self.bx0, self.bx1);
     }
 
     #[inline]
@@ -498,13 +410,6 @@ impl QuadPrep {
         Src::new(color)
     }
 
-    fn eval(&self, x: i32, y: i32) -> Src {
-        if matches!(self.mode, QuadMode::Bands) {
-            return self.eval_bands_px(x, y);
-        }
-        Src::new(self.sh.eval(x, y))
-    }
-
     pub fn draw(&self, t: &mut Target, r: IRect) {
         match &self.mode {
             QuadMode::PerPixel => {
@@ -527,16 +432,6 @@ impl QuadPrep {
         }
     }
 
-    fn free_cols(&self, r: &IRect) -> (i32, i32) {
-        let a = self.fx0.clamp(r.x0, r.x1);
-        (a, self.fx1.clamp(a, r.x1))
-    }
-
-    fn border_cols(&self, r: &IRect) -> (i32, i32) {
-        let a = self.bx0.clamp(r.x0, r.x1);
-        (a, self.bx1.clamp(a, r.x1))
-    }
-
     #[inline(always)]
     fn blend_range(&self, row: &mut [u32], rx0: i32, x0: i32, x1: i32, y: i32) {
         for x in x0..x1 {
@@ -553,6 +448,11 @@ impl QuadPrep {
         if x_lo >= x_hi {
             return;
         }
+        let fill_bg = |row: &mut [u32], a: i32, b: i32| {
+            if a < b {
+                fill_span(&mut row[(a - rx0) as usize..(b - rx0) as usize], &self.bg);
+            }
+        };
         let sh = &self.sh;
         let r = sh.radii[k];
         if r > 0. {
@@ -562,10 +462,13 @@ impl QuadPrep {
                 let cy2 = cy * cy;
                 let (out2, in2) = (self.outside2[k], self.inside2[k]);
                 if x_hi - x_lo <= 4 || !out2.is_finite() || !cy2.is_finite() {
-                    self.blend_range(row, rx0, x_lo, x_hi, y);
-                    return;
+                    return self.blend_range(row, rx0, x_lo, x_hi, y);
                 }
                 let cx_of = |x: i32| ((x as f32 + 0.5 - sh.origin[0]) - half[0]).abs() - half[0] + r;
+                let d2 = |x: i32| {
+                    let cx = cx_of(x);
+                    cx * cx + cy2
+                };
                 if left {
                     let edge_x = sh.origin[0] + r - 0.5;
                     let cx_end =
@@ -573,25 +476,19 @@ impl QuadPrep {
                     let arc_start = if cy2 >= out2 {
                         cx_end
                     } else {
-                        let g = (edge_x - (out2 - cy2).sqrt()).floor() as i32;
-                        snap_edge(g, x_lo, cx_end, |x| {
-                            let cx = cx_of(x);
-                            cx * cx + cy2 >= out2
+                        snap_edge((edge_x - (out2 - cy2).sqrt()).floor() as i32, x_lo, cx_end, |x| {
+                            d2(x) >= out2
                         })
                     };
                     let arc_end = if in2 >= 0. && cy2 <= in2 {
-                        let g = (edge_x - (in2 - cy2).sqrt()).ceil() as i32;
-                        snap_edge(g, arc_start, cx_end, |x| {
-                            let cx = cx_of(x);
-                            cx * cx + cy2 > in2
+                        snap_edge((edge_x - (in2 - cy2).sqrt()).ceil() as i32, arc_start, cx_end, |x| {
+                            d2(x) > in2
                         })
                     } else {
                         cx_end
                     };
                     self.blend_range(row, rx0, arc_start, arc_end, y);
-                    if arc_end < cx_end {
-                        fill_span(&mut row[(arc_end - rx0) as usize..(cx_end - rx0) as usize], &self.bg);
-                    }
+                    fill_bg(row, arc_end, cx_end);
                     self.blend_range(row, rx0, cx_end, x_hi, y);
                 } else {
                     let edge_x = sh.origin[0] + sh.size[0] - r - 0.5;
@@ -600,24 +497,21 @@ impl QuadPrep {
                     let arc_end = if cy2 >= out2 {
                         cx_start
                     } else {
-                        let g = (edge_x + (out2 - cy2).sqrt()).ceil() as i32;
-                        snap_edge(g, cx_start, x_hi, |x| {
-                            let cx = cx_of(x);
-                            cx * cx + cy2 < out2
+                        snap_edge((edge_x + (out2 - cy2).sqrt()).ceil() as i32, cx_start, x_hi, |x| {
+                            d2(x) < out2
                         })
                     };
                     let arc_start = if in2 >= 0. && cy2 <= in2 {
-                        let g = ((edge_x + (in2 - cy2).sqrt()).floor() as i32).saturating_add(1);
-                        snap_edge(g, cx_start, arc_end, |x| {
-                            let cx = cx_of(x);
-                            cx * cx + cy2 <= in2
-                        })
+                        snap_edge(
+                            ((edge_x + (in2 - cy2).sqrt()).floor() as i32).saturating_add(1),
+                            cx_start,
+                            arc_end,
+                            |x| d2(x) <= in2,
+                        )
                     } else {
                         cx_start
                     };
-                    if cx_start < arc_start {
-                        fill_span(&mut row[(cx_start - rx0) as usize..(arc_start - rx0) as usize], &self.bg);
-                    }
+                    fill_bg(row, cx_start, arc_start);
                     self.blend_range(row, rx0, arc_start, arc_end, y);
                 }
                 return;
@@ -627,10 +521,10 @@ impl QuadPrep {
             if left {
                 let ba = self.bx0.clamp(x_lo, x_hi);
                 self.blend_range(row, rx0, x_lo, ba, y);
-                fill_span(&mut row[(ba - rx0) as usize..(x_hi - rx0) as usize], &self.bg);
+                fill_bg(row, ba, x_hi);
             } else {
                 let bb = self.bx1.clamp(x_lo, x_hi);
-                fill_span(&mut row[(x_lo - rx0) as usize..(bb - rx0) as usize], &self.bg);
+                fill_bg(row, x_lo, bb);
                 self.blend_range(row, rx0, bb, x_hi, y);
             }
             return;
@@ -781,9 +675,7 @@ mod tests {
 
     use folo_test_support::FixtureRng as Rng;
 
-    fn px(v: f32) -> ScaledPixels {
-        ScaledPixels(v)
-    }
+    crate::impl_fns! { fn px(v: f32) -> ScaledPixels => ScaledPixels(v); }
 
     fn random_quad(rng: &mut Rng, gradient: bool) -> Quad {
         let r =

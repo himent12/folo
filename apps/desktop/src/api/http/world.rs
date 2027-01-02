@@ -76,70 +76,61 @@ mod tests {
             no_content(),
         ]);
 
+        let hit = |m: &str, p: &str| assert_api(&reqs, m, p);
         assert_eq!(api.world_envs().unwrap().envs.len(), 1);
-        assert_api(&reqs, "GET", "/world/envs");
+        hit("GET", "/world/envs");
         assert_eq!(api.world_datasets().unwrap().datasets[0].id, "wds_1");
-        assert_api(&reqs, "GET", "/world/datasets");
+        hit("GET", "/world/datasets");
         assert_eq!(api.world_dataset("wds_1").unwrap().name, "arena-64");
-        assert_api(&reqs, "GET", "/world/datasets/wds_1");
-        assert_eq!(
-            api.world_create_synthetic_dataset(&SyntheticWorldDataset {
-                name: "arena-64".into(),
-                env: "arena".into(),
-                episodes: 4,
-                steps: 24,
-                resolution: 64,
-                val_fraction: 0.25,
-                seed: 42
-            })
-            .unwrap()
-            .id,
-            "wds_1"
-        );
-        assert_api(&reqs, "POST", "/world/datasets/synthetic");
+        hit("GET", "/world/datasets/wds_1");
+        let synth = SyntheticWorldDataset {
+            name: "arena-64".into(),
+            env: "arena".into(),
+            episodes: 4,
+            steps: 24,
+            resolution: 64,
+            val_fraction: 0.25,
+            seed: 42,
+        };
+        assert_eq!(api.world_create_synthetic_dataset(&synth).unwrap().id, "wds_1");
+        hit("POST", "/world/datasets/synthetic");
         assert_eq!(api.world_episodes("wds_1", Some(Split::Train), 0, 24).unwrap().total, 1);
-        assert_api(&reqs, "GET", "/world/datasets/wds_1/episodes?offset=0&limit=24&split=train");
+        hit("GET", "/world/datasets/wds_1/episodes?offset=0&limit=24&split=train");
         assert_eq!(api.world_episode("wds_1", "ep_0").unwrap().frames, 2);
-        assert_api(&reqs, "GET", "/world/datasets/wds_1/episodes/ep_0");
-        assert!(
-            matches!(api.world_episode_frame("wds_1", "ep_0", 0).unwrap(), ImageData::Encoded(b) if b == fake_png)
-        );
-        assert_api(&reqs, "GET", "/world/datasets/wds_1/episodes/ep_0/frames/0");
+        hit("GET", "/world/datasets/wds_1/episodes/ep_0");
+        assert!(matches!(
+            api.world_episode_frame("wds_1", "ep_0", 0).unwrap(),
+            ImageData::Encoded(b) if b == fake_png
+        ));
+        hit("GET", "/world/datasets/wds_1/episodes/ep_0/frames/0");
         api.world_delete_dataset("wds_1").unwrap();
-        assert_api(&reqs, "DELETE", "/world/datasets/wds_1");
+        hit("DELETE", "/world/datasets/wds_1");
 
         assert_eq!(api.world_runs().unwrap().runs[0].id, "wrun_1");
-        assert_api(&reqs, "GET", "/world/runs");
+        hit("GET", "/world/runs");
         assert_eq!(api.world_run("wrun_1").unwrap().epoch, 2);
-        assert_api(&reqs, "GET", "/world/runs/wrun_1");
+        hit("GET", "/world/runs/wrun_1");
         assert_eq!(api.world_create_run(&base_cfg()).unwrap().id, "wrun_1");
         assert_eq!(recv_json(&reqs, "POST /api/world/runs HTTP/1.1")["amp"], false);
         assert_eq!(api.world_stop_run("wrun_1").unwrap().status, RunStatus::Stopped);
-        assert_api(&reqs, "POST", "/world/runs/wrun_1/stop");
+        hit("POST", "/world/runs/wrun_1/stop");
         assert!(api.world_run_metrics("wrun_1").unwrap().epochs.is_empty());
-        assert_api(&reqs, "GET", "/world/runs/wrun_1/metrics");
+        hit("GET", "/world/runs/wrun_1/metrics");
         api.world_delete_run("wrun_1").unwrap();
-        assert_api(&reqs, "DELETE", "/world/runs/wrun_1");
+        hit("DELETE", "/world/runs/wrun_1");
 
         assert_eq!(api.world_models().unwrap().models[0].id, "wm_1");
-        assert_api(&reqs, "GET", "/world/models");
+        hit("GET", "/world/models");
         assert_eq!(api.world_model("wm_1").unwrap().arch, WorldArch::FoloWorldN);
-        assert_api(&reqs, "GET", "/world/models/wm_1");
+        hit("GET", "/world/models/wm_1");
         assert_eq!(
             api.world_eval_model("wm_1", &WorldEvalRequest::default()).unwrap().psnr_1step,
             Some(28.5)
         );
-        assert_api(&reqs, "POST", "/world/models/wm_1/eval");
-        assert_eq!(
-            api.world_export_model(
-                "wm_1",
-                &WorldExportSpec { format: WorldExportFormat::FoloF16, dynamic: false }
-            )
-            .unwrap()
-            .format,
-            WorldExportFormat::FoloF16
-        );
-        assert_api(&reqs, "POST", "/world/models/wm_1/export");
+        hit("POST", "/world/models/wm_1/eval");
+        let exp = WorldExportSpec { format: WorldExportFormat::FoloF16, dynamic: false };
+        assert_eq!(api.world_export_model("wm_1", &exp).unwrap().format, WorldExportFormat::FoloF16);
+        hit("POST", "/world/models/wm_1/export");
 
         let mk_step = |a| WorldStepRequest {
             action: WorldAction::Discrete(a),
@@ -148,30 +139,26 @@ mod tests {
             solver: Some(WorldOdeSolver::Euler),
             format: WorldStepFormat::Url,
         };
-        assert_eq!(
-            api.world_create_session(&CreateWorldSession {
-                model_id: "wm_1".into(),
-                run_id: None,
-                checkpoint: None,
-                init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 42 },
-                denoise_steps: Some(4),
-                solver: Some(WorldOdeSolver::Euler),
-                seed: 42,
-                format: WorldStepFormat::Url
-            })
-            .unwrap()
-            .id,
-            "ws_1"
-        );
-        assert_api(&reqs, "POST", "/world/sessions");
+        let sess_req = CreateWorldSession {
+            model_id: "wm_1".into(),
+            run_id: None,
+            checkpoint: None,
+            init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 42 },
+            denoise_steps: Some(4),
+            solver: Some(WorldOdeSolver::Euler),
+            seed: 42,
+            format: WorldStepFormat::Url,
+        };
+        assert_eq!(api.world_create_session(&sess_req).unwrap().id, "ws_1");
+        hit("POST", "/world/sessions");
         let step = api.world_step_session("ws_1", &mk_step(1)).unwrap();
         assert_eq!((step.step, step.reward, step.done), (1, Some(0.5), Some(false)));
-        assert_api(&reqs, "POST", "/world/sessions/ws_1/step");
+        hit("POST", "/world/sessions/ws_1/step");
         let bad = api.world_step_session("ws_1", &mk_step(99)).unwrap_err();
         assert_eq!((bad.code.as_str(), bad.status), ("invalid_action", Some(400)));
-        assert_api(&reqs, "POST", "/world/sessions/ws_1/step");
+        hit("POST", "/world/sessions/ws_1/step");
         assert_eq!(api.world_reset_session("ws_1", &WorldResetRequest::default()).unwrap().step, 0);
-        assert_api(&reqs, "POST", "/world/sessions/ws_1/reset");
+        hit("POST", "/world/sessions/ws_1/reset");
         let ro = api
             .world_rollout_session(
                 "ws_1",
@@ -185,13 +172,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!((ro.start_step, ro.branches.len()), (1, 1));
-        assert_api(&reqs, "POST", "/world/sessions/ws_1/rollout");
-        assert!(
-            matches!(api.world_session_frame("ws_1", "1").unwrap(), ImageData::Encoded(b) if b == fake_png)
-        );
-        assert_api(&reqs, "GET", "/world/sessions/ws_1/frames/1");
+        hit("POST", "/world/sessions/ws_1/rollout");
+        assert!(matches!(
+            api.world_session_frame("ws_1", "1").unwrap(),
+            ImageData::Encoded(b) if b == fake_png
+        ));
+        hit("GET", "/world/sessions/ws_1/frames/1");
         api.world_delete_session("ws_1").unwrap();
-        assert_api(&reqs, "DELETE", "/world/sessions/ws_1");
+        hit("DELETE", "/world/sessions/ws_1");
     }
 
     #[test]

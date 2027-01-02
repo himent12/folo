@@ -34,9 +34,7 @@ pub struct DivPrepaintState {
 impl_interactive_element!(Div);
 
 impl ParentElement for Div {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements)
-    }
+    crate::impl_fns! { fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) => self.children.extend(elements); }
 }
 
 impl_simple_element!(
@@ -90,20 +88,14 @@ pub struct Stateful<E> {
 }
 
 impl<E: InteractiveElement> InteractiveElement for Stateful<E> {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.element.interactivity()
-    }
+    crate::impl_fns! { fn interactivity(&mut self) -> &mut Interactivity => self.element.interactivity(); }
 }
 impl<E: InteractiveElement> StatefulInteractiveElement for Stateful<E> {}
 impl<E: Styled> Styled for Stateful<E> {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.element.style()
-    }
+    crate::impl_fns! { fn style(&mut self) -> &mut StyleRefinement => self.element.style(); }
 }
 impl<E: ParentElement> ParentElement for Stateful<E> {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.element.extend(elements)
-    }
+    crate::impl_fns! { fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) => self.element.extend(elements); }
 }
 
 #[rustfmt::skip]
@@ -119,7 +111,5 @@ impl<E: Element> Element for Stateful<E> {
 
 impl<E: Element> IntoElement for Stateful<E> {
     type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
+    crate::impl_fns! { fn into_element(self) -> Self => self; }
 }

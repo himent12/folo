@@ -10,16 +10,14 @@ use std::ops::Neg;
 pub struct Rems(pub f32);
 
 impl Rems {
-    /// Convert this Rem value to pixels.
-    pub fn to_pixels(self, rem_size: Pixels) -> Pixels {
-        self * rem_size
+    crate::impl_fns! {
+        /// Convert this Rem value to pixels.
+        pub fn to_pixels(self, rem_size: Pixels) -> Pixels => self * rem_size;
     }
 }
 
 impl Display for Rems {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}rem", self.0)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => write!(f, "{}rem", self.0); }
 }
 
 impl_binop!(Rems, Mul::mul, Pixels => Pixels, |a, b| Pixels(a.0 * b.0));
@@ -29,9 +27,7 @@ impl_binop!(Rems, Mul::mul, f32 => Self, |a, b| Self(a.0 * b));
 impl_binop!(Rems, Div::div, f32 => Self, |a, b| Self(a.0 / b));
 impl Neg for Rems {
     type Output = Self;
-    fn neg(self) -> Self {
-        Self(-self.0)
-    }
+    crate::impl_fns! { fn neg(self) -> Self => Self(-self.0); }
 }
 
 /// Represents an absolute length in pixels or rems.
@@ -44,51 +40,27 @@ pub enum AbsoluteLength {
 }
 
 impl AbsoluteLength {
-    /// Checks if the absolute length is zero.
-    pub fn is_zero(&self) -> bool {
-        IsZero::is_zero(self)
-    }
-
-    /// Converts an `AbsoluteLength` to `Pixels` based on a given `rem_size`.
-    pub fn to_pixels(self, rem_size: Pixels) -> Pixels {
-        match self {
-            AbsoluteLength::Pixels(pixels) => pixels,
-            AbsoluteLength::Rems(rems) => rems.to_pixels(rem_size),
-        }
-    }
-
-    /// Converts an `AbsoluteLength` to `Rems` based on a given `rem_size`.
-    pub fn to_rems(self, rem_size: Pixels) -> Rems {
-        match self {
-            AbsoluteLength::Pixels(pixels) => Rems(pixels.0 / rem_size.0),
-            AbsoluteLength::Rems(rems) => rems,
-        }
+    crate::impl_fns! {
+        /// Checks if the absolute length is zero.
+        pub fn is_zero(&self) -> bool => IsZero::is_zero(self);
+        /// Converts an `AbsoluteLength` to `Pixels` based on a given `rem_size`.
+        pub fn to_pixels(self, rem_size: Pixels) -> Pixels => match self { Self::Pixels(p) => p, Self::Rems(r) => r.to_pixels(rem_size) };
+        /// Converts an `AbsoluteLength` to `Rems` based on a given `rem_size`.
+        pub fn to_rems(self, rem_size: Pixels) -> Rems => match self { Self::Pixels(p) => Rems(p.0 / rem_size.0), Self::Rems(r) => r };
     }
 }
 
 impl Default for AbsoluteLength {
-    fn default() -> Self {
-        px(0.).into()
-    }
+    crate::impl_fns! { fn default() -> Self => px(0.).into(); }
 }
 
 impl Display for AbsoluteLength {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pixels(pixels) => write!(f, "{pixels}"),
-            Self::Rems(rems) => write!(f, "{rems}"),
-        }
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self { Self::Pixels(p) => write!(f, "{p}"), Self::Rems(r) => write!(f, "{r}") }; }
 }
 
 impl Neg for AbsoluteLength {
     type Output = Self;
-    fn neg(self) -> Self {
-        match self {
-            AbsoluteLength::Pixels(p) => AbsoluteLength::Pixels(-p),
-            AbsoluteLength::Rems(r) => AbsoluteLength::Rems(-r),
-        }
-    }
+    crate::impl_fns! { fn neg(self) -> Self => match self { Self::Pixels(p) => Self::Pixels(-p), Self::Rems(r) => Self::Rems(-r) }; }
 }
 
 /// A non-auto length that can be defined in pixels, rems, or percent of parent.
@@ -101,38 +73,23 @@ pub enum DefiniteLength {
 }
 
 impl DefiniteLength {
-    /// Converts the `DefiniteLength` to `Pixels` based on a given `base_size` and `rem_size`.
-    pub fn to_pixels(self, base_size: AbsoluteLength, rem_size: Pixels) -> Pixels {
-        match self {
-            DefiniteLength::Absolute(size) => size.to_pixels(rem_size),
-            DefiniteLength::Fraction(fraction) => base_size.to_pixels(rem_size) * fraction,
-        }
+    crate::impl_fns! {
+        /// Converts the `DefiniteLength` to `Pixels` based on a given `base_size` and `rem_size`.
+        pub fn to_pixels(self, base_size: AbsoluteLength, rem_size: Pixels) -> Pixels => match self { Self::Absolute(s) => s.to_pixels(rem_size), Self::Fraction(f) => base_size.to_pixels(rem_size) * f };
     }
 }
 
 impl Default for DefiniteLength {
-    fn default() -> Self {
-        Self::Absolute(AbsoluteLength::default())
-    }
+    crate::impl_fns! { fn default() -> Self => Self::Absolute(AbsoluteLength::default()); }
 }
 
 impl Display for DefiniteLength {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DefiniteLength::Absolute(length) => write!(f, "{length}"),
-            DefiniteLength::Fraction(fraction) => write!(f, "{}%", (fraction * 100.0) as i32),
-        }
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self { Self::Absolute(l) => write!(f, "{l}"), Self::Fraction(v) => write!(f, "{}%", (v * 100.0) as i32) }; }
 }
 
 impl Neg for DefiniteLength {
     type Output = Self;
-    fn neg(self) -> Self {
-        match self {
-            DefiniteLength::Absolute(a) => DefiniteLength::Absolute(-a),
-            DefiniteLength::Fraction(f) => DefiniteLength::Fraction(-f),
-        }
-    }
+    crate::impl_fns! { fn neg(self) -> Self => match self { Self::Absolute(a) => Self::Absolute(-a), Self::Fraction(f) => Self::Fraction(-f) }; }
 }
 
 /// A length that can be defined in pixels, rems, percent of parent, or auto.
@@ -145,18 +102,11 @@ pub enum Length {
 }
 
 impl Default for Length {
-    fn default() -> Self {
-        Self::Definite(DefiniteLength::default())
-    }
+    crate::impl_fns! { fn default() -> Self => Self::Definite(DefiniteLength::default()); }
 }
 
 impl Display for Length {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Length::Definite(definite_length) => write!(f, "{definite_length}"),
-            Length::Auto => write!(f, "auto"),
-        }
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => match self { Self::Definite(l) => write!(f, "{l}"), Self::Auto => write!(f, "auto") }; }
 }
 
 impl_debug_via_display!(Rems, AbsoluteLength, DefiniteLength, Length);
@@ -174,27 +124,15 @@ impl_from_casts! {
     () => Length : |_v| Self::Definite(DefiniteLength::default()),
 }
 
-/// Constructs a `DefiniteLength` representing a relative fraction of a parent size.
-pub const fn relative(fraction: f32) -> DefiniteLength {
-    DefiniteLength::Fraction(fraction)
-}
-
-/// Returns the Golden Ratio, i.e. `~(1.0 + sqrt(5.0)) / 2.0`.
-pub fn phi() -> DefiniteLength {
-    relative(1.618_034)
-}
-
-/// Constructs a `Rems` value representing a length in rems.
-pub fn rems(rems: f32) -> Rems {
-    Rems(rems)
-}
-
-/// Constructs a `Pixels` value representing a length in pixels.
-pub const fn px(pixels: f32) -> Pixels {
-    Pixels(pixels)
-}
-
-/// Returns a `Length` representing an automatic length.
-pub fn auto() -> Length {
-    Length::Auto
+crate::impl_fns! {
+    /// Constructs a `DefiniteLength` representing a relative fraction of a parent size.
+    pub const fn relative(fraction: f32) -> DefiniteLength => DefiniteLength::Fraction(fraction);
+    /// Returns the Golden Ratio, i.e. `~(1.0 + sqrt(5.0)) / 2.0`.
+    pub fn phi() -> DefiniteLength => relative(1.618_034);
+    /// Constructs a `Rems` value representing a length in rems.
+    pub fn rems(rems: f32) -> Rems => Rems(rems);
+    /// Constructs a `Pixels` value representing a length in pixels.
+    pub const fn px(pixels: f32) -> Pixels => Pixels(pixels);
+    /// Returns a `Length` representing an automatic length.
+    pub fn auto() -> Length => Length::Auto;
 }

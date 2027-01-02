@@ -16,30 +16,19 @@ pub enum FirstStep {
     Wait,
 }
 
-/// The next step from what the server has (`None`: that list isn't in yet).
-pub fn first_step(datasets: Option<usize>, runs: Option<usize>) -> FirstStep {
-    match (datasets, runs) {
-        (Some(0), _) => FirstStep::AddDataset,
-        (Some(_), Some(0)) => FirstStep::NewRun,
-        _ => FirstStep::Wait,
-    }
+crate::impl_fns! {
+    /// The next step from what the server has (`None`: that list isn't in yet).
+    pub fn first_step(datasets: Option<usize>, runs: Option<usize>) -> FirstStep => match (datasets, runs) { (Some(0), _) => FirstStep::AddDataset, (Some(_), Some(0)) => FirstStep::NewRun, _ => FirstStep::Wait };
 }
 
 impl FoloApp {
-    /// Open the folder picker on the Datasets page, including from empty states.
-    pub(in crate::screens) fn add_first_dataset(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
-        self.navigate(Route::Datasets, w, cx);
-        self.add_dataset_folder(w, cx);
-    }
-
-    /// Open a fresh training form without preselecting a dataset.
-    pub(in crate::screens) fn start_new_run(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
-        self.open_new_run(None, w, cx);
-    }
-
-    /// The server's next step, from the lists it has sent.
-    pub(crate) fn next_first_step(&self) -> FirstStep {
-        first_step(self.store.datasets.ready().map(Vec::len), self.store.runs.ready().map(Vec::len))
+    crate::impl_fns! {
+        /// Open the folder picker on the Datasets page, including from empty states.
+        pub(in crate::screens) fn add_first_dataset(&mut self, w: &mut Window, cx: &mut Cx<'_>) => { self.navigate(Route::Datasets, w, cx); self.add_dataset_folder(w, cx); };
+        /// Open a fresh training form without preselecting a dataset.
+        pub(in crate::screens) fn start_new_run(&mut self, w: &mut Window, cx: &mut Cx<'_>) => self.open_new_run(None, w, cx);
+        /// The server's next step, from the lists it has sent.
+        pub(crate) fn next_first_step(&self) -> FirstStep => first_step(self.store.datasets.ready().map(Vec::len), self.store.runs.ready().map(Vec::len));
     }
 
     /// The button for `step`: Add dataset (to Datasets, with the folder picker open, as Overview's

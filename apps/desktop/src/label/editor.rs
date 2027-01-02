@@ -541,23 +541,9 @@ mod tests {
     use crate::api::{LabelImageStatus, LabelSource};
     use folo_ui::size;
 
-    fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
-        BBox { class, x1, y1, x2, y2 }
-    }
-
-    fn sample_image(id: &str, boxes: Vec<BBox>) -> LabelImage {
-        LabelImage {
-            id: id.into(),
-            file: format!("{id}.jpg"),
-            width: 640,
-            height: 480,
-            status: LabelImageStatus::Labeled,
-            boxes,
-            source: Some(LabelSource::Agent),
-            error: None,
-            reviewed: false,
-            provenance: None,
-        }
+    crate::impl_fns! {
+        fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class, x1, y1, x2, y2 };
+        fn sample_image(id: &str, boxes: Vec<BBox>) -> LabelImage => LabelImage { id: id.into(), file: format!("{id}.jpg"), width: 640, height: 480, status: LabelImageStatus::Labeled, boxes, source: Some(LabelSource::Agent), error: None, reviewed: false, provenance: None };
     }
 
     #[test]

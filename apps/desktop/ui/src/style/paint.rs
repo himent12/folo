@@ -13,14 +13,11 @@ pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
 }
 
 impl ContentMask<Pixels> {
-    /// The mask in device pixels.
-    pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
-        ContentMask { bounds: self.bounds.scale(factor) }
-    }
-
-    /// The area both masks show.
-    pub fn intersect(&self, other: &Self) -> Self {
-        ContentMask { bounds: self.bounds.intersect(&other.bounds) }
+    crate::impl_fns! {
+        /// The mask in device pixels.
+        pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> => ContentMask { bounds: self.bounds.scale(factor) };
+        /// The area both masks show.
+        pub fn intersect(&self, other: &Self) -> Self => ContentMask { bounds: self.bounds.intersect(&other.bounds) };
     }
 }
 
@@ -38,9 +35,9 @@ pub struct StylePaint {
 }
 
 impl StylePaint {
-    /// The same state with `mask` intersected into the content mask.
-    pub fn with_content_mask(&self, mask: &ContentMask<Pixels>) -> Self {
-        Self { content_mask: mask.intersect(&self.content_mask), ..self.clone() }
+    crate::impl_fns! {
+        /// The same state with `mask` intersected into the content mask.
+        pub fn with_content_mask(&self, mask: &ContentMask<Pixels>) -> Self => Self { content_mask: mask.intersect(&self.content_mask), ..self.clone() };
     }
 }
 
@@ -99,9 +96,9 @@ pub fn paint_shadows(
 }
 
 impl Style {
-    /// The corner radii in pixels, clamped to half the shorter side of `bounds`.
-    pub fn corner_radii_for(&self, bounds: &Bounds<Pixels>, rem_size: Pixels) -> Corners<Pixels> {
-        self.corner_radii.to_pixels(rem_size).clamp_radii_for_quad_size(bounds.size)
+    crate::impl_fns! {
+        /// The corner radii in pixels, clamped to half the shorter side of `bounds`.
+        pub fn corner_radii_for(&self, bounds: &Bounds<Pixels>, rem_size: Pixels) -> Corners<Pixels> => self.corner_radii.to_pixels(rem_size).clamp_radii_for_quad_size(bounds.size);
     }
 
     /// The first half of GPUI's `Style::paint`: shadows, then the background quad.
@@ -225,11 +222,10 @@ impl Style {
     }
 }
 
-/// Where an SVG mask rendered at [`SMOOTH_SVG_SCALE_FACTOR`](crate::SMOOTH_SVG_SCALE_FACTOR) lands.
-pub fn svg_sprite_bounds(
-    bounds: Bounds<ScaledPixels>,
-    mask_size: crate::Size<crate::DevicePixels>,
-) -> Bounds<ScaledPixels> {
-    let size = mask_size.map(|v| ScaledPixels::from(v.0 as f32 / crate::SMOOTH_SVG_SCALE_FACTOR));
-    Bounds::centered_at(bounds.center(), size).map_origin(|o| o.round()).map_size(|s| s.ceil())
+crate::impl_fns! {
+    /// Where an SVG mask rendered at [`SMOOTH_SVG_SCALE_FACTOR`](crate::SMOOTH_SVG_SCALE_FACTOR) lands.
+    pub fn svg_sprite_bounds(bounds: Bounds<ScaledPixels>, mask_size: crate::Size<crate::DevicePixels>) -> Bounds<ScaledPixels> => {
+        let size = mask_size.map(|v| ScaledPixels::from(v.0 as f32 / crate::SMOOTH_SVG_SCALE_FACTOR));
+        Bounds::centered_at(bounds.center(), size).map_origin(|o| o.round()).map_size(|s| s.ceil())
+    };
 }

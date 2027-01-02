@@ -33,10 +33,8 @@ pub(super) struct Evaluation {
     pub revision: Option<String>,
 }
 
-fn dataset_id<'a>(store: &'a Store, model: &Model) -> Option<&'a str> {
-    (!matches!(model.source, Some(ModelSource::Published | ModelSource::File)))
-        .then(|| store.run(model.run_id.as_deref()?).map(|r| r.config.dataset_id.as_str()))
-        .flatten()
+crate::impl_fns! {
+    fn dataset_id<'a>(store: &'a Store, model: &Model) -> Option<&'a str> => (!matches!(model.source, Some(ModelSource::Published | ModelSource::File))).then(|| store.run(model.run_id.as_deref()?).map(|r| r.config.dataset_id.as_str())).flatten();
 }
 
 fn evaluate(api: &dyn Backend, id: &str, dataset: Option<&str>, demo: bool) -> ApiResult<Evaluation> {
@@ -68,14 +66,8 @@ impl ModelCompareState {
             self.reads.retain(|_, read| read.reply.error().is_none_or(|e| e.code != "server_unreachable"));
         pub(super) fn reply(&self, id: &str) -> Option<&Load<Evaluation>> => self.reads.get(id).map(|read| &read.reply);
         pub(super) fn pending(&self) -> bool => self.ids.iter().any(|id| self.reply(id).is_none_or(Load::is_loading));
-    }
-
-    // Adding or replacing a model refreshes its peers. Reordering the same group or removing a candidate preserves the remaining evaluations.
-    fn keep_selection(&mut self, store: &Store, models: &[Model]) -> bool {
-        self.reads.retain(|_, read| {
-            models.iter().any(|m| m == &read.model && dataset_id(store, m) == read.dataset_id.as_deref())
-        });
-        self.reads.len() != models.len()
+        // Adding or replacing a model refreshes its peers. Reordering the same group or removing a candidate preserves the remaining evaluations.
+        fn keep_selection(&mut self, store: &Store, models: &[Model]) -> bool => { self.reads.retain(|_, read| models.iter().any(|m| m == &read.model && dataset_id(store, m) == read.dataset_id.as_deref())); self.reads.len() != models.len() };
     }
 }
 

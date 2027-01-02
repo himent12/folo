@@ -30,8 +30,9 @@ use std::sync::OnceLock;
 
 const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
-fn is_verbatim_prefix(path: &Path) -> bool {
-    path.as_os_str().encode_wide().take(4).eq(VERBATIM_PREFIX)
+crate::impl_fns! {
+    fn is_verbatim_prefix(path: &Path) -> bool => path.as_os_str().encode_wide().take(4).eq(VERBATIM_PREFIX);
+    fn to_backslashes(path: &Path) -> PathBuf => PathBuf::from(OsString::from_wide(&path.as_os_str().encode_wide().map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u }).collect::<Vec<_>>()));
 }
 
 fn is_dos_device_name(seg: &[u16]) -> bool {
@@ -82,12 +83,6 @@ fn normalize_shell_path(path: &Path) -> PathBuf {
         return PathBuf::from(OsString::from_wide(after));
     }
     path.to_path_buf()
-}
-
-fn to_backslashes(path: &Path) -> PathBuf {
-    let wide: Vec<u16> =
-        path.as_os_str().encode_wide().map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u }).collect();
-    PathBuf::from(OsString::from_wide(&wide))
 }
 
 fn validate_and_slash(target: &Path) -> Result<(PathBuf, bool)> {
@@ -300,8 +295,8 @@ fn custom_formats() -> (u32, u32) {
     })
 }
 
-fn text_hash(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+crate::impl_fns! {
+    fn text_hash(text: &str) -> u64 => text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
 }
 
 fn with_clipboard<T>(owner: HWND, f: impl FnOnce() -> T) -> Option<T> {
@@ -397,18 +392,16 @@ fn read_clipboard_wide(format: u32) -> Option<String> {
 
 // --- OLE file drag and drop (CF_HDROP + IDropTargetHelper) ---
 
-pub(crate) fn register_drop_target(window: &Rc<WindowInner>) {
-    let target: IDropTarget = DropTarget(Rc::downgrade(window)).into();
-    // SAFETY: our window on its creating thread; OLE holds its own COM reference.
-    let _ = unsafe { RegisterDragDrop(window.hwnd, &target) };
-}
-
-pub(crate) fn revoke_drop_target(window: &WindowInner) {
-    // SAFETY: revoking our window's drop target (idempotent if already revoked).
-    let _ = unsafe { RevokeDragDrop(window.hwnd) };
-}
-
 crate::impl_fns! {
+    pub(crate) fn register_drop_target(window: &Rc<WindowInner>) => {
+        let target: IDropTarget = DropTarget(Rc::downgrade(window)).into();
+        // SAFETY: our window on its creating thread; OLE holds its own COM reference.
+        let _ = unsafe { RegisterDragDrop(window.hwnd, &target) };
+    };
+    pub(crate) fn revoke_drop_target(window: &WindowInner) => {
+        // SAFETY: revoking our window's drop target (idempotent if already revoked).
+        let _ = unsafe { RevokeDragDrop(window.hwnd) };
+    };
     fn to_point(pt: &POINTL) -> POINT => POINT { x: pt.x, y: pt.y };
     fn hdrop_format() -> FORMATETC => FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
 }

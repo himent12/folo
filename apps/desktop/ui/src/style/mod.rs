@@ -127,18 +127,12 @@ refineable! {
 }
 
 impl Style {
-    /// Whether the background is set and not transparent.
-    pub fn has_opaque_background(&self) -> bool {
-        self.background.as_ref().is_some_and(|fill| fill.color().is_some_and(|c| !c.is_transparent()))
-    }
-
-    /// The text style this element sets, if it sets any field.
-    pub fn text_style(&self) -> Option<&TextStyleRefinement> {
-        self.text.is_some().then_some(&self.text)
-    }
-
-    /// Whether the border is drawn: a visible color and a non-zero width on some side.
-    pub fn is_border_visible(&self) -> bool {
-        self.border_color.is_some_and(|c| !c.is_transparent()) && self.border_widths.any(|l| !l.is_zero())
+    crate::impl_fns! {
+        /// Whether the background is set and not transparent.
+        pub fn has_opaque_background(&self) -> bool => self.background.as_ref().is_some_and(|f| f.color().is_some_and(|c| !c.is_transparent()));
+        /// The text style this element sets, if it sets any field.
+        pub fn text_style(&self) -> Option<&TextStyleRefinement> => self.text.is_some().then_some(&self.text);
+        /// Whether the border is drawn: a visible color and a non-zero width on some side.
+        pub fn is_border_visible(&self) -> bool => self.border_color.is_some_and(|c| !c.is_transparent()) && self.border_widths.any(|l| !l.is_zero());
     }
 }

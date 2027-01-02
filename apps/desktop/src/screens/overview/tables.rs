@@ -251,9 +251,8 @@ const BEST_ROW_EXTRA: f32 = 8. + 24. + 2. + 4.;
 const DS_MIN: f32 = 56.;
 const ROW_EXTRA: f32 = 8. + 24. + 2. + 24.;
 
-pub(super) fn best_dataset_w(free: f32, ds_need: f32, name_need: f32) -> f32 {
-    let ds_need = ds_need.ceil() + 1.;
-    ds_need.min((free - name_need.ceil()).max(DS_MIN.min(ds_need))).floor()
+crate::impl_fns! {
+    pub(super) fn best_dataset_w(free: f32, ds_need: f32, name_need: f32) -> f32 => { let n = ds_need.ceil() + 1.; n.min((free - name_need.ceil()).max(DS_MIN.min(n))).floor() };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -290,21 +289,16 @@ mod tests {
     use super::{DS_MIN, RecentCols, best_dataset_w};
 
     #[test]
-    fn best_models_cut_the_dataset_before_the_model_name() {
-        assert_eq!(best_dataset_w(400., 90., 150.), 91.);
-        assert_eq!(best_dataset_w(206., 104., 140.), 66.);
-        assert_eq!(best_dataset_w(206., 104., 200.), DS_MIN);
-        assert_eq!(best_dataset_w(100., 40., 200.), 41.);
-    }
-
-    #[test]
-    fn best_models_take_a_third_of_the_row_but_at_least_380_px() {
-        assert_eq!(side_width(1000.), 380.);
-        assert_eq!(side_width(1392.), 458.);
-    }
-
-    #[test]
-    fn recent_runs_drop_whole_columns_beside_best_models() {
+    fn overview_table_column_sizing_and_dropping() {
+        for (free, ds, name, want) in [
+            (400., 90., 150., 91.),
+            (206., 104., 140., 66.),
+            (206., 104., 200., DS_MIN),
+            (100., 40., 200., 41.),
+        ] {
+            assert_eq!(best_dataset_w(free, ds, name), want);
+        }
+        assert_eq!((side_width(1000.), side_width(1392.)), (380., 458.));
         let at_1280 = RecentCols::fit(1000. - 16. - side_width(1000.));
         assert!(!at_1280.created && at_1280.meta.is_none() && at_1280.name >= 140., "{at_1280:?}");
         for w in [872., 1392. - 16. - side_width(1392.)] {

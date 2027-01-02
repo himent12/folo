@@ -21,9 +21,7 @@ pub(super) struct MockLabelImage {
 }
 
 impl MockLabelImage {
-    pub fn scene(&self) -> Scene {
-        Scene::generate(self.seed, self.classes.max(1), 8, false)
-    }
+    crate::impl_fns! { pub fn scene(&self) -> Scene => Scene::generate(self.seed, self.classes.max(1), 8, false); }
 }
 
 crate::impl_fns! {
@@ -411,13 +409,8 @@ impl MockBench {
         })
     }
 
-    pub fn label_logs(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<RunLogs> {
-        self.with(ctx, |d, _, _| {
-            let _ = find_job(&d.jobs, id)?;
-            let lines = d.label_logs.get(id).cloned().unwrap_or_default();
-            let total = lines.len() as u64;
-            Ok(RunLogs { lines, total })
-        })
+    crate::impl_fns! {
+        pub fn label_logs(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<RunLogs> => self.with(ctx, |d, _, _| { let _ = find_job(&d.jobs, id)?; let lines = d.label_logs.get(id).cloned().unwrap_or_default(); let total = lines.len() as u64; Ok(RunLogs { lines, total }) });
     }
 
     pub fn label_events(

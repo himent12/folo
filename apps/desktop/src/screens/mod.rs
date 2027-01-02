@@ -144,16 +144,13 @@ impl FoloApp {
         unavailable_over(&t, painted, true)
     }
 
-    /// A dataset tile's thumbnail failed (it waits for its next automatic retry, or for a Retry by
-    /// hand once those are spent): the tile says "Image unavailable" instead of looking as if it
-    /// still loads.
-    pub(crate) fn thumb_unavailable(&self, dataset: &str, image: &str) -> bool {
-        self.image_failed(dataset, image, ImgKind::Thumb)
-    }
-
-    /// A centred error panel with retry.
-    pub fn error_panel(&self, e: &ApiError, retry_key: &str, w: &Window, cx: &mut Cx<'_>) -> El {
-        self.error_panel_for(None, e, retry_key, w, cx)
+    crate::impl_fns! {
+        /// A dataset tile's thumbnail failed (it waits for its next automatic retry, or for a Retry by
+        /// hand once those are spent): the tile says "Image unavailable" instead of looking as if it
+        /// still loads.
+        pub(crate) fn thumb_unavailable(&self, dataset: &str, image: &str) -> bool => self.image_failed(dataset, image, ImgKind::Thumb);
+        /// A centred error panel with retry.
+        pub fn error_panel(&self, e: &ApiError, retry_key: &str, w: &Window, cx: &mut Cx<'_>) -> El => self.error_panel_for(None, e, retry_key, w, cx);
     }
 
     /// Give a failed section its own title while retaining the connection diagnosis.

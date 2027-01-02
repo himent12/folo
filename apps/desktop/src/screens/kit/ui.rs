@@ -186,11 +186,7 @@ impl ScreenUi<'_, '_, '_, '_> {
         let t = theme(self.cx);
         let on = current.filter(|s| s.0 == key);
         let mark = || match on {
-            Some((_, desc)) => icon(
-                if desc { "icons/chevron-down.svg" } else { "icons/chevron-up.svg" },
-                12.,
-                t.text_primary,
-            ),
+            Some((_, desc)) => icon(chevron_up_down(!desc), 12., t.text_primary),
             None => icon("icons/chevrons-up-down.svg", 12., t.text_disabled),
         };
         let id = format!("{prefix}-{key}");

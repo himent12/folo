@@ -28,12 +28,11 @@ struct PoolState {
     shutdown: bool,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn wait<'a, T>(cv: &Condvar, g: std::sync::MutexGuard<'a, T>) -> std::sync::MutexGuard<'a, T> {
-    cv.wait(g).unwrap_or_else(|e| e.into_inner())
+crate::impl_fns! {
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> => m.lock().unwrap_or_else(|e| e.into_inner());
+    fn wait<'a, T>(cv: &Condvar, g: std::sync::MutexGuard<'a, T>) -> std::sync::MutexGuard<'a, T> => cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    fn tile_rect(t: usize, cols: i32, width: i32, height: i32) -> IRect => { let (tx, ty) = (t as i32 % cols, t as i32 / cols); IRect::new(tx * TILE, ty * TILE, ((tx + 1) * TILE).min(width), ((ty + 1) * TILE).min(height)) };
+    fn reset_zero(v: &mut Vec<u32>, n: usize) => { v.clear(); v.resize(n, 0); };
 }
 
 #[derive(Default)]
@@ -161,11 +160,6 @@ pub const MAX_SIDE: u32 = 1 << 21;
 
 /// Maximum total tile-list entries (~1 GiB, well inside `u32`).
 const MAX_ENTRIES: u64 = 1 << 28;
-
-fn tile_rect(t: usize, cols: i32, width: i32, height: i32) -> IRect {
-    let (tx, ty) = (t as i32 % cols, t as i32 / cols);
-    IRect::new(tx * TILE, ty * TILE, ((tx + 1) * TILE).min(width), ((ty + 1) * TILE).min(height))
-}
 
 struct ListPtr(*mut u32);
 // SAFETY: used only by `Tiles::bin_within`, whose threads write disjoint (tile, part) ranges.
@@ -419,11 +413,6 @@ impl Tiles {
     }
 }
 
-fn reset_zero(v: &mut Vec<u32>, n: usize) {
-    v.clear();
-    v.resize(n, 0);
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn diff_tile(
@@ -479,9 +468,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn item(tiles: [u16; 4]) -> Item {
-        Item { tiles, ..Item::default() }
-    }
+    crate::impl_fns! { fn item(tiles: [u16; 4]) -> Item => Item { tiles, ..Item::default() }; }
 
     #[test]
     fn pool_for_each_binning_damage_and_parallel_diff() {
@@ -574,17 +561,19 @@ mod tests {
         p.resize(192, 128);
         s.bin(&items, 1, None);
         p.bin(&items, 2, Some(&pool2));
+        let diff_both =
+            |s: &mut Tiles, p: &mut Tiles, items: &[Item], ds: &mut Vec<u32>, dp: &mut Vec<u32>| {
+                s.diff(items, 7, ds, 1, None);
+                p.diff(items, 7, dp, 2, Some(&pool2));
+            };
         let (mut ds, mut dp) = (vec![99], vec![99]);
-        s.diff(&items, 7, &mut ds, 1, None);
-        p.diff(&items, 7, &mut dp, 2, Some(&pool2));
+        diff_both(&mut s, &mut p, &items, &mut ds, &mut dp);
         assert!(ds == [0, 1, 2, 3, 4, 5] && ds == dp && (0..s.len()).all(|k| s.entries(k) == p.entries(k)));
-        s.diff(&items, 7, &mut ds, 1, None);
-        p.diff(&items, 7, &mut dp, 2, Some(&pool2));
+        diff_both(&mut s, &mut p, &items, &mut ds, &mut dp);
         assert!(ds.is_empty() && dp.is_empty());
         let mut changed = items;
         changed[2].sig = 999;
-        s.diff(&changed, 7, &mut ds, 1, None);
-        p.diff(&changed, 7, &mut dp, 2, Some(&pool2));
+        diff_both(&mut s, &mut p, &changed, &mut ds, &mut dp);
         assert!(ds == [5] && ds == dp);
     }
 }

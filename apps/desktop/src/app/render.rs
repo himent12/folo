@@ -246,14 +246,13 @@ impl FoloApp {
         }
         if self.confirm_close.is_none() {
             self.close_menus();
-            (self.palette, self.confirm_stop, self.confirm_delete) = (None, None, None);
-            (self.cloud.connect, self.cloud.disconnect, self.cloud.terminate) = (None, None, None);
+            (self.palette, self.confirm_stop, self.confirm_delete, self.register, self.synth) =
+                (None, None, None, None, None);
+            (self.cloud.connect, self.cloud.disconnect, self.cloud.terminate, self.overlay_return) =
+                (None, None, None, None);
             self.new_run_draft =
                 self.new_run.take().and_then(|f| self.keep_draft(f)).or(self.new_run_draft.take());
-            self.register = None;
-            self.synth = None;
             self.take_inspector(cx);
-            self.overlay_return = None;
             self.confirm_close = Some(stops.unwrap_or_default());
             w.focus(&self.fh("close-cancel", cx));
             cx.notify();

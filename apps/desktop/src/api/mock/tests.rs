@@ -11,10 +11,30 @@ use super::*;
 crate::impl_fns! {
     fn log_lines(m: &MockBackend, id: &str) -> Vec<String> => m.logs(id).unwrap().lines.into_iter().map(|l| l.message).collect();
     fn new_cloud_run(m: &MockBackend) -> Run => m.create_run(cloud_cfg(RTX4090_OFFER, 12.)).unwrap();
+    fn train_cfg(v: serde_json::Value) -> TrainConfig => serde_json::from_value(v).unwrap();
+    fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R => f(m.runs.lock().unwrap().iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap());
 }
 
-fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R {
-    f(m.runs.lock().unwrap().iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap())
+fn pred_req(
+    model_id: &str,
+    img_id: &str,
+    preset: Option<InferencePreset>,
+    conf: f32,
+    iou: f32,
+    max_det: u32,
+) -> PredictRequest {
+    PredictRequest {
+        model_id: model_id.into(),
+        input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.into() },
+        preset,
+        conf,
+        iou,
+        iou_override: false,
+        max_det,
+        per_class_conf: None,
+        conf_inclusive: false,
+        options: Default::default(),
+    }
 }
 
 fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig {
@@ -44,9 +64,7 @@ fn drain_until_stopped(rx: &Subscription) -> (Vec<u64>, bool) {
 
 #[test]
 fn resolve_matches_trainer_v1_and_v2_defaults() {
-    let mut cfg: TrainConfig =
-        serde_json::from_value(serde_json::json!({ "dataset_id": "ds_8f2c", "batch": 16, "epochs": 30 }))
-            .unwrap();
+    let mut cfg = train_cfg(serde_json::json!({ "dataset_id": "ds_8f2c", "batch": 16, "epochs": 30 }));
     let v1 = ModelArch::v1(Arch::N);
     for (epochs, expected) in [(30, 39), (10, 39), (1, 0)] {
         cfg.epochs = epochs;
@@ -76,10 +94,9 @@ fn resolve_matches_trainer_v1_and_v2_defaults() {
     assert_eq!(adamw.optimizer, ResolvedOptimizer::Adamw);
     assert!((adamw.weight_decay - 0.0005).abs() < 1e-12);
 
-    let req: TrainConfig = serde_json::from_value(
-        serde_json::json!({ "dataset_id": "ds_8f2c", "name": "v2-created", "batch": 8, "epochs": 10 }),
-    )
-    .unwrap();
+    let req = train_cfg(serde_json::json!({
+        "dataset_id": "ds_8f2c", "name": "v2-created", "batch": 8, "epochs": 10
+    }));
     let cr =
         MockBackend::new(0, true).create_run_inner(req, Some("folo2-n"), None).unwrap().resolved.unwrap();
     assert!(
@@ -90,8 +107,7 @@ fn resolve_matches_trainer_v1_and_v2_defaults() {
 
 #[test]
 fn mock_eval_operating_points_images_and_stream_stop_flush() {
-    let m = MockBackend::new(4200, true);
-    let m2 = MockBackend::new(4200, true);
+    let (m, m2) = (MockBackend::new(4200, true), MockBackend::new(4200, true));
     assert_eq!(
         serde_json::to_string(&m.runs().unwrap()).unwrap(),
         serde_json::to_string(&m2.runs().unwrap()).unwrap()
@@ -100,29 +116,17 @@ fn mock_eval_operating_points_images_and_stream_stop_flush() {
         serde_json::to_string(&m.models().unwrap()).unwrap(),
         serde_json::to_string(&m2.models().unwrap()).unwrap()
     );
-    let mut cfg: TrainConfig = serde_json::from_value(
-        serde_json::json!({ "dataset_id": "ds_8f2c", "name": "no-cm", "batch": 8, "epochs": 5, "close_mosaic": 0 }),
-    )
-    .unwrap();
-    let cm_run = m.create_run(cfg.clone()).unwrap();
+    let cm_run = m
+        .create_run(train_cfg(serde_json::json!({
+            "dataset_id": "ds_8f2c", "name": "no-cm", "batch": 8, "epochs": 5, "close_mosaic": 0
+        })))
+        .unwrap();
     let cm_eps = m.metrics(&cm_run.id).unwrap().epochs;
     assert!(cm_eps.iter().all(|e| e.train_loss.total.is_finite() && e.val.map50.is_finite()));
-    let _ = &mut cfg;
     let model_id = m.models().unwrap()[0].id.clone();
     let img_id =
         m.images("ds_8f2c", &ImageQuery { limit: 1, ..Default::default() }).unwrap().images[0].id.clone();
-    let req = |conf| PredictRequest {
-        model_id: model_id.clone(),
-        input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.clone() },
-        preset: Some(InferencePreset::Balanced),
-        conf,
-        iou: 0.45,
-        iou_override: false,
-        max_det: 100,
-        per_class_conf: None,
-        conf_inclusive: false,
-        options: Default::default(),
-    };
+    let req = |conf| pred_req(&model_id, &img_id, Some(InferencePreset::Balanced), conf, 0.45, 100);
     let pred_lo = m.predict(&req(0.1)).unwrap();
     assert_eq!(pred_lo.effective.as_ref().and_then(|e| e.preset), Some(InferencePreset::Balanced));
     let (lo, hi) = (pred_lo.boxes, m.predict(&req(0.6)).unwrap().boxes);
@@ -494,20 +498,7 @@ fn mock_presets_raw_legacy_profile_bounds_and_run_active() {
     }
 
     // Omitting preset with explicit IoU preserves raw legacy semantics (preset: None, fusion: none, score: none).
-    let raw = m
-        .predict(&PredictRequest {
-            model_id: model_id.into(),
-            input: PredictInput::Dataset { dataset_id: "ds_8f2c".into(), image_id: img_id.clone() },
-            preset: None,
-            conf: 0.25,
-            iou: 0.70,
-            iou_override: false,
-            max_det: 300,
-            per_class_conf: None,
-            conf_inclusive: false,
-            options: Default::default(),
-        })
-        .unwrap();
+    let raw = m.predict(&pred_req(model_id, &img_id, None, 0.25, 0.70, 300)).unwrap();
     let eff = raw.effective.expect("raw effective");
     assert_eq!(
         (eff.preset, eff.fusion.as_str(), eff.score.as_str(), eff.refine_edges, eff.nms_sigma),
@@ -515,39 +506,38 @@ fn mock_presets_raw_legacy_profile_bounds_and_run_active() {
     );
 
     // PR 3 profile request and workload bounds.
-    let bad_cases = [
-        InferenceProfileRequest { budget_ms: Some(0.0), ..Default::default() },
-        InferenceProfileRequest { override_preset: Some(InferencePreset::Unknown), ..Default::default() },
-        InferenceProfileRequest { task: Some(InferenceTask::Unknown), ..Default::default() },
-        InferenceProfileRequest { imgsz: Some(2080), ..Default::default() },
-        InferenceProfileRequest { imgsz: Some(650), ..Default::default() },
-        InferenceProfileRequest { conf: Some(1.5), ..Default::default() },
-        InferenceProfileRequest { max_det: Some(0), ..Default::default() },
-        InferenceProfileRequest { max_det: Some(3001), ..Default::default() },
-        InferenceProfileRequest { warmup: Some(21), ..Default::default() },
-        InferenceProfileRequest { repeats: Some(0), ..Default::default() },
-        InferenceProfileRequest { repeats: Some(101), ..Default::default() },
-        InferenceProfileRequest {
-            imgsz: Some(2048),
-            warmup: Some(10),
-            repeats: Some(20),
-            ..Default::default()
-        },
-        InferenceProfileRequest { dataset_id: Some("ds_8f2c".into()), image_id: None, ..Default::default() },
-    ];
-    for req in bad_cases {
-        assert_eq!(m.profile_model(model_id, &req).unwrap_err().code, "invalid_body", "{req:?}");
+    let bad = |f: fn(&mut InferenceProfileRequest)| {
+        let mut r = InferenceProfileRequest::default();
+        f(&mut r);
+        assert_eq!(m.profile_model(model_id, &r).unwrap_err().code, "invalid_body", "{r:?}");
+    };
+    for f in [
+        (|r| r.budget_ms = Some(0.0)) as fn(&mut InferenceProfileRequest),
+        |r| r.override_preset = Some(InferencePreset::Unknown),
+        |r| r.task = Some(InferenceTask::Unknown),
+        |r| r.imgsz = Some(2080),
+        |r| r.imgsz = Some(650),
+        |r| r.conf = Some(1.5),
+        |r| r.max_det = Some(0),
+        |r| r.max_det = Some(3001),
+        |r| r.warmup = Some(21),
+        |r| r.repeats = Some(0),
+        |r| r.repeats = Some(101),
+        |r| (r.imgsz, r.warmup, r.repeats) = (Some(2048), Some(10), Some(20)),
+        |r| r.dataset_id = Some("ds_8f2c".into()),
+    ] {
+        bad(f);
     }
 
     // Cloud runs do not block local profiling, whereas an active local user run returns 409 run_active until stopped.
     let _cloud = new_cloud_run(&m);
     assert!(m.profile_model(model_id, &InferenceProfileRequest::default()).is_ok());
 
-    let local_cfg: TrainConfig = serde_json::from_value(
-        serde_json::json!({ "dataset_id": "ds_8f2c", "name": "local-active", "batch": 8, "epochs": 5 }),
-    )
-    .unwrap();
-    let local_run = m.create_run(local_cfg).unwrap();
+    let local_run = m
+        .create_run(train_cfg(
+            serde_json::json!({ "dataset_id": "ds_8f2c", "name": "local-active", "batch": 8, "epochs": 5 }),
+        ))
+        .unwrap();
     assert_eq!(
         m.profile_model(model_id, &InferenceProfileRequest::default()).unwrap_err().code,
         "run_active"

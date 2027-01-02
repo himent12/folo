@@ -194,18 +194,17 @@ mod tests {
     use crate::api::ApiError;
 
     #[test]
-    fn an_unreadable_dataset_is_named_on_its_card() {
-        let e = |code: &str| ApiError::new(code, "x");
-        assert_eq!(dataset_problem(&e("invalid_dataset")), Some("Can't read"));
-        assert_eq!(dataset_problem(&e("unknown_format")), Some("Can't read"));
-        assert_eq!(dataset_problem(&e("path_not_found")), Some("Folder missing"));
-        assert_eq!(dataset_problem(&e("server_unreachable")), None);
-        assert_eq!(dataset_problem(&e("unauthorized")), None);
-    }
-
-    #[test]
-    fn the_balance_reads_largest_first_and_sums_past_ten() {
-        let names: Vec<String> = ["circle", "square", "star"].iter().map(|s| s.to_string()).collect();
+    fn dataset_card_problem_and_balance_text() {
+        for (code, want) in [
+            ("invalid_dataset", Some("Can't read")),
+            ("unknown_format", Some("Can't read")),
+            ("path_not_found", Some("Folder missing")),
+            ("server_unreachable", None),
+            ("unauthorized", None),
+        ] {
+            assert_eq!(dataset_problem(&ApiError::new(code, "x")), want);
+        }
+        let names: Vec<String> = ["circle", "square", "star"].into_iter().map(Into::into).collect();
         assert_eq!(balance_text(&names, &[10, 1200, 0]), "square 1,200 · circle 10");
         let many: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
         let counts: Vec<u64> = (0..12).map(|i| 100 - i).collect();

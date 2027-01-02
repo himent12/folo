@@ -235,13 +235,9 @@ impl Drop for LineWrapperHandle {
 
 impl Deref for LineWrapperHandle {
     type Target = LineWrapper;
-    fn deref(&self) -> &Self::Target {
-        self.wrapper.as_ref().expect("a handle holds its wrapper until dropped")
-    }
+    crate::impl_fns! { fn deref(&self) -> &Self::Target => self.wrapper.as_ref().expect("a handle holds its wrapper until dropped"); }
 }
 
 impl DerefMut for LineWrapperHandle {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.wrapper.as_mut().expect("a handle holds its wrapper until dropped")
-    }
+    crate::impl_fns! { fn deref_mut(&mut self) -> &mut Self::Target => self.wrapper.as_mut().expect("a handle holds its wrapper until dropped"); }
 }

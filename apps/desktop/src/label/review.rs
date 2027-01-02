@@ -38,12 +38,8 @@ pub fn duplicate_box_coords(orig: BBox, img_w: f32, img_h: f32) -> Option<BBox> 
     Some(apply_box_move(source, shift(x1, x2, img_w), shift(y1, y2, img_h), img_w, img_h))
 }
 
-fn boxes_near_duplicate(a: BBox, b: BBox) -> bool {
-    a.class == b.class
-        && (a.x1 - b.x1).abs() <= DUP_TOLERANCE_PX
-        && (a.y1 - b.y1).abs() <= DUP_TOLERANCE_PX
-        && (a.x2 - b.x2).abs() <= DUP_TOLERANCE_PX
-        && (a.y2 - b.y2).abs() <= DUP_TOLERANCE_PX
+crate::impl_fns! {
+    fn boxes_near_duplicate(a: BBox, b: BBox) -> bool => a.class == b.class && [a.x1 - b.x1, a.y1 - b.y1, a.x2 - b.x2, a.y2 - b.y2].iter().all(|d| d.abs() <= DUP_TOLERANCE_PX);
 }
 
 /// Scales `src_boxes` from `src_dims` to `dst_dims`, clamps them to image bounds, drops boxes
@@ -106,13 +102,9 @@ impl FoloApp {
         pub(crate) fn update_label_box_transform(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, cx: &mut Cx<'_>) => self.update_stage_gesture(pos, false, cx);
         pub(crate) fn finish_label_box_transform(&mut self, cx: &mut Cx<'_>) => self.finish_stage_gesture(false, cx);
         pub(crate) fn update_label_box_draw(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, cx: &mut Cx<'_>) => self.update_stage_gesture(pos, true, cx);
-    }
-
-    fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Cx<'_>) {
-        let revision = self.label.editor.draft_revision();
-        self.label.selected_box = Some(SelectedBox { image_id: image_id.to_string(), index, revision });
-        (self.label.hover_box, self.label.review_error) = (None, None);
-        cx.notify();
+        fn select_draft_box(&mut self, image_id: &str, index: usize, cx: &mut Cx<'_>) => { let revision = self.label.editor.draft_revision(); self.label.selected_box = Some(SelectedBox { image_id: image_id.to_string(), index, revision }); (self.label.hover_box, self.label.review_error) = (None, None); cx.notify(); };
+        fn dispatch_label_switch(&mut self, job_id: &str, switch: PendingImageSwitch, cx: &mut Cx<'_>) => if self.label.editor.is_dirty() { self.label.editor.pending_switch = Some(switch); cx.notify(); } else { self.execute_pending_label_switch(job_id, switch, cx); };
+        fn apply_label_history(&mut self, job_id: &str, image_id: &str, undo: bool, cx: &mut Cx<'_>) => if self.prepare_editable_image(job_id, image_id, cx).is_some() && if undo { self.label.editor.undo() } else { self.label.editor.redo() } { self.clear_selection_and_notify(cx); };
     }
 
     pub(super) fn prepare_editable_image(
@@ -294,15 +286,6 @@ impl FoloApp {
         let dims = (im.width as f32, im.height as f32);
         if self.label.editor.nudge(sel.index, delta, m.control, ev.is_held, dims) {
             self.select_draft_box(&image_id, sel.index, cx);
-        }
-    }
-
-    fn dispatch_label_switch(&mut self, job_id: &str, switch: PendingImageSwitch, cx: &mut Cx<'_>) {
-        if self.label.editor.is_dirty() {
-            self.label.editor.pending_switch = Some(switch);
-            cx.notify();
-        } else {
-            self.execute_pending_label_switch(job_id, switch, cx);
         }
     }
 
@@ -559,14 +542,6 @@ impl FoloApp {
         }
     }
 
-    fn apply_label_history(&mut self, job_id: &str, image_id: &str, undo: bool, cx: &mut Cx<'_>) {
-        if self.prepare_editable_image(job_id, image_id, cx).is_some()
-            && if undo { self.label.editor.undo() } else { self.label.editor.redo() }
-        {
-            self.clear_selection_and_notify(cx);
-        }
-    }
-
     /// Reverts unsaved box edits back to the last saved/server boxes (undoable via `Ctrl+Z`).
     pub fn discard_label_edits(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
         if !self.label.mutating
@@ -772,23 +747,9 @@ impl FoloApp {
 mod tests {
     use super::*;
 
-    fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
-        BBox { class, x1, y1, x2, y2 }
-    }
-
-    fn img(id: &str, status: LabelImageStatus, boxes: Vec<BBox>) -> LabelImage {
-        LabelImage {
-            id: id.into(),
-            file: format!("{id}.jpg"),
-            width: 640,
-            height: 480,
-            status,
-            boxes,
-            source: (status == LabelImageStatus::Labeled).then_some(LabelSource::Agent),
-            error: None,
-            reviewed: false,
-            provenance: None,
-        }
+    crate::impl_fns! {
+        fn bb(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class, x1, y1, x2, y2 };
+        fn img(id: &str, status: LabelImageStatus, boxes: Vec<BBox>) -> LabelImage => LabelImage { id: id.into(), file: format!("{id}.jpg"), width: 640, height: 480, status, boxes, source: (status == LabelImageStatus::Labeled).then_some(LabelSource::Agent), error: None, reviewed: false, provenance: None };
     }
 
     #[test]

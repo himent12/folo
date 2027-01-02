@@ -188,28 +188,33 @@ pub(crate) struct Frame {
 
 impl Frame {
     pub(crate) fn clear(&mut self) {
+        macro_rules! clear_fields {
+            ($($f:ident),* $(,)?) => { $(self.$f.clear();)* };
+        }
         #[cfg(windows)]
         {
             self.controls.clear();
             self.control_scope = 0;
         }
         self.focus = None;
-        self.element_ids.clear();
-        self.element_states.clear();
-        self.hitboxes.clear();
-        self.mouse_down_listeners.clear();
-        self.mouse_up_listeners.clear();
-        self.mouse_move_listeners.clear();
-        self.scroll_wheel_listeners.clear();
-        self.other_mouse_listeners.clear();
-        self.dispatch_tree.clear();
-        self.scene.clear();
-        self.cursor_styles.clear();
-        self.input_handlers.clear();
-        self.tooltip_requests.clear();
-        self.window_control_hitboxes.clear();
-        self.deferred_draws.clear();
-        self.paint_animations.clear();
+        clear_fields!(
+            element_ids,
+            element_states,
+            hitboxes,
+            mouse_down_listeners,
+            mouse_up_listeners,
+            mouse_move_listeners,
+            scroll_wheel_listeners,
+            other_mouse_listeners,
+            dispatch_tree,
+            scene,
+            cursor_styles,
+            input_handlers,
+            tooltip_requests,
+            window_control_hitboxes,
+            deferred_draws,
+            paint_animations,
+        );
     }
 
     /// Hit tests `position` against this frame's hitboxes (topmost first).

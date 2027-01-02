@@ -267,22 +267,11 @@ impl Window {
         Ok(window)
     }
 
-    /// Takes a cleared, reusable `Vec<AnyElement>` scratch buffer from this window's pool.
-    pub(crate) fn take_element_scratch(&mut self) -> Vec<crate::AnyElement> {
-        let mut buf = self.element_scratch_pool.pop().unwrap_or_default();
-        buf.clear();
-        buf
-    }
-
-    /// Returns a `Vec<AnyElement>` scratch buffer to this window's pool (capped depth/capacity).
-    pub(crate) fn return_element_scratch(&mut self, mut buf: Vec<crate::AnyElement>) {
-        buf.clear();
-        if self.element_scratch_pool.len() < 8 && buf.capacity() > 0 && buf.capacity() <= 256 {
-            self.element_scratch_pool.push(buf);
-        }
-    }
-
     crate::impl_fns! {
+        /// Takes a cleared, reusable `Vec<AnyElement>` scratch buffer from this window's pool.
+        pub(crate) fn take_element_scratch(&mut self) -> Vec<crate::AnyElement> => { let mut buf = self.element_scratch_pool.pop().unwrap_or_default(); buf.clear(); buf };
+        /// Returns a `Vec<AnyElement>` scratch buffer to this window's pool (capped depth/capacity).
+        pub(crate) fn return_element_scratch(&mut self, mut buf: Vec<crate::AnyElement>) => { buf.clear(); if self.element_scratch_pool.len() < 8 && buf.capacity() > 0 && buf.capacity() <= 256 { self.element_scratch_pool.push(buf); } };
         /// Marks the window dirty and asks the platform for one frame (idempotent; ignored while drawing).
         pub fn refresh(&mut self) => if !self.drawing && !self.dirty.replace(true) { self.platform_window.request_frame(); };
         /// Keeps drawing: the window is dirty again right after this frame (animations).
@@ -297,6 +286,8 @@ impl Window {
         pub fn display(&self, _cx: &App) -> Option<Rc<dyn PlatformDisplay>> => self.platform_window.display();
         /// Closes the window after the current update.
         pub fn remove_window(&mut self) => { self.removed = true; };
+        /// The text style's line height at the current font size.
+        pub fn line_height(&self) -> Pixels => { let rem = self.rem_size(); self.text_style_ref().map_or_else(|| crate::phi().to_pixels(crate::rems(1.).into(), rem).round(), |s| s.line_height_in_pixels(rem)) };
     }
 
     /// Whether a native assistive client requested this window's control tree.
@@ -318,15 +309,6 @@ impl Window {
         if self.framebuffer.width != width || self.framebuffer.height != height {
             self.framebuffer.resize(width, height);
             self.renderer.invalidate();
-        }
-    }
-
-    /// The text style's line height at the current font size.
-    pub fn line_height(&self) -> Pixels {
-        let rem_size = self.rem_size();
-        match self.text_style_ref() {
-            Some(style) => style.line_height_in_pixels(rem_size),
-            None => crate::phi().to_pixels(crate::rems(1.).into(), rem_size).round(),
         }
     }
 }

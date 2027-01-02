@@ -97,16 +97,14 @@ pub trait PlatformDisplay: Send + Sync + Debug {
 pub struct DisplayId(pub(crate) u32);
 
 impl DisplayId {
-    /// Wraps a backend's display number.
-    pub fn new(id: u32) -> Self {
-        Self(id)
+    crate::impl_fns! {
+        /// Wraps a backend's display number.
+        pub fn new(id: u32) -> Self => Self(id);
     }
 }
 
 impl From<DisplayId> for u32 {
-    fn from(id: DisplayId) -> Self {
-        id.0
-    }
+    crate::impl_fns! { fn from(id: DisplayId) -> Self => id.0; }
 }
 
 /// What a frame request asks of the window.

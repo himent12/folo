@@ -9,7 +9,6 @@ use super::UNDERREPRESENTED_BOXES;
 use super::balance::{BalanceSeverity, ClassBalanceSummary};
 use super::health::{Severity, health_checks};
 use crate::api::{Dataset, DatasetStats, IssueCounts, Label, SplitsExt};
-use crate::screens::kit::slugify;
 
 /// One row of the sorted per-class distribution in a dataset health report.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -21,22 +20,11 @@ pub struct DatasetClassReportRow {
     pub status: &'static str,
 }
 
-fn severity_str(s: Severity) -> &'static str {
-    match s {
-        Severity::Danger => "danger",
-        Severity::Warning => "warning",
-        Severity::Ok => "ok",
-        Severity::Info => "info",
-    }
-}
-
-fn balance_severity_str(s: BalanceSeverity) -> &'static str {
-    match s {
-        BalanceSeverity::SingleOrEmpty => "single_or_empty",
-        BalanceSeverity::Balanced => "balanced",
-        BalanceSeverity::Skewed => "skewed",
-        BalanceSeverity::Severe => "severe",
-    }
+crate::impl_fns! {
+    fn severity_str(s: Severity) -> &'static str => match s { Severity::Danger => "danger", Severity::Warning => "warning", Severity::Ok => "ok", Severity::Info => "info" };
+    fn balance_severity_str(s: BalanceSeverity) -> &'static str => match s { BalanceSeverity::SingleOrEmpty => "single_or_empty", BalanceSeverity::Balanced => "balanced", BalanceSeverity::Skewed => "skewed", BalanceSeverity::Severe => "severe" };
+    /// Suggested filename for a dataset health report (`<slug>-health-report.csv` / `.json`).
+    pub fn dataset_report_filename(ds: &Dataset, ext: &str) -> String => format!("{}-health-report.{ext}", named_slug(&ds.name, &ds.id, 64, "dataset"));
 }
 
 /// Builds the per-class distribution sorted by `boxes DESC, class_id ASC`.
@@ -60,12 +48,6 @@ pub fn sorted_class_distribution(ds: &Dataset, s: &DatasetStats) -> Vec<DatasetC
         .collect();
     rows.sort_by(|a, b| b.boxes.cmp(&a.boxes).then_with(|| a.class_id.cmp(&b.class_id)));
     rows
-}
-
-/// Suggested filename for a dataset health report (`<slug>-health-report.csv` / `.json`).
-pub fn dataset_report_filename(ds: &Dataset, ext: &str) -> String {
-    let raw = if ds.name.trim().is_empty() { ds.id.as_str() } else { ds.name.as_str() };
-    format!("{}-health-report.{ext}", slugify(raw, 64, "dataset"))
 }
 
 #[allow(clippy::too_many_arguments)]

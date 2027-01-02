@@ -16,13 +16,14 @@ const M_PI_F: f32 = std::f32::consts::PI;
 
 // ── Gradients & backgrounds ─────────────────────────────────────────────────────────────────────────
 
-// GPUI's shader names these the other way round; kept exact.
-fn srgb_to_linear(c: f32) -> f32 {
-    c.max(0.).powf(1.0 / 2.2)
-}
-
-fn linear_to_srgb(c: f32) -> f32 {
-    c.max(0.).powf(2.2)
+crate::impl_fns! {
+    // GPUI's shader names these the other way round; kept exact.
+    fn srgb_to_linear(c: f32) -> f32 => c.max(0.).powf(1.0 / 2.2);
+    fn linear_to_srgb(c: f32) -> f32 => c.max(0.).powf(2.2);
+    #[inline(always)] fn erf(v: f32) -> f32 => { let s = ((v > 0.) as i8 - (v < 0.) as i8) as f32; let a = v.abs(); let mut x = 1. + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a; x *= x; s - s / (x * x) };
+    fn gaussian(x: f32, sigma: f32) -> f32 => (-(x * x) / (2. * sigma * sigma)).exp() / ((2. * M_PI_F).sqrt() * sigma);
+    /// Exact division `((m * alpha + 32767) / 65535).min(ONE)` without a hardware divide.
+    #[inline(always)] pub(crate) fn shadow_alpha(m: u16, alpha: u32) -> u32 => { let t = m as u64 * alpha as u64 + 32767; (((t + 1 + (t >> 16)) >> 16) as u32).min(ONE) };
 }
 
 #[allow(clippy::excessive_precision)]
@@ -203,27 +204,10 @@ pub(crate) struct ShadowMask {
 }
 
 impl ShadowMask {
-    pub fn bytes(&self) -> usize {
-        self.rows.len() * 2 + self.row_of.len() * 4 + 64
+    crate::impl_fns! {
+        pub(crate) fn bytes(&self) -> usize => self.rows.len() * 2 + self.row_of.len() * 4 + 64;
+        fn row(&self, j: usize) -> &[u16] => { let r = self.row_of[j] as usize; &self.rows[r * self.w..(r + 1) * self.w] };
     }
-
-    fn row(&self, j: usize) -> &[u16] {
-        let r = self.row_of[j] as usize;
-        &self.rows[r * self.w..(r + 1) * self.w]
-    }
-}
-
-#[inline(always)]
-fn erf(v: f32) -> f32 {
-    let s = ((v > 0.) as i8 - (v < 0.) as i8) as f32;
-    let a = v.abs();
-    let mut x = 1. + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
-    x *= x;
-    s - s / (x * x)
-}
-
-fn gaussian(x: f32, sigma: f32) -> f32 {
-    (-(x * x) / (2. * sigma * sigma)).exp() / ((2. * M_PI_F).sqrt() * sigma)
 }
 
 pub(crate) struct ShadowShape {
@@ -303,13 +287,6 @@ impl ShadowShape {
         }
         ShadowMask { w, rows, row_of }
     }
-}
-
-/// Exact division `((m * alpha + 32767) / 65535).min(ONE)` without a hardware divide.
-#[inline(always)]
-pub(crate) fn shadow_alpha(m: u16, alpha: u32) -> u32 {
-    let t = m as u64 * alpha as u64 + 32767;
-    (((t + 1 + (t >> 16)) >> 16) as u32).min(ONE)
 }
 
 /// Draws `mask` (placed at `origin`) inside `r` in `tint` at `alpha`.

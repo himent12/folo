@@ -50,65 +50,60 @@ mod tests {
             no_content(),
         ]);
 
+        let hit = |m: &str, p: &str| assert_api(&reqs, m, p);
         assert_eq!(api.rl_agents().unwrap()[0].id, LabelAgentId::Codex);
-        assert_api(&reqs, "GET", "/rl/agents");
+        hit("GET", "/rl/agents");
         assert_eq!(api.rl_base_models().unwrap()[0].id, "omni:om_1");
-        assert_api(&reqs, "GET", "/rl/base-models");
-        assert_eq!(
-            api.register_rl_base_model(&RegisterRlBaseModel {
-                name: Some("arena-omni".into()),
-                path: "/tmp/arena.folo".into(),
-                vae_path: None,
-            })
-            .unwrap()
-            .id,
-            "omni:om_1"
-        );
-        assert_api(&reqs, "POST", "/rl/base-models");
+        hit("GET", "/rl/base-models");
+        let reg = RegisterRlBaseModel {
+            name: Some("arena-omni".into()),
+            path: "/tmp/arena.folo".into(),
+            vae_path: None,
+        };
+        assert_eq!(api.register_rl_base_model(&reg).unwrap().id, "omni:om_1");
+        hit("POST", "/rl/base-models");
         assert_eq!(api.rl_envs().unwrap()[0].id, "rlenv_1");
-        assert_api(&reqs, "GET", "/rl/envs");
-        let generated = api
-            .generate_rl_envs(&GenerateRlEnvsRequest {
-                agent: LabelAgentId::Codex,
-                model: Some("o3".into()),
-                effort: Some(LabelEffort::High),
-                fast: Some(true),
-                base_model_id: "omni:om_1".into(),
-                goal: "evade hazards".into(),
-                count: 4,
-                difficulty_spread: Some("curriculum".into()),
-                resolution: None,
-                action_space: None,
-            })
-            .unwrap();
-        assert_eq!(generated.envs.len(), 1);
-        assert_api(&reqs, "POST", "/rl/envs/generate");
+        hit("GET", "/rl/envs");
+        let gen_req = GenerateRlEnvsRequest {
+            agent: LabelAgentId::Codex,
+            model: Some("o3".into()),
+            effort: Some(LabelEffort::High),
+            fast: Some(true),
+            base_model_id: "omni:om_1".into(),
+            goal: "evade hazards".into(),
+            count: 4,
+            difficulty_spread: Some("curriculum".into()),
+            resolution: None,
+            action_space: None,
+        };
+        assert_eq!(api.generate_rl_envs(&gen_req).unwrap().envs.len(), 1);
+        hit("POST", "/rl/envs/generate");
         assert_eq!(api.rl_env_preview("rlenv_1", 7).unwrap(), fake_png);
-        assert_api(&reqs, "GET", "/rl/envs/rlenv_1/preview?seed=7");
+        hit("GET", "/rl/envs/rlenv_1/preview?seed=7");
         api.delete_rl_env("rlenv_1").unwrap();
-        assert_api(&reqs, "DELETE", "/rl/envs/rlenv_1");
+        hit("DELETE", "/rl/envs/rlenv_1");
 
         assert_eq!(api.rl_runs().unwrap()[0].id, "rlrun_1");
-        assert_api(&reqs, "GET", "/rl/runs");
+        hit("GET", "/rl/runs");
         let cfg: RlRunConfig = serde_json::from_str(cfg_j).unwrap();
         assert_eq!(api.create_rl_run(&cfg).unwrap().id, "rlrun_1");
-        assert_api(&reqs, "POST", "/rl/runs");
+        hit("POST", "/rl/runs");
         assert_eq!(api.rl_run("rlrun_1").unwrap().iteration, 1);
-        assert_api(&reqs, "GET", "/rl/runs/rlrun_1");
+        hit("GET", "/rl/runs/rlrun_1");
         assert_eq!(api.stop_rl_run("rlrun_1").unwrap().status, RlRunStatus::Stopped);
-        assert_api(&reqs, "POST", "/rl/runs/rlrun_1/stop");
+        hit("POST", "/rl/runs/rlrun_1/stop");
         assert_eq!(api.rl_run_metrics("rlrun_1").unwrap().iterations.len(), 1);
-        assert_api(&reqs, "GET", "/rl/runs/rlrun_1/metrics");
+        hit("GET", "/rl/runs/rlrun_1/metrics");
         let sub = api.rl_run_events("rlrun_1").unwrap();
-        assert_api(&reqs, "GET", "/rl/runs/rlrun_1/events");
+        hit("GET", "/rl/runs/rlrun_1/events");
         let evs: Vec<RlEvent> = std::iter::from_fn(|| sub.recv().ok()).collect();
         assert!(evs.len() == 2 && matches!(evs[1], RlEvent::Done(_)));
         api.delete_rl_run("rlrun_1").unwrap();
-        assert_api(&reqs, "DELETE", "/rl/runs/rlrun_1");
+        hit("DELETE", "/rl/runs/rlrun_1");
         assert_eq!(api.rl_policies().unwrap()[0].id, "rlpol_1");
-        assert_api(&reqs, "GET", "/rl/policies");
+        hit("GET", "/rl/policies");
         api.delete_rl_policy("rlpol_1").unwrap();
-        assert_api(&reqs, "DELETE", "/rl/policies/rlpol_1");
+        hit("DELETE", "/rl/policies/rlpol_1");
     }
 
     #[test]

@@ -74,8 +74,8 @@ unsafe impl Send for FrameMut {}
 unsafe impl Sync for FrameMut {}
 
 impl FrameMut {
-    pub fn new(pixels: &mut [u32], width: u32) -> Self {
-        Self { base: pixels.as_mut_ptr(), stride: width as usize, len: pixels.len() }
+    crate::impl_fns! {
+        pub fn new(pixels: &mut [u32], width: u32) -> Self => Self { base: pixels.as_mut_ptr(), stride: width as usize, len: pixels.len() };
     }
 
     /// Creates a `Target` for `rect`.
@@ -115,12 +115,9 @@ impl Target<'_> {
         unsafe { std::slice::from_raw_parts_mut(self.frame.base.add(start), (x1 - x0) as usize) }
     }
 
-    /// Fills the whole tile with `pixel`.
-    pub fn fill(&mut self, pixel: u32) {
-        let r = self.rect;
-        for y in r.y0..r.y1 {
-            self.row(y, r.x0, r.x1).fill(pixel);
-        }
+    crate::impl_fns! {
+        /// Fills the whole tile with `pixel`.
+        pub fn fill(&mut self, pixel: u32) => { let r = self.rect; for y in r.y0..r.y1 { self.row(y, r.x0, r.x1).fill(pixel); } };
     }
 }
 
@@ -176,9 +173,7 @@ pub fn with_threads(threads: usize) {
 }
 
 impl Default for Renderer {
-    fn default() -> Self {
-        Self::new()
-    }
+    crate::impl_fns! { fn default() -> Self => Self::new(); }
 }
 
 impl Renderer {
@@ -197,12 +192,7 @@ impl Renderer {
         pub fn invalidate(&mut self) => { self.tiles.invalidate(); self.last_salt = None; };
         /// Makes `frame` show `scene`. Returns the rectangles that changed (device px, tile-aligned, merged).
         pub fn render(&mut self, scene: &Scene, glyph: GlyphBlend, frame: &mut Framebuffer) -> Vec<Bounds<DevicePixels>> => self.render_frame(scene, glyph, frame, false);
-    }
-
-    fn ensure_pool(&mut self) {
-        if self.threads > 1 && self.pool.is_none() {
-            self.pool = Some(Pool::new(self.threads - 1));
-        }
+        fn ensure_pool(&mut self) => if self.threads > 1 && self.pool.is_none() { self.pool = Some(Pool::new(self.threads - 1)); };
     }
 
     /// Only the window can guarantee that the last presented scene changed solely by re-fading
@@ -488,8 +478,9 @@ fn cut(mut r: IRect, c: &IRect) -> IRect {
     r
 }
 
-fn blend_salt(b: &GlyphBlend) -> u64 {
-    let g = b.gamma_ratios;
-    let h = mix_f4(mix(0x7a11, b.apply as u64), g[0], g[1], g[2], g[3]);
-    finish(mix(h, b.grayscale_enhanced_contrast.to_bits() as u64))
+crate::impl_fns! {
+    fn blend_salt(b: &GlyphBlend) -> u64 => {
+        let g = b.gamma_ratios;
+        finish(mix(mix_f4(mix(0x7a11, b.apply as u64), g[0], g[1], g[2], g[3]), b.grayscale_enhanced_contrast.to_bits() as u64))
+    };
 }

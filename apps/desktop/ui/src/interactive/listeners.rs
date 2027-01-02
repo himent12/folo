@@ -20,19 +20,10 @@ pub(crate) enum ActiveTooltip {
 type TooltipState = Rc<RefCell<Option<ActiveTooltip>>>;
 type PrepaintHoverCheck = Rc<dyn Fn(Option<HitboxId>, &Window) -> bool>;
 
-fn swap_tooltip(slot: &TooltipState, next: Option<ActiveTooltip>) -> Option<ActiveTooltip> {
-    std::mem::replace(&mut *slot.borrow_mut(), next)
-}
-
-fn clear_active_tooltip(active_tooltip: &TooltipState, window: &mut Window) {
-    let prev = swap_tooltip(active_tooltip, None);
-    if matches!(prev, Some(ActiveTooltip::Visible { .. })) {
-        window.refresh();
-    }
-}
-
-fn tooltip_input_idle(pending: &Rc<RefCell<Option<MouseDownEvent>>>, window: &Window) -> bool {
-    window.pressed_buttons.is_empty() && window.active_drag.is_none() && pending.borrow().is_none()
+crate::impl_fns! {
+    fn swap_tooltip(slot: &TooltipState, next: Option<ActiveTooltip>) -> Option<ActiveTooltip> => std::mem::replace(&mut *slot.borrow_mut(), next);
+    fn clear_active_tooltip(active_tooltip: &TooltipState, window: &mut Window) => if matches!(swap_tooltip(active_tooltip, None), Some(ActiveTooltip::Visible { .. })) { window.refresh(); };
+    fn tooltip_input_idle(pending: &Rc<RefCell<Option<MouseDownEvent>>>, window: &Window) -> bool => window.pressed_buttons.is_empty() && window.active_drag.is_none() && pending.borrow().is_none();
 }
 
 pub(crate) fn set_tooltip_on_window(

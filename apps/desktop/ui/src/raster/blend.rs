@@ -437,9 +437,7 @@ pub(crate) fn over_pm8(dst: u32, a: u32, r: u32, g: u32, b: u32, m: u32) -> u32 
 mod tests {
     use super::*;
 
-    fn channels(p: u32) -> [u32; 3] {
-        [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff]
-    }
+    crate::impl_fns! { fn channels(p: u32) -> [u32; 3] => [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff]; }
 
     #[test]
     fn blends_round_like_a_unorm_target() {
@@ -549,26 +547,11 @@ mod tests {
         }
 
         // Premultiplied 8-bit span: all-opaque, all-transparent, mixed alpha, and tail lengths.
+        #[rustfmt::skip]
         let src_pat = [
-            0x0000_0000u32,
-            0xff10_2030,
-            0xffab_cd01,
-            0xfffe_0280,
-            0xff00_ff7f,
-            0x8040_2010,
-            0x0101_0001,
-            0xfe80_4020,
-            0x0000_0000,
-            0x0000_0000,
-            0x0000_0000,
-            0x0000_0000,
-            0xff11_2233,
-            0xff44_5566,
-            0xff77_8899,
-            0xffaa_bbcc,
-            0x7f3f_1f0f,
-            0xff01_0203,
-            0x0000_0000,
+            0x0000_0000u32, 0xff10_2030, 0xffab_cd01, 0xfffe_0280, 0xff00_ff7f, 0x8040_2010, 0x0101_0001,
+            0xfe80_4020, 0, 0, 0, 0, 0xff11_2233, 0xff44_5566, 0xff77_8899, 0xffaa_bbcc, 0x7f3f_1f0f,
+            0xff01_0203, 0,
         ];
         for len in 0..=src_pat.len() {
             let init: Vec<u32> = (0..len).map(|i| dsts[i % dsts.len()]).collect();

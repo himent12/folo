@@ -608,6 +608,20 @@ impl AppHarness {
         fn advance_idle(&mut self, dur: Duration) => { self.app.advance_clock(dur); self.app.run_until_idle(); };
         fn scene(&mut self) -> &Scene => self.app.scene(self.window.into());
         fn assert_unclipped(&mut self, max_x: f32, ctx: &str) => assert_sprites_unclipped(sprites_in(self.scene(), |_| true), Some(max_x), ctx);
+        fn assert_no_quad_overflow(&mut self, max_x: f32, ctx: &str) => assert!(quads_in(self.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= max_x + 2.0), "{ctx}");
+        fn assert_focus_ring_in(&mut self, max_w: f32, max_h: f32, min_w: f32, ctx: &str) -> Bounds<ScaledPixels> => {
+            let foc = self.theme(|t| t.focus);
+            let rings = quads_in(self.scene(), |q| q.border_color == foc && sp(q.border_widths.top) >= 2. && sp(q.bounds.size.width) > min_w);
+            let r = assert_ring_unclipped(&rings, false, ctx);
+            assert!(sp(r.right()) <= max_w + 1.0 && sp(r.bottom()) <= max_h + 1.0, "{ctx}: {r:?}");
+            r
+        };
+        fn refresh_with_mock(&mut self, f: impl FnOnce(MockBackend) -> MockBackend) => {
+            let api = Arc::new(f(MockBackend::new(4200, true)));
+            self.mutate(move |t| t.store.api = api);
+            self.refresh_lists();
+            self.settle();
+        };
         fn check_eq<T: PartialEq + Debug>(&mut self, f: impl FnOnce(&FoloApp) -> T, want: T) => assert_eq!(self.read(f), want);
         /// Run an opt-in live check with bundled icons and text so its screenshots match the app.
         fn open_live(api: Arc<dyn Backend>, w: f32, h: f32, mode: Mode) -> Self => {

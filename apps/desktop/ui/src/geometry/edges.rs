@@ -21,9 +21,9 @@ pub struct Edges<T: Clone + Debug + Default + PartialEq> {
 impl_quad_box!(Edges { top, right, bottom, left });
 
 impl<T: Clone + Debug + Default + PartialEq> Edges<T> {
-    /// Checks if any of the edges satisfy a given predicate.
-    pub fn any<F: Fn(&T) -> bool>(&self, predicate: F) -> bool {
-        predicate(&self.top) || predicate(&self.right) || predicate(&self.bottom) || predicate(&self.left)
+    crate::impl_fns! {
+        /// Checks if any of the edges satisfy a given predicate.
+        pub fn any[F: Fn(&T) -> bool](&self, p: F) -> bool => p(&self.top) || p(&self.right) || p(&self.bottom) || p(&self.left);
     }
 }
 
@@ -38,20 +38,15 @@ macro_rules! impl_edges_zero {
 impl_edges_zero!(Length, DefiniteLength, AbsoluteLength);
 
 impl Edges<Length> {
-    /// Sets all edges to `auto`.
-    pub fn auto() -> Self {
-        Self::all(Length::Auto)
+    crate::impl_fns! {
+        /// Sets all edges to `auto`.
+        pub fn auto() -> Self => Self::all(Length::Auto);
     }
 }
 
 impl Edges<DefiniteLength> {
-    /// Converts the `DefiniteLength` to `Pixels` based on the parent size and the REM size.
-    pub fn to_pixels(self, parent_size: Size<AbsoluteLength>, rem_size: Pixels) -> Edges<Pixels> {
-        Edges {
-            top: self.top.to_pixels(parent_size.height, rem_size),
-            right: self.right.to_pixels(parent_size.width, rem_size),
-            bottom: self.bottom.to_pixels(parent_size.height, rem_size),
-            left: self.left.to_pixels(parent_size.width, rem_size),
-        }
+    crate::impl_fns! {
+        /// Converts the `DefiniteLength` to `Pixels` based on the parent size and the REM size.
+        pub fn to_pixels(self, parent_size: Size<AbsoluteLength>, rem_size: Pixels) -> Edges<Pixels> => Edges { top: self.top.to_pixels(parent_size.height, rem_size), right: self.right.to_pixels(parent_size.width, rem_size), bottom: self.bottom.to_pixels(parent_size.height, rem_size), left: self.left.to_pixels(parent_size.width, rem_size) };
     }
 }

@@ -113,16 +113,7 @@ impl FoloApp {
             &["Server", "Local GPU", "Local CPU"],
             selected,
             &[None, gpu_why, None],
-            |this, i, cx| {
-                this.set_play_target(
-                    match i {
-                        1 => Some(Target::Gpu),
-                        2 => Some(Target::Cpu),
-                        _ => None,
-                    },
-                    cx,
-                );
-            },
+            |this, i, cx| this.set_play_target([None, Some(Target::Gpu), Some(Target::Cpu)][i], cx),
         );
         let help = self.help_icon(
             "help-run-on",
@@ -529,11 +520,7 @@ impl FoloApp {
             let el = hover_bg(&t, between(0.).id("play-picker-toggle").h(px(24.)).mx(px(-4.)).px(px(4.)))
                 .pair(
                     label_med(&t, "Try a validation image"),
-                    icon(
-                        if picker_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
-                        14.,
-                        t.text_tertiary,
-                    ),
+                    icon(chevron_icon(picker_open), 14., t.text_tertiary),
                 );
             self.kit(window, cx)
                 .bind_sm(el, "play-picker-toggle", |a, _, _| a.play_picker_open = !a.play_picker_open)

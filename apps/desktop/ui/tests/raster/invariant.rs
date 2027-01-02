@@ -12,20 +12,12 @@ const H: u32 = 211;
 const DW: u32 = 128;
 const DH: u32 = 96;
 
-fn covered(damage: &[Bounds<DevicePixels>], x: u32, y: u32) -> bool {
-    let (x, y) = (x as i32, y as i32);
-    damage.iter().any(|b| {
-        (b.origin.x.0..b.origin.x.0 + b.size.width.0).contains(&x)
-            && (b.origin.y.0..b.origin.y.0 + b.size.height.0).contains(&y)
-    })
-}
-
-fn dquad(b: Bounds<ScaledPixels>, bg: impl Into<Background>) -> Quad {
-    plain_quad(b, rect(0., 0., DW as f32, DH as f32), bg)
-}
-
-fn dmg_area(dmg: &[Bounds<DevicePixels>]) -> i32 {
-    dmg.iter().map(|b| b.size.width.0 * b.size.height.0).sum()
+folo_ui::impl_fns! {
+    fn covered(damage: &[Bounds<DevicePixels>], x: u32, y: u32) -> bool => { let (x, y) = (x as i32, y as i32); damage.iter().any(|b| (b.origin.x.0..b.origin.x.0 + b.size.width.0).contains(&x) && (b.origin.y.0..b.origin.y.0 + b.size.height.0).contains(&y)) };
+    fn dquad(b: Bounds<ScaledPixels>, bg: impl Into<Background>) -> Quad => plain_quad(b, rect(0., 0., DW as f32, DH as f32), bg);
+    fn dmg_area(dmg: &[Bounds<DevicePixels>]) -> i32 => dmg.iter().map(|b| b.size.width.0 * b.size.height.0).sum();
+    fn qscene(qs: impl IntoIterator<Item = Quad>) -> Scene => scene_of(qs.into_iter().map(Primitive::Quad));
+    fn check_id(a: &Scene, b: &Scene) -> Result<(), String> => incremental_check(a, b, GlyphBlend::IDENTITY, GlyphBlend::IDENTITY);
 }
 
 fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Result<(), String> {
@@ -44,14 +36,6 @@ fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Re
             want.pixels[i]
         )),
     }
-}
-
-fn qscene(qs: impl IntoIterator<Item = Quad>) -> Scene {
-    scene_of(qs.into_iter().map(Primitive::Quad))
-}
-
-fn check_id(a: &Scene, b: &Scene) -> Result<(), String> {
-    incremental_check(a, b, GlyphBlend::IDENTITY, GlyphBlend::IDENTITY)
 }
 
 #[test]

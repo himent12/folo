@@ -182,18 +182,25 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
     changed.push("scratch".into());
     h.act_settle(|t, cx| {
         let f = t.label.new_job.as_ref().unwrap();
-        t.set_text(&f.name, "Seal review", cx);
-        t.set_text(&f.classes, changed.join(", "), cx);
-        t.set_text(&f.instructions, "Mark the outer rim.", cx);
+        for (ti, v) in [
+            (&f.name, "Seal review".into()),
+            (&f.classes, changed.join(", ")),
+            (&f.instructions, "Mark the outer rim.".into()),
+        ] {
+            t.set_text(ti, v, cx);
+        }
         t.submit_label_form(cx);
     });
     h.check(|t| t.label.new_job.is_none());
     h.assert_focused("label-edit");
-    let saved = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
-    assert_eq!(saved.name, "Seal review");
-    assert_eq!(saved.classes, changed);
-    assert_eq!(saved.instructions, "Mark the outer rim.");
-    assert_eq!(saved.counts.boxes, before.counts.boxes);
+    let fetch_job = || api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
+    let saved = fetch_job();
+    assert!(
+        saved.name == "Seal review"
+            && saved.classes == changed
+            && saved.instructions == "Mark the outer rim."
+            && saved.counts.boxes == before.counts.boxes
+    );
 
     h.nav(Route::LabelJobs);
     h.nav(Route::LabelJob(JOB.into()));
@@ -203,19 +210,15 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
         ..Default::default()
     };
     api.update_label_job(JOB, &update).unwrap();
-    // The other client's update is on the server but its event has not arrived.
     h.act_settle(|t, cx| {
-        let f = t.label.new_job.as_ref().unwrap();
-        t.set_text(&f.instructions, "Stale client", cx);
+        t.set_text(&t.label.new_job.as_ref().unwrap().instructions, "Stale client", cx);
         t.submit_label_form(cx);
     });
     h.check(|t| t.label.new_job.as_ref().unwrap().error.as_ref().unwrap().code == "label_job_changed");
-    let remote = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
-    assert_eq!(remote.instructions, update.instructions.unwrap());
+    assert_eq!(fetch_job().instructions, update.instructions.unwrap());
     h.act_settle(|t, cx| {
         t.label.jobs = t.store.api.label_jobs().into();
-        let f = t.label.new_job.as_ref().unwrap();
-        t.set_text(&f.instructions, "Overwrite", cx);
+        t.set_text(&t.label.new_job.as_ref().unwrap().instructions, "Overwrite", cx);
         t.submit_label_form(cx);
     });
     assert_error(&mut h, "changed on the server");
@@ -226,20 +229,19 @@ fn edits_keep_box_indices_and_preserve_unrelated_changes_when_reopened() {
         t.set_text(&t.label.new_job.as_ref().unwrap().name, "Seals", cx);
         t.submit_label_form(cx);
     });
-    let final_job = api.label_jobs().unwrap().into_iter().find(|j| j.id == JOB).unwrap();
-    assert_eq!(final_job.name, "Seals");
-    assert_eq!(final_job.instructions, "Mark the rim.\nSkip shadows.");
+    let final_job = fetch_job();
+    assert_eq!(
+        (final_job.name.as_str(), final_job.instructions.as_str()),
+        ("Seals", "Mark the rim.\nSkip shadows.")
+    );
     h.activate_settle("label-edit");
     let seq = h.read(|t| t.label.jobs_seq);
     h.activate_settle("label-edit-submit");
     h.assert_focused("label-edit");
-    assert_eq!(h.read(|t| t.label.jobs_seq), seq, "an unchanged form needs no PUT");
+    assert_eq!(h.read(|t| t.label.jobs_seq), seq);
 
-    // A relist can drop the previous class. The visible filter and selection
-    // must agree even when that class was the only one selected.
     h.act_settle(|t, cx| {
-        t.label.class_filter = Some(final_job.classes.len() as u32);
-        t.label.selected_image = None;
+        (t.label.class_filter, t.label.selected_image) = (Some(final_job.classes.len() as u32), None);
         t.refresh_label_jobs(cx);
     });
     h.check(|t| t.label.class_filter.is_none() && t.label.selected_image.is_some());
@@ -588,38 +590,24 @@ fn labeling_regressions_focus_restoration_locked_guard_sse_cleanup_and_viewports
 fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    use super::test_helpers::{
-        api_err, assert_ring_unclipped, delegate_backend_core, glyphs_in, quads_in, sp,
-    };
-    use crate::api::{
-        ApiResult, ExportResult, Health, ImageData, LabelAgent, LabelImagePage, LabelJob, RunLogs,
-        SystemResponse,
-    };
+    use super::test_helpers::{api_err, delegate_backend_core, glyphs_in};
 
     struct FlakyLabelLogsBackend {
         inner: Arc<MockBackend>,
         fail_logs: AtomicBool,
         log_calls: AtomicUsize,
     }
-
     impl Backend for FlakyLabelLogsBackend {
-        delegate_backend_core! {
-            fn health(&self) -> ApiResult<Health>;
-            fn system(&self) -> ApiResult<SystemResponse>;
-            fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult>;
+        delegate_backend_core!(@health @system @export
             fn label_agents(&self) -> ApiResult<Vec<LabelAgent>>;
             fn label_jobs(&self) -> ApiResult<Vec<LabelJob>>;
             fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage>;
             fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData>;
-        }
-
+        );
         fn label_logs(&self, id: &str) -> ApiResult<RunLogs> {
             self.log_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_logs.load(Ordering::SeqCst) {
-                Err(api_err(
-                    "label_logs_unavailable",
-                    "Could not reach the server activity log endpoint; connection timed out",
-                ))
+                Err(api_err("label_logs_unavailable", "Activity log timed out"))
             } else {
                 self.inner.label_logs(id)
             }
@@ -635,7 +623,7 @@ fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
         let mut h = AppHarness::open_live(api.clone(), w, ht, mode);
         h.nav(Route::LabelJob(JOB.into()));
         h.mutate_settle(|t| t.kb = true);
-        let (foc_c, danger_c) = h.theme(|t| (t.focus, t.danger_text));
+        let danger_c = h.theme(|t| t.danger_text);
         h.check(|t| {
             t.label.images.get(JOB).is_some_and(|l| l.ready().is_some())
                 && t.label
@@ -647,22 +635,12 @@ fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
         h.assert_mounted(&["label-logs-retry"]);
         h.scroll_page_to_bottom();
         h.focus("label-logs-retry");
-        assert!(
-            !glyphs_in(h.scene(), |g| g.color == danger_c).is_empty(),
-            "expected danger-colored error glyphs in activity log card at {w}x{ht}"
-        );
-        assert!(
-            quads_in(h.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= w + 2.0),
-            "activity log error card overflowed {w}x{ht}"
-        );
-        let rings = quads_in(h.scene(), |q| {
-            q.border_color == foc_c && sp(q.border_widths.top) >= 2. && sp(q.bounds.size.width) > 40.
-        });
-        let ring = assert_ring_unclipped(&rings, false, &format!("{w}x{ht} label-logs-retry"));
-        assert!(sp(ring.right()) <= w + 1.0 && sp(ring.bottom()) < ht, "{w}x{ht}: {ring:?}");
+        assert!(!glyphs_in(h.scene(), |g| g.color == danger_c).is_empty(), "{w}x{ht}");
+        h.assert_no_quad_overflow(w, &format!("activity log error {w}x{ht}"));
+        h.assert_focus_ring_in(w, ht, 40., &format!("{w}x{ht} label-logs-retry"));
 
         h.mutate_settle(|t| {
-            t.label.editor.add_box(crate::api::BBox { class: 0, x1: 12., y1: 12., x2: 52., y2: 52. });
+            t.label.editor.add_box(BBox { class: 0, x1: 12., y1: 12., x2: 52., y2: 52. });
         });
         let (sel_before, imgs_before, draft_len) =
             h.read(|t| (t.label.selected_image.clone(), t.label_imgs(JOB).len(), t.label.editor.draft.len()));
@@ -678,11 +656,10 @@ fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
                 && t.label.editor.is_dirty()
                 && t.label.editor.draft.len() == draft_len
         });
-        // Passing anchor holds focus at the card, and Retry is a no-op once Ready or Loading.
         h.assert_focused("label-logs-retry");
         h.press_settle("enter");
-        h.act_settle(|t, cx| t.retry_label_logs(JOB, cx));
         h.act_settle(|t, cx| {
+            t.retry_label_logs(JOB, cx);
             t.label.logs.insert(JOB.into(), Load::Loading);
             t.retry_label_logs(JOB, cx);
         });

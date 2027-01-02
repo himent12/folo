@@ -26,14 +26,11 @@ pub(super) const MISSED_ML: f32 = 6.;
 static TNUM_FEATURES: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
 
-/// Top offset (logical px) of visible row `row_idx` inside the cells grid.
-pub(super) fn cm_row_top(row_idx: usize, row_count: usize) -> f32 {
-    row_idx as f32 * (ROW_H + ROW_GAP) + if row_idx + 1 == row_count { LAST_ROW_MT } else { 0. }
-}
-
-/// Total logical height of a `row_count`-row cells grid (including the gap above the FP row).
-pub(super) fn cm_grid_height(row_count: usize) -> f32 {
-    if row_count == 0 { 0. } else { cm_row_top(row_count - 1, row_count) + ROW_H }
+crate::impl_fns! {
+    /// Top offset (logical px) of visible row `row_idx` inside the cells grid.
+    pub(super) fn cm_row_top(row_idx: usize, row_count: usize) -> f32 => row_idx as f32 * (ROW_H + ROW_GAP) + if row_idx + 1 == row_count { LAST_ROW_MT } else { 0. };
+    /// Total logical height of a `row_count`-row cells grid (including the gap above the FP row).
+    pub(super) fn cm_grid_height(row_count: usize) -> f32 => if row_count == 0 { 0. } else { cm_row_top(row_count - 1, row_count) + ROW_H };
 }
 
 /// Physical-pixel column slot geometry matching Taffy's `round_layout` + `layout_bounds`.
@@ -339,40 +336,18 @@ mod tests {
         let bounds = Bounds::new(point(px(100.0), px(200.0)), size(px(306.0), px(cm_grid_height(5))));
 
         for sf in [1.0, 1.25, 1.5, 2.0] {
-            // Outside bounds
-            assert_eq!(cm_hit_test(bounds, point(px(99.0), px(210.0)), row_page, col_page, None, sf), None);
-            // First cell (row 4, col 3)
-            assert_eq!(
-                cm_hit_test(bounds, point(px(120.0), px(210.0)), row_page, col_page, None, sf),
-                Some((4, 3))
-            );
-            // Row gap between row 0 (0..32) and row 1 (34..66)
-            assert_eq!(cm_hit_test(bounds, point(px(120.0), px(233.0)), row_page, col_page, None, sf), None);
-            // Extra LAST_ROW_MT gap above FP row
-            assert_eq!(
-                cm_hit_test(
-                    bounds,
-                    point(px(120.0), px(200.0 + 4.0 * 34.0 + 3.0)),
-                    row_page,
-                    col_page,
-                    None,
-                    sf
-                ),
-                None
-            );
-            // FP row + Missed column (10, 10)
             let fp_y = 200.0 + cm_row_top(4, 5) + 10.0;
-            assert_eq!(
-                cm_hit_test(bounds, point(px(390.0), px(fp_y)), row_page, col_page, None, sf),
-                Some((10, 10))
-            );
-            // Gap before Missed column (6px ML)
-            assert_eq!(cm_hit_test(bounds, point(px(328.0), px(210.0)), row_page, col_page, None, sf), None);
-            // Explicit missed_w column
-            assert_eq!(
-                cm_hit_test(bounds, point(px(390.0), px(210.0)), row_page, col_page, Some(px(60.0)), sf),
-                Some((4, 10))
-            );
+            for (x, y, missed, want) in [
+                (99.0, 210.0, None, None),
+                (120.0, 210.0, None, Some((4, 3))),
+                (120.0, 233.0, None, None),
+                (120.0, 200.0 + 4.0 * 34.0 + 3.0, None, None),
+                (390.0, fp_y, None, Some((10, 10))),
+                (328.0, 210.0, None, None),
+                (390.0, 210.0, Some(px(60.0)), Some((4, 10))),
+            ] {
+                assert_eq!(cm_hit_test(bounds, point(px(x), px(y)), row_page, col_page, missed, sf), want);
+            }
         }
     }
 }

@@ -14,19 +14,15 @@ pub trait ToTaffy<Output> {
 }
 
 impl Style {
-    /// This style as taffy's, with every length in device pixels (`rem_size` and `scale_factor` applied).
-    pub fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Style {
-        ToTaffy::to_taffy(self, rem_size, scale_factor)
+    crate::impl_fns! {
+        /// This style as taffy's, with every length in device pixels (`rem_size` and `scale_factor` applied).
+        pub fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Style => ToTaffy::to_taffy(self, rem_size, scale_factor);
     }
 }
 
-fn to_grid_repeat(unit: &Option<u16>) -> Vec<GridTemplateComponent<String>> {
-    use taffy::style_helpers::{fr, length, minmax, repeat};
-    unit.map(|count| vec![repeat(count, vec![minmax(length(0.0_f32), fr(1.0_f32))])]).unwrap_or_default()
-}
-
-fn absolute_px(length: &AbsoluteLength, rem_size: Pixels, scale_factor: f32) -> f32 {
-    f32::from(length.to_pixels(rem_size)) * scale_factor
+crate::impl_fns! {
+    fn to_grid_repeat(unit: &Option<u16>) -> Vec<GridTemplateComponent<String>> => { use taffy::style_helpers::{fr, length, minmax, repeat}; unit.map(|n| vec![repeat(n, vec![minmax(length(0.0_f32), fr(1.0_f32))])]).unwrap_or_default() };
+    fn absolute_px(length: &AbsoluteLength, rem_size: Pixels, scale_factor: f32) -> f32 => f32::from(length.to_pixels(rem_size)) * scale_factor;
 }
 
 impl ToTaffy<taffy::style::Style> for Style {
@@ -62,15 +58,11 @@ impl ToTaffy<taffy::style::Style> for Style {
 }
 
 impl ToTaffy<f32> for AbsoluteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        absolute_px(self, rem_size, scale_factor)
-    }
+    crate::impl_fns! { fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 => absolute_px(self, rem_size, scale_factor); }
 }
 
 impl ToTaffy<LengthPercentage> for AbsoluteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> LengthPercentage {
-        LengthPercentage::length(absolute_px(self, rem_size, scale_factor))
-    }
+    crate::impl_fns! { fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> LengthPercentage => LengthPercentage::length(absolute_px(self, rem_size, scale_factor)); }
 }
 
 macro_rules! impl_length_to_taffy {
@@ -100,23 +92,11 @@ impl_length_to_taffy!(definite LengthPercentage, LengthPercentageAuto, Dimension
 impl_length_to_taffy!(auto LengthPercentageAuto, Dimension);
 
 impl<T: ToTaffy<U> + Clone + Debug + Default + PartialEq, U> ToTaffy<TaffySize<U>> for Size<T> {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffySize<U> {
-        TaffySize {
-            width: self.width.to_taffy(rem_size, scale_factor),
-            height: self.height.to_taffy(rem_size, scale_factor),
-        }
-    }
+    crate::impl_fns! { fn to_taffy(&self, r: Pixels, s: f32) -> TaffySize<U> => TaffySize { width: self.width.to_taffy(r, s), height: self.height.to_taffy(r, s) }; }
 }
 
 impl<T: ToTaffy<U> + Clone + Debug + Default + PartialEq, U> ToTaffy<TaffyRect<U>> for Edges<T> {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffyRect<U> {
-        TaffyRect {
-            top: self.top.to_taffy(rem_size, scale_factor),
-            right: self.right.to_taffy(rem_size, scale_factor),
-            bottom: self.bottom.to_taffy(rem_size, scale_factor),
-            left: self.left.to_taffy(rem_size, scale_factor),
-        }
-    }
+    crate::impl_fns! { fn to_taffy(&self, r: Pixels, s: f32) -> TaffyRect<U> => TaffyRect { top: self.top.to_taffy(r, s), right: self.right.to_taffy(r, s), bottom: self.bottom.to_taffy(r, s), left: self.left.to_taffy(r, s) }; }
 }
 
 macro_rules! impl_taffy_pair_from {
@@ -148,9 +128,9 @@ pub enum AvailableSpace {
 }
 
 impl AvailableSpace {
-    /// Min-content on both axes.
-    pub const fn min_size() -> Size<Self> {
-        Size { width: Self::MinContent, height: Self::MinContent }
+    crate::impl_fns! {
+        /// Min-content on both axes.
+        pub const fn min_size() -> Size<Self> => Size { width: Self::MinContent, height: Self::MinContent };
     }
 }
 
@@ -174,13 +154,9 @@ impl_available_space_conv! {
 }
 
 impl From<Pixels> for AvailableSpace {
-    fn from(pixels: Pixels) -> Self {
-        AvailableSpace::Definite(pixels)
-    }
+    crate::impl_fns! { fn from(pixels: Pixels) -> Self => AvailableSpace::Definite(pixels); }
 }
 
 impl From<Size<Pixels>> for Size<AvailableSpace> {
-    fn from(size: Size<Pixels>) -> Self {
-        size.map(AvailableSpace::Definite)
-    }
+    crate::impl_fns! { fn from(size: Size<Pixels>) -> Self => size.map(AvailableSpace::Definite); }
 }

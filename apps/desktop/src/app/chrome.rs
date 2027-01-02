@@ -644,7 +644,6 @@ impl FoloApp {
             Route::BenchEntry(b, e) => bench_pair(b, self.bench_entry_name(b, e).into()),
             Route::BenchCompare(b) => bench_pair(b, "Compare".into()),
             Route::LabelJob(id) => pair("Labeling", Route::LabelJobs, self.label_job_name(id).into()),
-            Route::Rl => vec![],
             _ => vec![],
         }
     }

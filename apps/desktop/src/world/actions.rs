@@ -38,15 +38,9 @@ struct CreatedWorldSession {
 }
 
 impl CreatedWorldSession {
-    fn adopt(mut self) -> (WorldSession, Arc<dyn Backend>, ApiResult<Arc<RenderImage>>) {
-        let session = self.session.take().expect("created world session not yet adopted");
-        let api = self.api.clone();
-        let frame = std::mem::replace(&mut self.frame, Err(ApiError::new("internal", "adopted")));
-        (session, api, frame)
-    }
-
-    fn take_image(&mut self) -> Option<Arc<RenderImage>> {
-        std::mem::replace(&mut self.frame, Err(ApiError::new("internal", "discarded"))).ok()
+    crate::impl_fns! {
+        fn adopt(mut self) -> (WorldSession, Arc<dyn Backend>, ApiResult<Arc<RenderImage>>) => (self.session.take().expect("created world session not yet adopted"), self.api.clone(), std::mem::replace(&mut self.frame, Err(ApiError::new("internal", "adopted"))));
+        fn take_image(&mut self) -> Option<Arc<RenderImage>> => std::mem::replace(&mut self.frame, Err(ApiError::new("internal", "discarded"))).ok();
     }
 }
 

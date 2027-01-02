@@ -73,8 +73,8 @@ thread_local! {
 }
 
 impl PathCache {
-    fn bytes(&self) -> usize {
-        self.heap + table_bytes(self.entries.capacity())
+    crate::impl_fns! {
+        fn bytes(&self) -> usize => self.heap + table_bytes(self.entries.capacity());
     }
 
     fn get(&mut self, key: &[u32]) -> Option<BuiltPath<Pixels>> {
@@ -211,18 +211,12 @@ pub(crate) mod counting {
         pub fn live() -> isize => LIVE.with(Cell::get);
         pub fn peak() -> isize => PEAK.with(Cell::get);
         pub fn reset_peak() => PEAK.with(|peak| peak.set(live()));
+        fn track(p: *mut u8, size: usize) -> *mut u8 => { if !p.is_null() { add(size as isize); } p };
     }
 
     struct Counting;
     #[global_allocator]
     static ALLOC: Counting = Counting;
-
-    fn track(p: *mut u8, size: usize) -> *mut u8 {
-        if !p.is_null() {
-            add(size as isize);
-        }
-        p
-    }
 
     // SAFETY: forwards to `System` with identical arguments; thread locals are const-init with no destructors.
     unsafe impl GlobalAlloc for Counting {
@@ -268,24 +262,11 @@ mod tests {
         b
     }
 
-    fn triangles(i: u32, n: usize) -> BuiltPath<Pixels> {
-        BuiltPath::new(vec![point(px(i as f32), px(0.)); 3 * n], Default::default())
-    }
-
-    fn measure_peak(f: impl FnOnce()) -> usize {
-        let before = counting::live();
-        counting::reset_peak();
-        f();
-        (counting::peak() - before) as usize
-    }
-
-    fn assert_alloc_matches(c: &PathCache, base: isize, ctx: &str) {
-        let held = (counting::live() - base) as usize;
-        assert!(
-            held <= c.bytes() && c.bytes() <= BUDGET && c.bytes() - held <= 64,
-            "{held}/{} ({ctx})",
-            c.bytes()
-        );
+    crate::impl_fns! {
+        fn triangles(i: u32, n: usize) -> BuiltPath<Pixels> => BuiltPath::new(vec![point(px(i as f32), px(0.)); 3 * n], Default::default());
+        fn measure_peak(f: impl FnOnce()) -> usize => { let before = counting::live(); counting::reset_peak(); f(); (counting::peak() - before) as usize };
+        fn assert_alloc_matches(c: &PathCache, base: isize, ctx: &str) => { let held = (counting::live() - base) as usize; assert!(held <= c.bytes() && c.bytes() <= BUDGET && c.bytes() - held <= 64, "{held}/{} ({ctx})", c.bytes()); };
+        fn assert_heap(c: &PathCache) => assert_eq!(c.heap, c.entries.values().map(Entry::bytes).sum::<usize>());
     }
 
     fn fill_near_budget(c: &mut PathCache, margin: usize, tris: usize) -> Vec<BuiltPath<Pixels>> {
@@ -300,10 +281,6 @@ mod tests {
         }
         assert_eq!(c.evictions, 0);
         kept
-    }
-
-    fn assert_heap(c: &PathCache) {
-        assert_eq!(c.heap, c.entries.values().map(Entry::bytes).sum::<usize>());
     }
 
     #[test]

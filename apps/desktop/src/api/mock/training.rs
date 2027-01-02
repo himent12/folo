@@ -52,15 +52,8 @@ impl Curve {
     crate::impl_fns! {
         fn noise(&self, i: u64, k: u64) -> f32 => Rng::new(self.seed ^ i.wrapping_mul(0x2545_F491) ^ k).normal();
         fn lr(&self, frac: f32) -> f32 => if frac < 3.0 { self.lr0 * (0.1 + 0.9 * frac / 3.0) } else { self.lr0 * (1.0 - 0.99 * ((frac - 3.0) / (self.epochs as f32 - 3.0)).clamp(0.0, 1.0)) };
-    }
-
-    fn loss_at(&self, frac: f32) -> Loss {
-        let e = self.epochs as f32;
-        let k = 1.0 - 0.1 * (frac - (e - self.close_mosaic as f32)).clamp(0.0, 1.0);
-        let box_ = (0.92 + 1.38 * (-frac / (e * 0.2)).exp()) * k;
-        let cls = (0.40 + 2.7 * (-frac / (e * 0.1)).exp()) * k;
-        let dfl = (0.86 + 0.58 * (-frac / (e * 0.24)).exp()) * k;
-        Loss { box_, cls, dfl, total: box_ + cls + dfl }
+        fn loss_at(&self, frac: f32) -> Loss => { let e = self.epochs as f32; let k = 1.0 - 0.1 * (frac - (e - self.close_mosaic as f32)).clamp(0.0, 1.0); let (box_, cls, dfl) = ((0.92 + 1.38 * (-frac / (e * 0.2)).exp()) * k, (0.40 + 2.7 * (-frac / (e * 0.1)).exp()) * k, (0.86 + 0.58 * (-frac / (e * 0.24)).exp()) * k); Loss { box_, cls, dfl, total: box_ + cls + dfl } };
+        pub(super) fn quality(&self, epoch: u32) -> f32 => { let (e, n, cm) = (epoch as f32, self.epochs as f32, self.close_mosaic as f32); let closing = if cm == 0.0 { 0.0 } else { (e - (n - cm)).clamp(0.0, cm) / cm }; ((1.0 - (-e / (n * 0.17)).exp()) * (1.0 + 0.012 * self.noise(epoch as u64, 9)) + 0.025 * closing).min(1.02) };
     }
 
     pub(super) fn step(&self, i: u64) -> Step {
@@ -78,13 +71,6 @@ impl Curve {
             steps_per_epoch: self.spe,
             epochs: self.epochs,
         }
-    }
-
-    pub(super) fn quality(&self, epoch: u32) -> f32 {
-        let (e, n, cm) = (epoch as f32, self.epochs as f32, self.close_mosaic as f32);
-        let closing = if cm == 0.0 { 0.0 } else { (e - (n - cm)).clamp(0.0, cm) / cm };
-        ((1.0 - (-e / (n * 0.17)).exp()) * (1.0 + 0.012 * self.noise(epoch as u64, 9)) + 0.025 * closing)
-            .min(1.02)
     }
 
     pub(super) fn epoch(&self, epoch: u32) -> Epoch {
@@ -180,9 +166,7 @@ pub(super) struct Clock {
 }
 
 impl Clock {
-    pub(super) fn now(&self) -> f64 {
-        MOCK_NOW as f64 + if self.frozen { 0. } else { self.started.elapsed().as_secs_f64() }
-    }
+    crate::impl_fns! { pub(super) fn now(&self) -> f64 => MOCK_NOW as f64 + if self.frozen { 0. } else { self.started.elapsed().as_secs_f64() }; }
 }
 
 crate::impl_fns! {

@@ -34,12 +34,10 @@ crate::impl_borrowed_key!(
 );
 
 impl RenderSvgParams {
-    pub(crate) fn size_for_bounds(bounds: &Bounds<ScaledPixels>) -> Size<DevicePixels> {
-        bounds.size.map(|pixels| DevicePixels((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32))
-    }
-    /// GPUI's params for an SVG drawn into `bounds`.
-    pub fn for_bounds(path: SharedString, bounds: &Bounds<ScaledPixels>) -> Self {
-        Self { path, size: Self::size_for_bounds(bounds) }
+    crate::impl_fns! {
+        pub(crate) fn size_for_bounds(bounds: &Bounds<ScaledPixels>) -> Size<DevicePixels> => bounds.size.map(|pixels| DevicePixels((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32));
+        /// GPUI's params for an SVG drawn into `bounds`.
+        pub fn for_bounds(path: SharedString, bounds: &Bounds<ScaledPixels>) -> Self => Self { path, size: Self::size_for_bounds(bounds) };
     }
 }
 
@@ -60,14 +58,13 @@ pub struct SvgRenderer {
 }
 
 impl SvgRenderer {
-    /// A renderer loading SVGs from `asset_source`.
-    pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
-        Self { asset_source, usvg_options: Arc::new(usvg::Options::default()), trees: Arc::default() }
-    }
-
-    /// Renders `params.path` at `params.size` into an alpha mask (`Ok(None)` if missing).
-    pub fn render(&self, params: &RenderSvgParams) -> anyhow::Result<Option<AlphaMask>> {
-        self.render_ref(&params.path, params.size)
+    crate::impl_fns! {
+        /// A renderer loading SVGs from `asset_source`.
+        pub fn new(asset_source: Arc<dyn AssetSource>) -> Self => Self { asset_source, usvg_options: Arc::new(usvg::Options::default()), trees: Arc::default() };
+        /// Renders `params.path` at `params.size` into an alpha mask (`Ok(None)` if missing).
+        pub fn render(&self, params: &RenderSvgParams) -> anyhow::Result<Option<AlphaMask>> => self.render_ref(&params.path, params.size);
+        /// Renders SVG `bytes` to a premultiplied RGBA pixmap.
+        pub fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> => render_tree(&usvg::Tree::from_data(bytes, &self.usvg_options)?, size);
     }
 
     /// Renders `path` at `size` into an alpha mask without cloning `path` on cache hits.
@@ -81,11 +78,6 @@ impl SvgRenderer {
         let pixmap = render_tree(&tree, SvgSize::Size(size))?;
         let size = Size::new(DevicePixels(pixmap.width() as i32), DevicePixels(pixmap.height() as i32));
         Ok(Some(AlphaMask::new(size, pixmap.pixels().iter().map(|p| p.alpha()).collect::<Vec<_>>())))
-    }
-
-    /// Renders SVG `bytes` to a premultiplied RGBA pixmap.
-    pub fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
-        render_tree(&usvg::Tree::from_data(bytes, &self.usvg_options)?, size)
     }
 
     fn tree(&self, path: &SharedString) -> anyhow::Result<Option<Arc<usvg::Tree>>> {

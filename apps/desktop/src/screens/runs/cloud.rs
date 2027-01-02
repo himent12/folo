@@ -610,39 +610,28 @@ mod tests {
     }
 
     #[test]
-    fn no_recovery_claim_on_a_server_without_the_feature() {
-        let (r, mut c) = fixture();
-        c.synced = Some("2026-11-08T07:20:00Z".into());
-        let mut h = crate::app::test_helpers::AppHarness::open();
-        h.upd(|app| {
-            app.store.features.retain(|feature| feature != crate::cloud::SPOT_RESUME);
-            assert_eq!(app.run_spot_recovery(&r, &c).state, S::Unsupported);
-        });
-    }
-
-    #[test]
-    fn structured_budget_including_off_is_visible_before_logs_arrive() {
-        let (r, mut c) = fixture();
-        c.synced = Some("2026-11-08T07:20:00Z".into());
-        let detail = |max_retries, retries| {
-            let cp = crate::api::RunPreemption { max_retries, retries, recovering: false };
-            spot_recovery_status(&r, &c, true, None, None, Some(cp))
-        };
-        let off = detail(0, 0);
-        assert_eq!(off.fact_value(), "Off");
-        assert!(off.header_badge().is_none() && off.banner().is_none());
-        assert_eq!(detail(7, 0).fact_value(), "Armed · 0/7 used");
-        assert_eq!(detail(7, 2).fact_value(), "Recovered · 2/7 used");
-    }
-
-    #[test]
-    fn armed_waiting_unsupported_and_preemption_log_parsing() {
+    fn armed_waiting_unsupported_budget_and_preemption_log_parsing() {
         let (mut r, mut c) = fixture();
         let remote = spot_recovery_status(&r, &c, false, None, None, None);
         assert_eq!((remote.state, remote.fact_value()), (S::Unsupported, "Not applicable".into()));
         assert!(remote.banner().is_none() && remote.header_badge().is_none());
 
         c.synced = Some("2026-11-08T07:20:00Z".into());
+        let mut h = crate::app::test_helpers::AppHarness::open();
+        h.upd(|app| {
+            app.store.features.retain(|feature| feature != crate::cloud::SPOT_RESUME);
+            assert_eq!(app.run_spot_recovery(&r, &c).state, S::Unsupported);
+        });
+        let detail = |max_retries, retries| {
+            let p = crate::api::RunPreemption { max_retries, retries, recovering: false };
+            spot_recovery_status(&r, &c, true, None, None, Some(p))
+        };
+        let off = detail(0, 0);
+        assert!(off.fact_value() == "Off" && off.header_badge().is_none() && off.banner().is_none());
+        assert_eq!(
+            (detail(7, 0).fact_value(), detail(7, 2).fact_value()),
+            ("Armed · 0/7 used".into(), "Recovered · 2/7 used".into())
+        );
         let armed = ev(&r, &c, Some(&[]), Some(&[]));
         assert_eq!((armed.state, armed.fact_value()), (S::Armed, "Armed · 0/3 used".into()));
         assert!(armed.banner().is_none());

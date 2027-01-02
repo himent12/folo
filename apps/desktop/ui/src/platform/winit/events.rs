@@ -401,15 +401,15 @@ mod tests {
         assert!(field.text == "ab" && field.selection == (2..2));
 
         let (mut pressed, mut cancelled) = (Vec::new(), Vec::new());
-        record_press(&mut pressed, &mut cancelled, MouseButton::Left);
-        assert_eq!(take_cancelled_buttons(&mut pressed, &mut cancelled), vec![MouseButton::Left]);
-        assert!(!consume_release(&mut pressed, &mut cancelled, MouseButton::Left));
-        record_press(&mut pressed, &mut cancelled, MouseButton::Left);
-        assert!(consume_release(&mut pressed, &mut cancelled, MouseButton::Left));
-        record_press(&mut pressed, &mut cancelled, MouseButton::Right);
-        assert_eq!(take_cancelled_buttons(&mut pressed, &mut cancelled), vec![MouseButton::Right]);
-        record_press(&mut pressed, &mut cancelled, MouseButton::Right);
-        assert!(consume_release(&mut pressed, &mut cancelled, MouseButton::Right));
+        for (btn, expect_first_release) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
+            record_press(&mut pressed, &mut cancelled, btn);
+            assert_eq!(take_cancelled_buttons(&mut pressed, &mut cancelled), vec![btn]);
+            if !expect_first_release {
+                assert!(!consume_release(&mut pressed, &mut cancelled, btn));
+            }
+            record_press(&mut pressed, &mut cancelled, btn);
+            assert!(consume_release(&mut pressed, &mut cancelled, btn));
+        }
 
         for (seq, want) in [("KCKC", "oo"), ("CKCK", "oo"), ("PECK", "oo"), ("PEeCK", "oo"), ("PEKC", "o")] {
             let (mut ime, mut typed) = (ImeBatchState::default(), String::new());

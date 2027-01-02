@@ -34,81 +34,23 @@ crate::impl_fns! {
     fn dec(len: u32, color: Hsla, bg: Option<Hsla>) -> DecorationRun => DecorationRun { len, color, background_color: bg, underline: None, strikethrough: None };
     fn paint_def(layout: &LineLayout, decs: &[DecorationRun], window: &WindowTextSystem, bg: bool) -> Recorder => paint_rec(layout, decs, &[], TextAlign::Left, None, window, bg);
     fn paint_wrapped(line: &crate::WrappedLine, align: TextAlign, align_w: Option<Pixels>, window: &WindowTextSystem, bg: bool) -> Recorder => paint_rec(&line.layout.unwrapped_layout, &line.decoration_runs, &line.layout.wrap_boundaries, align, align_w, window, bg);
-}
-
-fn paint_rec(
-    layout: &LineLayout,
-    decs: &[DecorationRun],
-    wraps: &[WrapBoundary],
-    align: TextAlign,
-    align_w: Option<Pixels>,
-    window: &WindowTextSystem,
-    bg: bool,
-) -> Recorder {
-    let mut rec = Recorder::default();
-    if bg {
-        paint_line_background(
-            Point::default(),
-            layout,
-            px(20.),
-            align,
-            align_w,
-            decs,
-            wraps,
-            window,
-            &mut rec,
-        )
-        .unwrap();
-    } else {
-        paint_line(
-            Point::default(),
-            layout,
-            px(20.),
-            align,
-            align_w,
-            decs,
-            wraps,
-            window,
-            everywhere(),
-            &mut rec,
-        )
-        .unwrap();
-    }
-    rec
-}
-
-fn shape_and_paint(
-    window: &WindowTextSystem,
-    text: &'static str,
-    runs: &[crate::TextRun],
-    origin: Point<Pixels>,
-    lh: Pixels,
-    mask: Bounds<Pixels>,
-) -> Recorder {
-    let mut rec = Recorder::default();
-    window
-        .shape_line(text.into(), px(16.), runs, None)
-        .paint_with(origin, lh, window, mask, &mut rec)
-        .unwrap();
-    rec
-}
-
-fn paint_default(window: &WindowTextSystem, text: &'static str, runs: &[crate::TextRun]) -> Recorder {
-    shape_and_paint(window, text, runs, Point::default(), px(20.), everywhere())
-}
-
-fn paint_wrapped_with(
-    line: &crate::WrappedLine,
-    origin: Point<Pixels>,
-    lh: Pixels,
-    align: TextAlign,
-    bounds: Option<Bounds<Pixels>>,
-    window: &WindowTextSystem,
-    mask: Bounds<Pixels>,
-) -> Recorder {
-    let mut rec = Recorder::default();
-    line.paint_with(origin, lh, align, bounds, window, mask, &mut rec).unwrap();
-    rec
+    fn paint_rec(layout: &LineLayout, decs: &[DecorationRun], wraps: &[WrapBoundary], align: TextAlign, align_w: Option<Pixels>, window: &WindowTextSystem, bg: bool) -> Recorder => {
+        let mut rec = Recorder::default();
+        if bg { paint_line_background(Point::default(), layout, px(20.), align, align_w, decs, wraps, window, &mut rec).unwrap(); }
+        else { paint_line(Point::default(), layout, px(20.), align, align_w, decs, wraps, window, everywhere(), &mut rec).unwrap(); }
+        rec
+    };
+    fn shape_and_paint(window: &WindowTextSystem, text: &'static str, runs: &[crate::TextRun], origin: Point<Pixels>, lh: Pixels, mask: Bounds<Pixels>) -> Recorder => {
+        let mut rec = Recorder::default();
+        window.shape_line(text.into(), px(16.), runs, None).paint_with(origin, lh, window, mask, &mut rec).unwrap();
+        rec
+    };
+    fn paint_default(window: &WindowTextSystem, text: &'static str, runs: &[crate::TextRun]) -> Recorder => shape_and_paint(window, text, runs, Point::default(), px(20.), everywhere());
+    fn paint_wrapped_with(line: &crate::WrappedLine, origin: Point<Pixels>, lh: Pixels, align: TextAlign, bounds: Option<Bounds<Pixels>>, window: &WindowTextSystem, mask: Bounds<Pixels>) -> Recorder => {
+        let mut rec = Recorder::default();
+        line.paint_with(origin, lh, align, bounds, window, mask, &mut rec).unwrap();
+        rec
+    };
 }
 
 const W: f32 = 9.6;

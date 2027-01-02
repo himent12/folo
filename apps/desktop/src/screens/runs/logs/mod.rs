@@ -452,9 +452,7 @@ fn level_counts(lines: &[LogLine]) -> (usize, usize) {
 mod tests {
     use super::*;
 
-    fn ln(level: LogLevel, message: &str) -> LogLine {
-        LogLine { t: String::new(), level, message: message.into() }
-    }
+    crate::impl_fns! { fn ln(level: LogLevel, message: &str) -> LogLine => LogLine { t: String::new(), level, message: message.into() }; }
 
     #[test]
     fn filter_cache_notices_and_windows_paths() {

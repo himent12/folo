@@ -11,63 +11,15 @@ use crate::{
     window::{MouseDownEntry, MouseMoveEntry},
 };
 
-fn hover_box(id: &'static str, w: f32, h: f32) -> crate::Stateful<Div> {
-    box_div(w, h).id(id).bg(color(1)).hover(|s| s.bg(color(2)))
-}
-
-fn tip_builder(
-    w: f32,
-    h: f32,
-    drops: Option<Rc<Cell<u32>>>,
-) -> impl Fn(&mut Window, &mut App) -> crate::AnyView + 'static {
-    move |_, cx| {
-        let d = drops.clone();
-        cx.new(|_| Tip(w, h, d)).into()
-    }
-}
-
-fn drop_enter(w: &mut Win, x: f32, y: f32, name: &str) {
-    w.file_drop(FileDropEvent::Entered {
-        position: point(px(x), px(y)),
-        paths: ExternalPaths(smallvec::smallvec![PathBuf::from(name)]),
-    });
-}
-
-fn drop_target(events: &Log) -> Win {
-    let ev = events.clone();
-    Win::open_1x(200., 100., move || {
-        let ev = ev.clone();
-        div().size_full().child(hover_box("target", 100., 50.).on_drop(move |p: &ExternalPaths, _, _| {
-            ev.borrow_mut().push(format!("drop {}", p.paths()[0].display()))
-        }))
-    })
-}
-
-fn enter_unhovered_drop(events: &Log) -> Win {
-    let mut w = drop_target(events);
-    w.set_hovered(false);
-    w.frame();
-    drop_enter(&mut w, 20., 20., "a.png");
-    w.frame();
-    w
-}
-
-fn tipped_win(shown: Rc<Cell<bool>>, drops: Rc<Cell<u32>>) -> Win {
-    Win::open_1x(300., 200., move || {
-        let tipped = box_div(50., 20.).id("tipped").tooltip(tip_builder(30., 10., Some(drops.clone())));
-        div().size_full().children(shown.get().then_some(tipped))
-    })
-}
-
-fn show_tip_at(w: &mut Win, x: f32, y: f32) {
-    w.move_to(x, y);
-    w.advance_ms(500);
-    w.frame();
-}
-
-fn show_tip(w: &mut Win) {
-    show_tip_at(w, 10., 10.);
-    assert!(w.has_quad(color(9)));
+crate::impl_fns! {
+    fn hover_box(id: &'static str, w: f32, h: f32) -> crate::Stateful<Div> => box_div(w, h).id(id).bg(color(1)).hover(|s| s.bg(color(2)));
+    fn tip_builder(w: f32, h: f32, drops: Option<Rc<Cell<u32>>>) -> impl Fn(&mut Window, &mut App) -> crate::AnyView + 'static => move |_, cx| { let d = drops.clone(); cx.new(|_| Tip(w, h, d)).into() };
+    fn drop_enter(w: &mut Win, x: f32, y: f32, name: &str) => w.file_drop(FileDropEvent::Entered { position: point(px(x), px(y)), paths: ExternalPaths(smallvec::smallvec![PathBuf::from(name)]) });
+    fn drop_target(events: &Log) -> Win => { let ev = events.clone(); Win::open_1x(200., 100., move || { let ev = ev.clone(); div().size_full().child(hover_box("target", 100., 50.).on_drop(move |p: &ExternalPaths, _, _| ev.borrow_mut().push(format!("drop {}", p.paths()[0].display())))) }) };
+    fn enter_unhovered_drop(events: &Log) -> Win => { let mut w = drop_target(events); w.set_hovered(false); w.frame(); drop_enter(&mut w, 20., 20., "a.png"); w.frame(); w };
+    fn tipped_win(shown: Rc<Cell<bool>>, drops: Rc<Cell<u32>>) -> Win => Win::open_1x(300., 200., move || { let tipped = box_div(50., 20.).id("tipped").tooltip(tip_builder(30., 10., Some(drops.clone()))); div().size_full().children(shown.get().then_some(tipped)) });
+    fn show_tip_at(w: &mut Win, x: f32, y: f32) => { w.move_to(x, y); w.advance_ms(500); w.frame(); };
+    fn show_tip(w: &mut Win) => { show_tip_at(w, 10., 10.); assert!(w.has_quad(color(9))); };
 }
 
 #[test]

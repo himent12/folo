@@ -16,16 +16,10 @@ fn lines(sprites: &[MonoSprite]) -> Vec<Vec<&MonoSprite>> {
     out
 }
 
-fn text_box(w: f32) -> crate::Div {
-    div().w(px(w)).text_size(px(10.)).line_height(px(20.)).text_color(rgb(0xffffff))
-}
-
-fn run(len: usize, color: u32, bg: Option<crate::Hsla>) -> TextRun {
-    TextRun { background_color: bg, ..TextRun::plain(len, font("Fixed"), rgb(color).into()) }
-}
-
-fn draw_sprites<E: crate::IntoElement>(render: impl FnMut() -> E + 'static) -> Vec<MonoSprite> {
-    sprites(&draw_one(render))
+crate::impl_fns! {
+    fn text_box(w: f32) -> crate::Div => div().w(px(w)).text_size(px(10.)).line_height(px(20.)).text_color(rgb(0xffffff));
+    fn run(len: usize, color: u32, bg: Option<crate::Hsla>) -> TextRun => TextRun { background_color: bg, ..TextRun::plain(len, font("Fixed"), rgb(color).into()) };
+    fn draw_sprites[E: crate::IntoElement](render: impl FnMut() -> E + 'static) -> Vec<MonoSprite> => sprites(&draw_one(render));
 }
 
 #[test]

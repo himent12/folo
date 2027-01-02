@@ -57,20 +57,8 @@ impl CloudSim {
         fn lifetime(&self) -> f64 => if self.stuck() { self.elapsed() } else { self.released_at().unwrap_or(self.elapsed()) };
         fn cost(&self, secs: f64) -> Option<f64> => self.base.offer.price_per_hour.map(|p| p * secs / 3600.);
         fn deadline_at(&self, t: f64) -> Option<String> => (t >= self.pre[0]).then(|| self.at(self.base.max_hours as f64 * 3600.));
-    }
-
-    pub(super) fn steps(&self) -> u64 {
-        let t = self.ended.map_or(self.elapsed(), |(e, _)| self.elapsed().min(e));
-        if t < self.train_at() {
-            return 0;
-        }
-        (self.anchor.1 + ((t - self.anchor.0).max(0.) / self.step_dt) as u64).min(self.total)
-    }
-
-    pub(super) fn trained_by(&self, now: f64) -> Option<f64> {
-        let natural = self.anchor.0 + self.total.saturating_sub(self.anchor.1) as f64 * self.step_dt;
-        let end = self.ended.map_or(natural, |(e, _)| e.min(natural)).max(self.train_at());
-        (now >= end).then_some(end)
+        pub(super) fn steps(&self) -> u64 => { let t = self.ended.map_or(self.elapsed(), |(e, _)| self.elapsed().min(e)); if t < self.train_at() { 0 } else { (self.anchor.1 + ((t - self.anchor.0).max(0.) / self.step_dt) as u64).min(self.total) } };
+        pub(super) fn trained_by(&self, now: f64) -> Option<f64> => { let natural = self.anchor.0 + self.total.saturating_sub(self.anchor.1) as f64 * self.step_dt; let end = self.ended.map_or(natural, |(e, _)| e.min(natural)).max(self.train_at()); (now >= end).then_some(end) };
     }
 
     pub(super) fn released_by(&self, now: f64) -> Option<f64> {
@@ -551,6 +539,8 @@ impl MockBackend {
     crate::impl_fns! {
         pub(super) fn connection(&self, id: &str) -> ApiResult<CloudConnection> => self.connections.lock().unwrap().iter().find(|c| c.id == id).cloned().ok_or_else(|| no_connection(id));
         pub(super) fn compute_offer(&self, c: &Compute, config: &TrainConfig) -> ApiResult<(CloudConnection, CloudOffer)> => self.compute_offer_for_device(c, &config.device);
+        pub(super) fn check_cloud_impl(&self, id: &str) -> ApiResult<CloudConnection> => { self.check()?; let mut conns = self.connections.lock().unwrap(); let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| no_connection(id))?; c.checked = Some(time::format(self.sim_now())); Ok(c.clone()) };
+        pub(super) fn cloud_offers_impl(&self, connection: &str) -> ApiResult<CloudOfferList> => { self.check()?; Ok(CloudOfferList { offers: offers_of(&self.connection(connection)?)?, fetched: time::format(self.sim_now()) }) };
     }
 
     pub(super) fn compute_offer_for_device(
@@ -755,14 +745,6 @@ impl MockBackend {
         Ok(conn)
     }
 
-    pub(super) fn check_cloud_impl(&self, id: &str) -> ApiResult<CloudConnection> {
-        self.check()?;
-        let mut conns = self.connections.lock().unwrap();
-        let c = conns.iter_mut().find(|c| c.id == id).ok_or_else(|| no_connection(id))?;
-        c.checked = Some(time::format(self.sim_now()));
-        Ok(c.clone())
-    }
-
     pub(super) fn disconnect_cloud_impl(&self, id: &str) -> ApiResult<()> {
         self.check()?;
         let name = self.connection(id)?.name;
@@ -780,14 +762,6 @@ impl MockBackend {
         }
         self.connections.lock().unwrap().retain(|c| c.id != id);
         Ok(())
-    }
-
-    pub(super) fn cloud_offers_impl(&self, connection: &str) -> ApiResult<CloudOfferList> {
-        self.check()?;
-        Ok(CloudOfferList {
-            offers: offers_of(&self.connection(connection)?)?,
-            fetched: time::format(self.sim_now()),
-        })
     }
 
     pub(super) fn cloud_instances_impl(&self) -> ApiResult<Vec<CloudInstance>> {

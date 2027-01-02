@@ -171,10 +171,9 @@ fn inspector_stays_anchored_when_class_or_empty_filters_change_under_it() {
 }
 
 #[test]
-fn resizing_the_grid_keeps_the_keyboard_tile_visible_and_openable() {
+fn resizing_the_grid_keeps_the_keyboard_or_inspector_tile_visible_and_openable() {
     let mut h = AppHarness::keys_on(1440., 900., Mode::Dark, Route::Dataset(SHAPES.into()));
-    let first = h.read(|t| t.filtered_image(SHAPES, 0).unwrap().id.clone());
-    let cols_1440 = h.read(|t| t.grid_cols());
+    let (first, cols_1440) = h.read(|t| (t.filtered_image(SHAPES, 0).unwrap().id.clone(), t.grid_cols()));
     let target = h.read(|t| t.filtered_image(SHAPES, 10 * cols_1440).unwrap().id.clone());
     let key = format!("tile-{target}");
     h.focus(&format!("tile-{first}"));
@@ -184,27 +183,21 @@ fn resizing_the_grid_keeps_the_keyboard_tile_visible_and_openable() {
     h.assert_focused(&key);
     h.assert_mounted(&[&key]);
 
-    // A 1px resize that keeps the column count must not jump the row to the viewport center.
-    let scroll_before = h.read(|t| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y));
+    let scroll_y = |t: &FoloApp| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y);
+    let scroll_before = h.read(scroll_y);
     h.resize(1440., 899.);
     h.frame();
-    let scroll_after = h.read(|t| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y));
-    assert_eq!(h.read(|t| t.grid_cols()), cols_1440);
-    assert!(
-        (scroll_after - scroll_before).abs() <= 4.,
-        "expected minimal scroll adjustment on 1px resize: before={scroll_before}, after={scroll_after}"
-    );
+    assert!(h.read(|t| t.grid_cols()) == cols_1440 && (h.read(scroll_y) - scroll_before).abs() <= 4.);
     h.assert_focused(&key);
     h.assert_mounted(&[&key]);
 
     h.resize(960., 620.);
-    h.frame(); // Apply the new column count measured during resize.
+    h.frame();
     h.assert_focused(&key);
     h.assert_mounted(&[&key]);
     h.press("enter");
     h.assert_insp(SHAPES, &target);
 
-    // Scrolling away deliberately must still move the focused row out of the virtual list.
     h.press("escape");
     h.assert_focused(&key);
     h.wheel_settle(500., 400., -800.);
@@ -212,34 +205,20 @@ fn resizing_the_grid_keeps_the_keyboard_tile_visible_and_openable() {
     h.resize(1440., 900.);
     h.frame();
     h.assert_unmounted(&[&key]);
-}
 
-#[test]
-fn resizing_the_grid_after_mouse_closing_inspector_keeps_focused_tile_openable() {
     let mut h = AppHarness::keys_on(1440., 900., Mode::Dark, Route::Dataset(SHAPES.into()));
-    let cols_1440 = h.read(|t| t.grid_cols());
-    let idx = 10 * cols_1440;
-    let target = h.read(|t| t.filtered_image(SHAPES, idx).unwrap().id.clone());
-    let key = format!("tile-{target}");
-
-    // Open the inspector partway down the grid, then close it with the mouse Close button.
-    // `close_inspector` restores focus to `tile-{target}` while pointer input keeps `kb == false`.
-    h.open_inspector(SHAPES, idx);
+    h.open_inspector(SHAPES, 10 * cols_1440);
     h.assert_insp(SHAPES, &target);
     h.click_n(1389., 49., 1);
     h.settle();
     h.check(|t| t.inspector.is_none() && !t.kb);
     h.assert_focused(&key);
     h.assert_mounted(&[&key]);
-
-    // Resizing across a column-count change must keep the focused tile mounted even with `kb == false`.
     h.resize(960., 620.);
     h.frame();
-    assert_ne!(h.read(|t| t.grid_cols()), cols_1440);
-    h.check(|t| !t.kb);
+    h.check(|t| t.grid_cols() != cols_1440 && !t.kb);
     h.assert_focused(&key);
     h.assert_mounted(&[&key]);
-
     h.press("enter");
     h.assert_insp(SHAPES, &target);
 }
@@ -423,102 +402,91 @@ fn dataset_balance_strip_empty_tile_focus_and_health_curate_cli_builder() {
 }
 
 #[test]
-fn hidden_test_split_does_not_empty_the_next_dataset() {
+fn test_split_navigation_refresh_removal_and_later_page_loading() {
+    let hard_test = || {
+        let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Dataset(HARD.into()));
+        h.focus("ds-split");
+        h.press_settle("end");
+        h.check_eq(|t| t.ds_split, Some(Split::Test));
+        h
+    };
+    let recheck_without_test = |h: &mut AppHarness| {
+        h.mutate_settle(|t| {
+            t.store.api = Arc::new(MockBackend::new(4200, true).with_paged_splits(HARD, 3200, 800));
+            t.ds_recheck.insert(HARD.into());
+        });
+    };
+
     let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Datasets);
     h.activate_settle(&format!("ds-card-{HARD}"));
     h.focus("ds-split");
     h.press_settle("end");
-    h.check_eq(|t| t.ds_split, Some(Split::Test));
-    h.check(|t| t.filtered_indices(HARD).len() as u64 == t.ds(HARD).splits.test);
+    h.check(|t| {
+        t.ds_split == Some(Split::Test) && t.filtered_indices(HARD).len() as u64 == t.ds(HARD).splits.test
+    });
     h.press_settle("alt-left");
     h.activate_settle(&format!("ds-card-{SHAPES}"));
-    h.assert_route(Route::Dataset(SHAPES.into()));
+    h.check(|t| {
+        t.route == Route::Dataset(SHAPES.into())
+            && t.ds_split.is_none()
+            && !t.dataset_image_filters_active(SHAPES)
+    });
     let (visible, all) = shown(&mut h, SHAPES);
     assert_eq!(visible, all);
-    h.check_eq(|t| t.ds_split, None);
-    h.check(|t| !t.dataset_image_filters_active(SHAPES));
     let first = h.read(|t| t.imgs(SHAPES)[0].id.clone());
     h.activate_settle(&format!("tile-{first}"));
     h.assert_insp(SHAPES, &first);
-}
 
-fn hard_test_split() -> AppHarness {
-    let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Dataset(HARD.into()));
-    h.focus("ds-split");
-    h.press_settle("end");
-    h.check_eq(|t| t.ds_split, Some(Split::Test));
-    h
-}
-
-fn recheck_without_test(h: &mut AppHarness) {
-    h.mutate_settle(|t| {
-        t.store.api = Arc::new(MockBackend::new(4200, true).with_paged_splits(HARD, 3200, 800));
-        t.ds_recheck.insert(HARD.into());
-    });
-}
-
-#[test]
-fn losing_test_split_on_refresh_returns_the_same_dataset_to_the_top() {
-    let mut h = hard_test_split();
+    let mut h = hard_test();
     h.focus("ds-size");
     h.mutate_settle(|t| t.grid_scroll.scroll_to_item(10, folo_ui::ScrollStrategy::Top));
     let scroll_y = |t: &FoloApp| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y);
     assert!(h.read(scroll_y) > 0.);
-
-    // Recheck in place so the grid captures its old Test row as a scroll anchor.
     recheck_without_test(&mut h);
-    h.assert_route(Route::Dataset(HARD.into()));
-    h.check_eq(|t| t.ds(HARD).splits.test, 0);
-    h.check_eq(|t| t.ds_split, None);
-    assert_eq!(shown(&mut h, HARD), (4000, 4000));
-    h.check_eq(scroll_y, 0.);
+    h.check(|t| {
+        t.route == Route::Dataset(HARD.into()) && t.ds(HARD).splits.test == 0 && t.ds_split.is_none()
+    });
+    assert_eq!((shown(&mut h, HARD), h.read(scroll_y)), ((4000, 4000), 0.));
     h.assert_focused("ds-size");
-}
 
-#[test]
-fn losing_test_split_on_refresh_releases_a_directly_focused_tile() {
-    let mut h = hard_test_split();
-    let tile = h.read(|t| format!("tile-{}", t.filtered_image(HARD, 0).unwrap().id));
-    h.focus(&tile);
-    h.assert_focused(&tile);
-    recheck_without_test(&mut h);
-    h.assert_unmounted(&[&tile]);
-    assert!(!h.is_focused(&tile), "focus is stranded on the removed Test tile");
-    h.assert_focused("ds-split");
-}
+    for inspect in [false, true] {
+        let mut h = hard_test();
+        let tile = h.read(|t| format!("tile-{}", t.filtered_image(HARD, 0).unwrap().id));
+        if inspect {
+            h.activate_settle(&tile);
+            h.check(|t| t.inspector.is_some());
+        } else {
+            h.focus(&tile);
+            h.assert_focused(&tile);
+        }
+        recheck_without_test(&mut h);
+        if inspect {
+            h.check_eq(|t| t.ds_split, Some(Split::Test));
+            h.press_settle("escape");
+            h.check_eq(|t| t.ds_split, None);
+        }
+        h.assert_unmounted(&[&tile]);
+        assert!(!h.is_focused(&tile));
+        h.assert_focused("ds-split");
+        if inspect {
+            h.press_settle("right");
+            h.check_eq(|t| t.ds_split, Some(Split::Train));
+        }
+    }
 
-#[test]
-fn losing_test_split_on_refresh_after_inspection_releases_the_removed_tile() {
-    let mut h = hard_test_split();
-    let tile = h.read(|t| format!("tile-{}", t.filtered_image(HARD, 0).unwrap().id));
-    h.activate_settle(&tile);
-    h.check(|t| t.inspector.is_some());
-    recheck_without_test(&mut h);
-    h.check_eq(|t| t.ds_split, Some(Split::Test));
-    h.press_settle("escape");
-    h.check_eq(|t| t.ds_split, None);
-    h.assert_unmounted(&[&tile]);
-    assert!(!h.is_focused(&tile), "focus is stranded on the removed Test tile");
-    h.assert_focused("ds-split");
-    h.press_settle("right");
-    h.check_eq(|t| t.ds_split, Some(Split::Train));
-}
-
-#[test]
-fn test_split_stays_selected_while_its_images_are_on_a_later_page() {
-    let mut h = hard_test_split();
+    let mut h = hard_test();
     let remaining = h.act_settle(|t, cx| {
         let first_test = t.imgs(HARD).iter().position(|m| m.split == Split::Test).unwrap();
         t.images_more.insert(HARD.into(), t.images_seq);
         cx.notify();
         t.imgs_mut(HARD).split_off(first_test)
     });
-    h.check_eq(|t| t.ds_split, Some(Split::Test));
-    h.check(|t| t.filtered_indices(HARD).is_empty());
+    h.check(|t| t.ds_split == Some(Split::Test) && t.filtered_indices(HARD).is_empty());
     h.mutate_settle(|t| {
         t.images_more.remove(HARD);
         t.imgs_mut(HARD).extend(remaining);
     });
-    h.check_eq(|t| t.ds_split, Some(Split::Test));
-    h.check(|t| t.filtered_indices(HARD).len() as u64 == t.ds(HARD).splits.test);
+    h.check(|t| {
+        t.ds_split == Some(Split::Test) && t.filtered_indices(HARD).len() as u64 == t.ds(HARD).splits.test
+    });
 }

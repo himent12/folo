@@ -496,7 +496,7 @@ fn playtest_r11_wheel_scroll_stage_stability_conflict_banner_and_transforms() {
         s.assert_keys(&["label-overwrite-edits"]);
         s.assert_focused("label-load-server");
         assert!(s.read(|t| stage_xy(t).2) > y_no + 30.0);
-        assert!(quads_in(s.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= w + 2.0));
+        s.assert_no_quad_overflow(w, "conflict banner");
         s.press_settle("enter");
         s.check(|t| !ed(t).changed_elsewhere && !ed(t).is_dirty());
     }
@@ -756,7 +756,6 @@ fn blocked_save_and_continue_preserves_pending_switch_and_disables_save_controls
         let mut h = AppHarness::open_live(api.clone(), w, ht, mode);
         h.nav(Route::LabelJob(JOB.into()));
         h.mutate_settle(|t| t.kb = true);
-        let foc_c = h.theme(|t| t.focus);
         let (first_id, second_id) = h.act_settle(|t, cx| {
             let all = t.label_imgs(JOB);
             let im0 = all.iter().find(|i| !i.boxes.is_empty()).unwrap();
@@ -766,8 +765,6 @@ fn blocked_save_and_continue_preserves_pending_switch_and_disables_save_controls
             out
         });
 
-        // 1) Remote conflict (`changed_elsewhere`) blocks "Save" and "Save & continue"
-        //    and keeps `pending_switch` intact if save-and-continue is invoked directly.
         h.act_settle(|t, cx| {
             add_box(t, 10., 10., 60., 60.);
             t.request_select_label_image(second_id.clone(), cx);
@@ -778,22 +775,16 @@ fn blocked_save_and_continue_preserves_pending_switch_and_disables_save_controls
         h.assert_mounted(&["label-save-disabled", "label-sw-save-disabled"]);
         h.assert_unmounted(&["label-save", "label-sw-save"]);
         h.assert_focused("label-sw-save-disabled");
-        assert!(
-            quads_in(h.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= w + 2.0),
-            "conflict + pending switch banners overflowed {w}x{ht}"
-        );
-        let rings = quads_in(h.scene(), |q| {
-            q.border_color == foc_c && sp(q.border_widths.top) >= 2. && sp(q.bounds.size.width) > 40.
-        });
-        let ring = assert_ring_unclipped(&rings, false, &format!("{w}x{ht} label-sw-save-disabled"));
-        assert!(sp(ring.right()) <= w + 1.0 && sp(ring.bottom()) < ht, "{w}x{ht}: {ring:?}");
+        h.assert_no_quad_overflow(w, &format!("conflict banners {w}x{ht}"));
+        h.assert_focus_ring_in(w, ht, 40., &format!("{w}x{ht} label-sw-save-disabled"));
         let seq = h.read(|t| t.label.mutating_seq);
         h.act_settle(|t, cx| t.resolve_pending_label_switch(JOB, true, cx));
-        h.read(|t| {
-            assert_eq!(t.label.mutating_seq, seq);
-            assert_eq!(t.label_sel(), Some(first_id.as_str()));
-            assert_eq!(ed(t).pending_switch, Some(PendingImageSwitch::SelectImage(second_id.clone())));
-            assert!(ed(t).is_dirty() && ed(t).changed_elsewhere);
+        h.check(|t| {
+            t.label.mutating_seq == seq
+                && t.label_sel() == Some(first_id.as_str())
+                && ed(t).pending_switch == Some(PendingImageSwitch::SelectImage(second_id.clone()))
+                && ed(t).is_dirty()
+                && ed(t).changed_elsewhere
         });
         h.activate_settle("label-sw-discard");
         h.check(|t| {
@@ -802,12 +793,7 @@ fn blocked_save_and_continue_preserves_pending_switch_and_disables_save_controls
                 && !ed(t).changed_elsewhere
         });
 
-        // 2) Missing class in draft disables "Save", "Save & continue", and "Save & next",
-        //    preserves `pending_switch`, clears stale `review_error` on discard, and re-enables
-        //    once the invalid box is undone.
-        h.act_settle(|t, cx| {
-            t.select_label_image(first_id.clone(), cx);
-        });
+        h.act_settle(|t, cx| t.select_label_image(first_id.clone(), cx));
         h.act_settle(|t, cx| {
             let removed_class = t.label_job_by_id(JOB).unwrap().classes.len() as u32;
             ed_mut(t).add_box(mk_box(removed_class, 16., 16., 70., 70.));
@@ -815,16 +801,13 @@ fn blocked_save_and_continue_preserves_pending_switch_and_disables_save_controls
         });
         h.assert_mounted(&["label-save-disabled", "label-sw-save-disabled", "label-approve-disabled"]);
         h.assert_unmounted(&["label-save", "label-sw-save", "label-approve"]);
-        assert!(
-            quads_in(h.scene(), |_| true).iter().all(|q| sp(q.bounds.right()) <= w + 2.0),
-            "missing-class pending switch banner overflowed {w}x{ht}"
-        );
+        h.assert_no_quad_overflow(w, &format!("missing-class banner {w}x{ht}"));
         let seq = h.read(|t| t.label.mutating_seq);
         h.act_settle(|t, cx| t.resolve_pending_label_switch(JOB, true, cx));
-        h.read(|t| {
-            assert_eq!(t.label.mutating_seq, seq);
-            assert_eq!(ed(t).pending_switch, Some(PendingImageSwitch::SetFilter(LabelImageFilter::ToReview)));
-            assert_eq!(t.label_err(), Some("label_classes_changed"));
+        h.check(|t| {
+            t.label.mutating_seq == seq
+                && ed(t).pending_switch == Some(PendingImageSwitch::SetFilter(LabelImageFilter::ToReview))
+                && t.label_err() == Some("label_classes_changed")
         });
         h.activate_settle("label-sw-discard");
         h.check(|t| t.label.img_filter == LabelImageFilter::ToReview && t.label.review_error.is_none());
@@ -847,27 +830,23 @@ fn blocked_save_and_continue_preserves_pending_switch_and_disables_save_controls
         h.assert_route(Route::Overview);
         h.check_eq(|t| t.label_img(JOB, &first_id).boxes.len(), orig_boxes + 1);
 
-        // 3) Async 409 on "Save & continue" restores `pending_switch` and marks conflict immediately.
         h.nav(Route::LabelJob(JOB.into()));
         h.act_settle(|t, cx| {
             t.select_label_image(first_id.clone(), cx);
             let mut srv = t.label_img(JOB, &first_id).boxes.clone();
             srv.push(mk_box(0, 5., 5., 45., 45.));
-            api.update_label_image(
-                JOB,
-                &first_id,
-                &UpdateLabelImage { boxes: Some(srv), reviewed: Some(false), expect: None },
-            )
-            .unwrap();
+            let upd = UpdateLabelImage { boxes: Some(srv), reviewed: Some(false), expect: None };
+            api.update_label_image(JOB, &first_id, &upd).unwrap();
             add_box(t, 20., 20., 64., 64.);
             t.request_select_label_image(second_id.clone(), cx);
         });
         h.activate_settle("label-sw-save");
         h.assert_mounted(&["label-save-disabled", "label-sw-save-disabled"]);
-        h.read(|t| {
-            assert_eq!(t.label_err(), Some("label_boxes_changed"));
-            assert_eq!(ed(t).pending_switch, Some(PendingImageSwitch::SelectImage(second_id.clone())));
-            assert!(ed(t).changed_elsewhere && ed(t).is_dirty());
+        h.check(|t| {
+            t.label_err() == Some("label_boxes_changed")
+                && ed(t).pending_switch == Some(PendingImageSwitch::SelectImage(second_id.clone()))
+                && ed(t).changed_elsewhere
+                && ed(t).is_dirty()
         });
     }
 }

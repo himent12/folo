@@ -141,16 +141,13 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         self.fragment(id)
     }
 
-    fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        let id = self.0.tree.lock().focus();
-        self.fragment(id)
+    crate::impl_fns! {
+        fn GetFocus(&self) -> Result<IRawElementProviderFragment> => { let id = self.0.tree.lock().focus(); self.fragment(id) };
     }
 }
 
 impl Child {
-    fn node(&self) -> Result<Node> {
-        self.0.tree.lock().node(self.1)
-    }
+    crate::impl_fns! { fn node(&self) -> Result<Node> => self.0.tree.lock().node(self.1); }
 }
 
 impl IRawElementProviderSimple_Impl for Child_Impl {

@@ -166,37 +166,38 @@ impl MockWorlds {
         })
         .collect();
 
-        let mk_cfg = |name: String, ds: String, arch: WorldArch, epochs: u32, solver: WorldOdeSolver| {
-            WorldTrainConfig {
-                name,
-                dataset_id: ds,
-                arch,
-                epochs,
-                batch: 16,
-                imgsz: 64,
-                context_frames: 4,
-                rollout_horizon: 8,
-                denoise_steps: 4,
-                solver,
-                lr0: 3e-4,
-                optimizer: Optimizer::Adamw,
-                device: "gpu:0".into(),
-                amp: true,
-                seed: 42,
-                predict_reward: true,
-                predict_done: true,
-                width: None,
-                height: None,
-                memory_channels: 0,
-                bptt_steps: 1,
-                self_forcing_prob: None,
-                terminal_oversample: None,
-                cache_ram: false,
-                flip_augment: false,
-                vae_id: None,
-                compute: None,
-            }
-        };
+        let mk_cfg =
+            |name: String, dataset_id: String, arch: WorldArch, epochs: u32, solver: WorldOdeSolver| {
+                WorldTrainConfig {
+                    name,
+                    dataset_id,
+                    arch,
+                    epochs,
+                    batch: 16,
+                    imgsz: 64,
+                    context_frames: 4,
+                    rollout_horizon: 8,
+                    denoise_steps: 4,
+                    solver,
+                    lr0: 3e-4,
+                    optimizer: Optimizer::Adamw,
+                    device: "gpu:0".into(),
+                    amp: true,
+                    seed: 42,
+                    predict_reward: true,
+                    predict_done: true,
+                    width: None,
+                    height: None,
+                    memory_channels: 0,
+                    bptt_steps: 1,
+                    self_forcing_prob: None,
+                    terminal_oversample: None,
+                    cache_ram: false,
+                    flip_augment: false,
+                    vae_id: None,
+                    compute: None,
+                }
+            };
         let arch_of = |is_s: bool| {
             if is_s {
                 (WorldArch::FoloWorldS, WorldOdeSolver::Midpoint, "s")
@@ -399,16 +400,11 @@ impl MockWorlds {
         limit: u64,
     ) -> ApiResult<WorldEpisodePage> {
         let ds = self.find_dataset(id)?;
-        let total = match split {
-            None => ds.meta.episodes,
-            Some(Split::Train) => ds.meta.splits.train,
-            Some(Split::Val) => ds.meta.splits.val,
-            Some(Split::Test) => ds.meta.splits.test,
-        };
-        let base = match split {
-            None | Some(Split::Train) => 0u64,
-            Some(Split::Val) => ds.meta.splits.train,
-            Some(Split::Test) => ds.meta.episodes,
+        let (total, base) = match split {
+            None => (ds.meta.episodes, 0),
+            Some(Split::Train) => (ds.meta.splits.train, 0),
+            Some(Split::Val) => (ds.meta.splits.val, ds.meta.splits.train),
+            Some(Split::Test) => (ds.meta.splits.test, ds.meta.episodes),
         };
         let limit = if limit == 0 { 24 } else { limit.min(200) };
         let (start, end) = (offset.min(total), offset.saturating_add(limit).min(total));

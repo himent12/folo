@@ -13,13 +13,10 @@ use crate::{
     deferred, div, ease_out_quint, fill, hsla, point, px, rgb, size, svg,
 };
 
-fn anim_ms(ms: u64) -> Animation {
-    Animation::new(Duration::from_millis(ms))
-}
-
-fn step_frame(win: &mut Win, ms: u64) {
-    win.advance_ms(ms);
-    win.frame();
+crate::impl_fns! {
+    fn anim_ms(ms: u64) -> Animation => Animation::new(Duration::from_millis(ms));
+    fn step_frame(win: &mut Win, ms: u64) => { win.advance_ms(ms); win.frame(); };
+    fn animated(paint_only: bool, id: &'static str, anim: Animation, curve: Rc<dyn Fn(f32) -> f32>, el: Div) -> AnyElement => if paint_only { el.with_opacity_animation(id, anim, move |p| curve(p)).into_any_element() } else { el.with_animation(id, anim, move |el, p| el.opacity(curve(p))).into_any_element() };
 }
 
 #[test]
@@ -188,20 +185,6 @@ fn views_canvas_svg_deferred_anchored_and_animation() {
             .0,
         0.25
     );
-}
-
-fn animated(
-    paint_only: bool,
-    id: &'static str,
-    anim: Animation,
-    curve: Rc<dyn Fn(f32) -> f32>,
-    el: Div,
-) -> AnyElement {
-    if paint_only {
-        el.with_opacity_animation(id, anim, move |p| curve(p)).into_any_element()
-    } else {
-        el.with_animation(id, anim, move |el, p| el.opacity(curve(p))).into_any_element()
-    }
 }
 
 fn opacity_tree(paint_only: bool) -> impl IntoElement {

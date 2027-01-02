@@ -16,15 +16,10 @@ pub(crate) mod fx_hash {
     pub(crate) struct FxHasher(u64);
 
     impl FxHasher {
-        /// Seeds an `FxHasher` directly from a previously finalized hash state.
-        #[inline]
-        pub(crate) const fn from_hash(hash: u64) -> Self {
-            Self(hash)
-        }
-
-        #[inline]
-        fn add(&mut self, word: u64) {
-            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(SEED);
+        crate::impl_fns! {
+            /// Seeds an `FxHasher` directly from a previously finalized hash state.
+            #[inline] pub(crate) const fn from_hash(hash: u64) -> Self => Self(hash);
+            #[inline] fn add(&mut self, word: u64) => self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(SEED);
         }
     }
 
@@ -43,25 +38,12 @@ pub(crate) mod fx_hash {
                 self.add(byte as u64);
             }
         }
-        #[inline]
-        fn write_u8(&mut self, i: u8) {
-            self.add(i as u64);
-        }
-        #[inline]
-        fn write_u32(&mut self, i: u32) {
-            self.add(i as u64);
-        }
-        #[inline]
-        fn write_u64(&mut self, i: u64) {
-            self.add(i);
-        }
-        #[inline]
-        fn write_usize(&mut self, i: usize) {
-            self.add(i as u64);
-        }
-        #[inline]
-        fn finish(&self) -> u64 {
-            self.0
+        crate::impl_fns! {
+            #[inline] fn write_u8(&mut self, i: u8) => self.add(i as u64);
+            #[inline] fn write_u32(&mut self, i: u32) => self.add(i as u64);
+            #[inline] fn write_u64(&mut self, i: u64) => self.add(i);
+            #[inline] fn write_usize(&mut self, i: usize) => self.add(i as u64);
+            #[inline] fn finish(&self) -> u64 => self.0;
         }
     }
 
@@ -94,14 +76,9 @@ pub(crate) fn gamma_ratios(gamma: f32) -> [f32; 4] {
     [r[0] * NORM13, r[1] * NORM24, r[2] * NORM13, r[3] * NORM24]
 }
 
-/// GPUI's family aliases (`text_system::font_name_with_fallbacks`).
-pub(crate) fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'a str {
-    match name {
-        ".SystemUIFont" => system,
-        ".ZedSans" | "Zed Plex Sans" => "IBM Plex Sans",
-        ".ZedMono" | "Zed Plex Mono" => "Lilex",
-        _ => name,
-    }
+crate::impl_fns! {
+    /// GPUI's family aliases (`text_system::font_name_with_fallbacks`).
+    pub(crate) fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'a str => match name { ".SystemUIFont" => system, ".ZedSans" | "Zed Plex Sans" => "IBM Plex Sans", ".ZedMono" | "Zed Plex Mono" => "Lilex", _ => name };
 }
 
 #[cfg(any(test, feature = "test-support"))]

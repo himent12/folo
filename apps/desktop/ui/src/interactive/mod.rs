@@ -60,18 +60,12 @@ pub struct DragMoveEvent<T> {
 }
 
 impl<T: 'static> DragMoveEvent<T> {
-    pub(crate) fn new(event: MouseMoveEvent, bounds: Bounds<Pixels>, dragged_item: Arc<dyn Any>) -> Self {
-        DragMoveEvent { event, bounds, drag: PhantomData, dragged_item }
-    }
-
-    /// The dragged value.
-    pub fn drag<'b>(&'b self, _cx: &'b App) -> &'b T {
-        self.dragged_item.downcast_ref::<T>().expect("a drag-move listener only sees drags of its type")
-    }
-
-    /// The dragged value without the app.
-    pub fn dragged_item(&self) -> &dyn Any {
-        self.dragged_item.as_ref()
+    crate::impl_fns! {
+        pub(crate) fn new(event: MouseMoveEvent, bounds: Bounds<Pixels>, dragged_item: Arc<dyn Any>) -> Self => DragMoveEvent { event, bounds, drag: PhantomData, dragged_item };
+        /// The dragged value.
+        pub fn drag<'b>(&'b self, _cx: &'b App) -> &'b T => self.dragged_item.downcast_ref::<T>().expect("a drag-move listener only sees drags of its type");
+        /// The dragged value without the app.
+        pub fn dragged_item(&self) -> &dyn Any => self.dragged_item.as_ref();
     }
 }
 
@@ -90,9 +84,7 @@ pub(crate) struct ElementClickedState {
 }
 
 impl ElementClickedState {
-    pub(crate) fn is_clicked(&self) -> bool {
-        self.group || self.element
-    }
+    crate::impl_fns! { pub(crate) fn is_clicked(&self) -> bool => self.group || self.element; }
 }
 
 #[derive(Default)]
@@ -343,16 +335,23 @@ pub trait InteractiveElement: Sized {
     /// The element's interactivity.
     fn interactivity(&mut self) -> &mut Interactivity;
 
-    /// Names a group, for `group_hover` / `group_active` on descendants.
-    fn group(mut self, group: impl Into<SharedString>) -> Self {
-        self.interactivity().extras_mut().group = Some(group.into());
-        self
-    }
-
-    /// Gives the element an id, making it stateful (clicks, scrolling, tooltips, hover listeners).
-    fn id(mut self, id: impl Into<ElementId>) -> Stateful<Self> {
-        self.interactivity().element_id = Some(id.into());
-        Stateful { element: self }
+    crate::impl_fns! {
+        /// Names a group, for `group_hover` / `group_active` on descendants.
+        fn group(mut self, group: impl Into<SharedString>) -> Self => { self.interactivity().extras_mut().group = Some(group.into()); self };
+        /// Gives the element an id, making it stateful (clicks, scrolling, tooltips, hover listeners).
+        fn id(mut self, id: impl Into<ElementId>) -> Stateful<Self> => { self.interactivity().element_id = Some(id.into()); Stateful { element: self } };
+        /// Tracks a focus handle (focus styles, key dispatch, tab stops).
+        fn track_focus(mut self, focus_handle: &FocusHandle) -> Self => { let e = self.interactivity().extras_mut(); e.focusable = true; e.tracked_focus_handle = Some(focus_handle.clone()); self };
+        /// Adds a key context (`"TextInput"`); one that does not parse is ignored, as GPUI does.
+        fn key_context[C: TryInto<KeyContext, Error = E>, E: Debug](mut self, key_context: C) -> Self => { if let Ok(c) = key_context.try_into() { self.interactivity().extras_mut().key_context = Some(c); } self };
+        /// Style while hovered.
+        fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self => { self.interactivity().extras_mut().hover_style = Some(Box::new(f(StyleRefinement::default()))); self };
+        /// Style while the named group is hovered.
+        fn group_hover(mut self, group_name: impl Into<SharedString>, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self => { self.interactivity().extras_mut().group_hover_style = Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) }); self };
+        /// Blocks mouse events and hover for whatever is under the element.
+        fn occlude(mut self) -> Self => { self.interactivity().extras_mut().hitbox_behavior = HitboxBehavior::BlockMouse; self };
+        /// Makes the element a window control area (caption, minimize, maximize, close).
+        fn window_control_area(mut self, area: WindowControlArea) -> Self => { self.interactivity().extras_mut().window_control = Some(area); self };
     }
 
     /// Exposes a static, public name and role to Windows UI Automation. Requires a tracked
@@ -384,39 +383,6 @@ pub trait InteractiveElement: Sized {
         }
         #[cfg(not(windows))]
         let _ = setter;
-        self
-    }
-
-    /// Tracks a focus handle (focus styles, key dispatch, tab stops).
-    fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
-        let extras = self.interactivity().extras_mut();
-        extras.focusable = true;
-        extras.tracked_focus_handle = Some(focus_handle.clone());
-        self
-    }
-
-    /// Adds a key context (`"TextInput"`); one that does not parse is ignored, as GPUI does.
-    fn key_context<C: TryInto<KeyContext, Error = E>, E: Debug>(mut self, key_context: C) -> Self {
-        if let Ok(key_context) = key_context.try_into() {
-            self.interactivity().extras_mut().key_context = Some(key_context);
-        }
-        self
-    }
-
-    /// Style while hovered.
-    fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
-        self.interactivity().extras_mut().hover_style = Some(Box::new(f(StyleRefinement::default())));
-        self
-    }
-
-    /// Style while the named group is hovered.
-    fn group_hover(
-        mut self,
-        group_name: impl Into<SharedString>,
-        f: impl FnOnce(StyleRefinement) -> StyleRefinement,
-    ) -> Self {
-        self.interactivity().extras_mut().group_hover_style =
-            Some(GroupStyle { group: group_name.into(), style: Box::new(f(StyleRefinement::default())) });
         self
     }
 
@@ -493,18 +459,6 @@ pub trait InteractiveElement: Sized {
                 }
             }),
         ));
-        self
-    }
-
-    /// Blocks mouse events and hover for whatever is under the element.
-    fn occlude(mut self) -> Self {
-        self.interactivity().extras_mut().hitbox_behavior = HitboxBehavior::BlockMouse;
-        self
-    }
-
-    /// Makes the element a window control area (caption, minimize, maximize, close).
-    fn window_control_area(mut self, area: WindowControlArea) -> Self {
-        self.interactivity().extras_mut().window_control = Some(area);
         self
     }
 }

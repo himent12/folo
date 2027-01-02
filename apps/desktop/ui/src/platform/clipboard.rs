@@ -24,39 +24,23 @@ pub struct ClipboardString {
 }
 
 impl ClipboardString {
-    /// A string entry with no metadata.
-    pub fn new(text: String) -> Self {
-        Self { text, metadata: None }
+    crate::impl_fns! {
+        /// A string entry with no metadata.
+        pub fn new(text: String) -> Self => Self { text, metadata: None };
     }
 }
 
 impl ClipboardItem {
-    /// Create a new ClipboardItem::String with no associated metadata.
-    pub fn new_string(text: String) -> Self {
-        Self { entries: vec![ClipboardEntry::String(ClipboardString::new(text))] }
-    }
-
-    /// Create a new ClipboardItem::String with the given text and associated metadata.
-    pub fn new_string_with_metadata(text: String, metadata: String) -> Self {
-        Self { entries: vec![ClipboardEntry::String(ClipboardString { text, metadata: Some(metadata) })] }
-    }
-
-    /// Concatenates together all the ClipboardString entries in the item. `None` if there are none.
-    pub fn text(&self) -> Option<String> {
-        (!self.entries.is_empty())
-            .then(|| self.entries.iter().map(|ClipboardEntry::String(s)| s.text.as_str()).collect())
-    }
-
-    /// If this item is one string entry, its metadata.
-    pub fn metadata(&self) -> Option<&String> {
-        match self.entries.as_slice() {
-            [ClipboardEntry::String(s)] => s.metadata.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// The item's entries.
-    pub fn entries(&self) -> &[ClipboardEntry] {
-        &self.entries
+    crate::impl_fns! {
+        /// Create a new ClipboardItem::String with no associated metadata.
+        pub fn new_string(text: String) -> Self => Self { entries: vec![ClipboardEntry::String(ClipboardString::new(text))] };
+        /// Create a new ClipboardItem::String with the given text and associated metadata.
+        pub fn new_string_with_metadata(text: String, metadata: String) -> Self => Self { entries: vec![ClipboardEntry::String(ClipboardString { text, metadata: Some(metadata) })] };
+        /// Concatenates together all the ClipboardString entries in the item. `None` if there are none.
+        pub fn text(&self) -> Option<String> => (!self.entries.is_empty()).then(|| self.entries.iter().map(|ClipboardEntry::String(s)| s.text.as_str()).collect());
+        /// If this item is one string entry, its metadata.
+        pub fn metadata(&self) -> Option<&String> => match self.entries.as_slice() { [ClipboardEntry::String(s)] => s.metadata.as_ref(), _ => None };
+        /// The item's entries.
+        pub fn entries(&self) -> &[ClipboardEntry] => &self.entries;
     }
 }

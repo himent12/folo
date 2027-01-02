@@ -1,11 +1,9 @@
 //! World Playground, session lifecycle, counterfactual branching, feature-gate, and reconnect tests.
 
-use folo_ui::{Primitive, ScaledPixels};
+use folo_ui::Primitive;
 
 use crate::api::{ApiError, Backend, FEATURE_WORLD_MODELS, WorldAction, WorldActionSpace, WorldOdeSolver};
-use crate::app::test_helpers::{
-    AppHarness, assert_ring_unclipped, assert_sprites_unclipped, quads_in, sp, sprites_in,
-};
+use crate::app::test_helpers::{AppHarness, assert_sprites_unclipped, sp, sprites_in};
 use crate::app::{Route, ServerMode};
 use crate::store::Load;
 use crate::theme::Mode;
@@ -242,10 +240,7 @@ fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
         }
         other => panic!("expected discrete action space, got {other:?}"),
     });
-    let focus = h.theme(|t| t.focus);
     let live_frame = h.read(|t| t.world.session_frame.as_ref().unwrap().image.clone());
-
-    // Check horizontal and vertical layout fit across compact, standard, and wide viewports.
     for (w, h_px, single_settings_row, label) in [
         (960., 620., false, "Playground UniPC-2 960x620"),
         (1280., 800., true, "Playground UniPC-2 1280x800"),
@@ -262,12 +257,11 @@ fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
                 Primitive::Image(image) if std::sync::Arc::ptr_eq(&image.image, &live_frame) => Some(image),
                 _ => None,
             })
-            .expect("live World frame should be painted");
-        let top = sp(image.bounds.origin.y);
-        let bottom = sp(image.bounds.bottom());
+            .expect("live World frame");
+        let (top, bottom) = (sp(image.bounds.origin.y), sp(image.bounds.bottom()));
         assert!(
             top >= sp(image.clip.origin.y).max(0.) - 1. && bottom <= sp(image.clip.bottom()).min(h_px) + 1.,
-            "{label}: live image at {top}..{bottom} is clipped"
+            "{label}: live image at {top}..{bottom}"
         );
 
         let mut focus_bounds = |key: &str| {
@@ -276,25 +270,12 @@ fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
                 t.focus_key(key, win, cx);
                 cx.notify();
             });
-            let rings = quads_in(h.scene(), |q| {
-                q.border_color == focus && q.border_widths.top >= ScaledPixels::from(2.)
-            });
-            let r = assert_ring_unclipped(&rings, false, &format!("{label} {key}"));
-            assert!(
-                sp(r.right()) <= w + 1. && sp(r.bottom()) <= h_px + 1.,
-                "{label} {key} clipped outside {w}x{h_px}: {r:?}"
-            );
-            r
+            h.assert_focus_ring_in(w, h_px, 0., &format!("{label} {key}"))
         };
-        let solver_r = focus_bounds("world-solver-seg");
-        let denoise_r = focus_bounds("world-denoise-seg");
+        let (solver_r, denoise_r) = (focus_bounds("world-solver-seg"), focus_bounds("world-denoise-seg"));
         if single_settings_row {
-            assert!(
-                (sp(solver_r.origin.y) - sp(denoise_r.origin.y)).abs() <= 1.5,
-                "{label}: solver and denoise should share one row (solver={solver_r:?}, denoise={denoise_r:?})"
-            );
+            assert!((sp(solver_r.origin.y) - sp(denoise_r.origin.y)).abs() <= 1.5, "{label}");
         }
-        let _ = focus_bounds("world-rollout-btn");
-        let _ = focus_bounds(&down_key);
+        let _ = (focus_bounds("world-rollout-btn"), focus_bounds(&down_key));
     }
 }

@@ -37,18 +37,18 @@ impl FoloApp {
     ) -> El {
         let insp = self.inspector.as_ref().unwrap();
         let (zoom, show_boxes, show_labels) = (insp.zoom, insp.boxes, insp.labels);
-        let prev = self.kit(window, cx).ico(
-            "insp-prev",
-            "icons/chevron-left.svg",
-            "Previous (←)",
-            |this, _, cx| this.step_inspector(-1, cx),
-        );
-        let next =
-            self.kit(window, cx).ico("insp-next", "icons/chevron-right.svg", "Next (→)", |this, _, cx| {
-                this.step_inspector(1, cx)
-            });
-        let close =
-            self.kit(window, cx).ico("insp-close", "icons/x.svg", "Close (Esc)", FoloApp::close_inspector);
+        let (prev, next, close) = {
+            let mut ui = self.kit(window, cx);
+            (
+                ui.ico("insp-prev", "icons/chevron-left.svg", "Previous (←)", |t, _, cx| {
+                    t.step_inspector(-1, cx)
+                }),
+                ui.ico("insp-next", "icons/chevron-right.svg", "Next (→)", |t, _, cx| {
+                    t.step_inspector(1, cx)
+                }),
+                ui.ico("insp-close", "icons/x.svg", "Close (Esc)", FoloApp::close_inspector),
+            )
+        };
         let toggle_chip = |id, label, on, tip_txt, key, action, cx: &mut Context<Self>| {
             self.chip(id, label, on, None, None, window, cx, action)
                 .tooltip(crate::controls::tip(tip_txt, Some(key)))
@@ -99,21 +99,20 @@ impl FoloApp {
             self.focus_key("insp-zoom-in", window, cx);
         }
         let zoom_ctrls = hstack(2.).trio(
-            self.kit(window, cx).ico("insp-zoom-out", "icons/zoom-out.svg", "Zoom out", |this, _, cx| {
-                this.zoom_by(1.0 / 1.4, cx)
-            }),
+            self.kit(window, cx)
+                .ico("insp-zoom-out", "icons/zoom-out.svg", "Zoom out", |t, _, cx| t.zoom_by(1.0 / 1.4, cx)),
             self.zoom_readout(
                 "insp-fit",
                 zoom,
                 window,
                 cx,
-                act(|this, _, cx| {
-                    this.reset_inspector_view(false);
+                act(|t, _, cx| {
+                    t.reset_inspector_view(false);
                     cx.notify();
                 }),
             ),
             self.kit(window, cx)
-                .ico("insp-zoom-in", "icons/zoom-in.svg", "Zoom in", |this, _, cx| this.zoom_by(1.4, cx)),
+                .ico("insp-zoom-in", "icons/zoom-in.svg", "Zoom in", |t, _, cx| t.zoom_by(1.4, cx)),
         );
         let sep = || crate::screens::kit::sep_v(t, 16.);
         hstack(8.)

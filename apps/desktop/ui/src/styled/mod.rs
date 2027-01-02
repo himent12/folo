@@ -193,18 +193,6 @@ pub trait Styled: Sized {
         "the number of grid rows" grid_rows(rows: u16) => grid_rows = rows;
     }
 
-    /// Sets the border color.
-    fn border_color<C: Into<Hsla>>(mut self, border_color: C) -> Self {
-        self.style().border_color = Some(border_color.into());
-        self
-    }
-
-    /// Sets the background fill.
-    fn bg<F: Into<Fill>>(mut self, fill: F) -> Self {
-        self.style().background = Some(fill.into());
-        self
-    }
-
     style_field_setters! { text
         "how overflowing text is truncated" text_overflow(overflow: TextOverflow) => text_overflow = overflow;
         "the text alignment" text_align(align: TextAlign) => text_align = align;
@@ -216,73 +204,42 @@ pub trait Styled: Sized {
         "the line height (cascades to children)" line_height(line_height: impl Into<DefiniteLength>) => line_height = line_height.into();
     }
 
-    /// No cursor (GPUI's signature takes, and ignores, a cursor style).
-    fn cursor_none(self, _cursor: CursorStyle) -> Self {
-        self.cursor(CursorStyle::None)
-    }
-
-    /// One line of text, clipped, truncated with an ellipsis.
-    fn truncate(self) -> Self {
-        self.overflow_hidden().whitespace_nowrap().text_ellipsis()
-    }
-
-    /// Shows at most `lines` lines of text, then truncates (and clips overflow).
-    fn line_clamp(mut self, lines: usize) -> Self {
-        self.text_style().get_or_insert_with(Default::default).line_clamp = Some(lines);
-        self.overflow_hidden()
-    }
-
-    /// Lines of content in their default position (unsets `align_content`).
-    fn content_normal(mut self) -> Self {
-        self.style().align_content = None;
-        self
-    }
-
-    /// The text style this element sets for its children (created on first write).
-    fn text_style(&mut self) -> &mut Option<TextStyleRefinement> {
-        &mut self.style().text
-    }
-
-    /// Removes the underline (cascades to children).
-    fn text_decoration_none(mut self) -> Self {
-        self.text_style().get_or_insert_with(Default::default).underline = None;
-        self
-    }
-
-    /// Sets the underline color.
-    fn text_decoration_color(mut self, color: impl Into<Hsla>) -> Self {
-        underline_of(&mut self).color = Some(color.into());
-        self
+    crate::impl_fns! {
+        /// Sets the border color.
+        fn border_color[C: Into<Hsla>](mut self, border_color: C) -> Self => { self.style().border_color = Some(border_color.into()); self };
+        /// Sets the background fill.
+        fn bg[F: Into<Fill>](mut self, fill: F) -> Self => { self.style().background = Some(fill.into()); self };
+        /// No cursor (GPUI's signature takes, and ignores, a cursor style).
+        fn cursor_none(self, _cursor: CursorStyle) -> Self => self.cursor(CursorStyle::None);
+        /// One line of text, clipped, truncated with an ellipsis.
+        fn truncate(self) -> Self => self.overflow_hidden().whitespace_nowrap().text_ellipsis();
+        /// Shows at most `lines` lines of text, then truncates (and clips overflow).
+        fn line_clamp(mut self, lines: usize) -> Self => { self.text_style().get_or_insert_with(Default::default).line_clamp = Some(lines); self.overflow_hidden() };
+        /// Lines of content in their default position (unsets `align_content`).
+        fn content_normal(mut self) -> Self => { self.style().align_content = None; self };
+        /// The text style this element sets for its children (created on first write).
+        fn text_style(&mut self) -> &mut Option<TextStyleRefinement> => &mut self.style().text;
+        /// Removes the underline (cascades to children).
+        fn text_decoration_none(mut self) -> Self => { self.text_style().get_or_insert_with(Default::default).underline = None; self };
+        /// Sets the underline color.
+        fn text_decoration_color(mut self, color: impl Into<Hsla>) -> Self => { underline_of(&mut self).color = Some(color.into()); self };
     }
 
     /// Sets the whole font: family, features, weight, style and fallbacks (cascades to children).
     fn font(mut self, font: Font) -> Self {
         let Font { family, features, fallbacks, weight, style } = font;
         let ts = self.text_style().get_or_insert_with(Default::default);
-        ts.font_family = Some(family);
-        ts.font_features = Some(features);
-        ts.font_weight = Some(weight);
-        ts.font_style = Some(style);
-        ts.font_fallbacks = fallbacks;
+        (ts.font_family, ts.font_features, ts.font_weight, ts.font_style, ts.font_fallbacks) =
+            (Some(family), Some(features), Some(weight), Some(style), fallbacks);
         self
     }
 }
 
-fn underline_of<S: Styled>(styled: &mut S) -> &mut UnderlineStyle {
-    styled.text_style().get_or_insert_with(Default::default).underline.get_or_insert_with(Default::default)
-}
-
-fn shadow_layer(alpha: f32, y: f32, blur: f32, spread: f32) -> BoxShadow {
-    BoxShadow {
-        color: hsla(0., 0., 0., alpha),
-        offset: point(px(0.), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-    }
+crate::impl_fns! {
+    fn underline_of[S: Styled](styled: &mut S) -> &mut UnderlineStyle => styled.text_style().get_or_insert_with(Default::default).underline.get_or_insert_with(Default::default);
+    fn shadow_layer(alpha: f32, y: f32, blur: f32, spread: f32) -> BoxShadow => BoxShadow { color: hsla(0., 0., 0., alpha), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(spread) };
 }
 
 impl Styled for StyleRefinement {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self
-    }
+    crate::impl_fns! { fn style(&mut self) -> &mut StyleRefinement => self; }
 }

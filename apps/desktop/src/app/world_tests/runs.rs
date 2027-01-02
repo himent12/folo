@@ -253,9 +253,7 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     runs_prog.runs[0].epoch = 25;
     api.set_runs(Some(runs_prog.clone()));
     let m0 = api.metrics_polls();
-    h.act_settle(|t, cx| {
-        t.world_pump(20, cx);
-    });
+    h.act_settle(|t, cx| _ = t.world_pump(20, cx));
     assert!(h.read(|t| t.world_runs()[0].epoch == 25) && api.metrics_polls() > m0);
 
     let mut runs_done = runs_prog;
@@ -268,9 +266,7 @@ fn world_diagnostics_mid_run_checkpoints_sparse_eval_and_live_polling() {
     models_next.models.insert(0, nm);
     api.set_models(Some(models_next));
     let m1 = api.metrics_polls();
-    h.act_settle(|t, cx| {
-        t.world_pump(40, cx);
-    });
+    h.act_settle(|t, cx| _ = t.world_pump(40, cx));
     h.check(|t| {
         t.world_runs()[0].status == RunStatus::Completed
             && t.world.models.ready().unwrap().models.iter().any(|m| m.id == "wm_new_trained")
@@ -347,33 +343,25 @@ fn world_new_run_invalid_inputs_render_danger_border_and_unipc2_solver() {
         }
         seen.into_iter().map(|b| sp(b.size.width)).collect()
     };
-    assert!(danger_box_widths(&mut h).is_empty(), "valid form should have no danger borders");
+    assert!(danger_box_widths(&mut h).is_empty());
 
-    // 1. Invalid width, height, and cloud stop-after hours each paint a danger_solid border.
     h.set_input(|t| t.world_run_form().width_input.clone(), "70");
     h.frame();
     let w_bad = danger_box_widths(&mut h);
-    assert_eq!(w_bad.len(), 1);
-    assert!((w_bad[0] - 72.).abs() <= 1.5, "width box border width: {w_bad:?}");
-
+    assert!(w_bad.len() == 1 && (w_bad[0] - 72.).abs() <= 1.5, "{w_bad:?}");
     h.set_input(|t| t.world_run_form().height_input.clone(), "65");
     h.frame();
     assert_eq!(danger_box_widths(&mut h).len(), 2);
-
     h.set_input(|t| t.world_run_form().hours_input.clone(), "0");
     h.frame();
     let all_bad = danger_box_widths(&mut h);
-    assert_eq!(all_bad.len(), 3);
-    assert!(all_bad.iter().any(|&w| (w - 76.).abs() <= 1.5), "hours box border width: {all_bad:?}");
+    assert!(all_bad.len() == 3 && all_bad.iter().any(|&w| (w - 76.).abs() <= 1.5), "{all_bad:?}");
 
-    // Even when focused, an invalid numeric field retains its danger border.
     h.drive_frame(|t, w, cx| {
-        let fh = folo_ui::Focusable::focus_handle(t.world_run_form().width_input.read(cx), cx);
-        w.focus(&fh);
+        w.focus(&folo_ui::Focusable::focus_handle(t.world_run_form().width_input.read(cx), cx))
     });
     assert_eq!(danger_box_widths(&mut h).len(), 3);
 
-    // Invalid numeric inputs keep proportional SANS (never flip to MONO on validation errors).
     let mut hf = AppHarness::open_fonts(1280., 800.);
     hf.nav(Route::World);
     hf.world_tab(WorldTab::Runs);
@@ -382,39 +370,31 @@ fn world_new_run_invalid_inputs_render_danger_border_and_unipc2_solver() {
         h.set_input(|t| t.world_run_form().width_input.clone(), val);
         h.frame();
         let scene = h.scene();
-        let box_q = quads_in(scene, |q| q.border_color == danger)
+        let bq =
+            quads_in(scene, |q| q.border_color == danger && (sp(q.bounds.size.width) - 72.).abs() <= 1.5)[0]
+                .bounds;
+        let (lo, hi) = crate::app::test_helpers::span(
+            glyphs_in(scene, |g| {
+                g.bounds.origin.x >= bq.origin.x
+                    && g.bounds.right() <= bq.right()
+                    && g.bounds.origin.y >= bq.origin.y
+                    && g.bounds.bottom() <= bq.bottom()
+            })
             .into_iter()
-            .find(|q| (sp(q.bounds.size.width) - 72.).abs() <= 1.5)
-            .expect("invalid width_box danger quad")
-            .bounds;
-        let xs: Vec<f32> = glyphs_in(scene, |g| {
-            g.bounds.origin.x >= box_q.origin.x
-                && g.bounds.right() <= box_q.right()
-                && g.bounds.origin.y >= box_q.origin.y
-                && g.bounds.bottom() <= box_q.bottom()
-        })
-        .into_iter()
-        .flat_map(|g| [sp(g.bounds.origin.x), sp(g.bounds.right())])
-        .collect();
-        let lo = xs.iter().copied().fold(f32::INFINITY, f32::min);
-        let hi = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            .flat_map(|g| [sp(g.bounds.origin.x), sp(g.bounds.right())]),
+        );
         hi - lo
     };
-    let span_i = measure_invalid_width_span(&mut hf, "iii");
-    let span_w = measure_invalid_width_span(&mut hf, "www");
-    assert!(
-        span_w > span_i * 1.5,
-        "invalid width input should stay proportional SANS, not MONO (iii={span_i:.1}, www={span_w:.1})"
-    );
+    let (span_i, span_w) =
+        (measure_invalid_width_span(&mut hf, "iii"), measure_invalid_width_span(&mut hf, "www"));
+    assert!(span_w > span_i * 1.5, "iii={span_i:.1}, www={span_w:.1}");
 
-    // Restoring valid inputs clears every danger border.
     h.set_input(|t| t.world_run_form().width_input.clone(), "64");
     h.set_input(|t| t.world_run_form().height_input.clone(), "64");
     h.set_input(|t| t.world_run_form().hours_input.clone(), "12");
     h.frame();
     assert!(danger_box_widths(&mut h).is_empty());
 
-    // 2. New World Run solver picker exposes all WORLD_SOLVERS including UniPc2.
     assert!(WORLD_SOLVER_LABELS.iter().copied().eq(WORLD_SOLVERS.iter().map(|s| s.label())));
     h.focus("world-run-solver");
     h.press_settle("end");
@@ -433,25 +413,22 @@ fn world_run_diagnostics_failed_metrics_shows_retry_and_recovers() {
     h.frame();
 
     let run_id = h.read(|t| t.world.selected_run_id.clone().unwrap());
-    assert!(matches!(h.read(|t| t.world.run_metrics.get(&run_id).cloned()), Some(Load::Failed(_))));
+    h.check(|t| matches!(t.world.run_metrics.get(&run_id), Some(Load::Failed(_))));
     h.assert_mounted(&["world-rm-retry"]);
     assert_sprites_unclipped(sprites_in(h.scene(), |_| true), Some(1280.), "Diagnostics error retry");
 
-    // A second failure keeps the Retry button mounted.
     let polls_before = api.metrics_polls();
     api.fail_metrics();
     h.activate_settle("world-rm-retry");
     assert_eq!(api.metrics_polls(), polls_before + 1);
-    assert!(matches!(h.read(|t| t.world.run_metrics.get(&run_id).cloned()), Some(Load::Failed(_))));
+    h.check(|t| matches!(t.world.run_metrics.get(&run_id), Some(Load::Failed(_))));
     h.assert_mounted(&["world-rm-retry"]);
 
-    // Successful retry loads diagnostics and removes the Retry button.
     h.activate_settle("world-rm-retry");
     assert_eq!(api.metrics_polls(), polls_before + 2);
     h.check(|t| t.world_metrics_ready(&run_id));
     assert!(!h.is_mounted("world-rm-retry"));
 
-    // Guard: retrying a Ready run or a missing/unknown run is a clean no-op.
     let polls_ready = api.metrics_polls();
     h.act_settle(|t, cx| {
         t.retry_world_run_metrics(&run_id, cx);
@@ -489,23 +466,16 @@ fn completion_during_a_background_read_updates_cached_metrics_after_switching_ru
             && t.world.metrics_refresh_queued.is_empty()
             && t.world.metrics_polling.is_empty()
     });
-}
 
-#[test]
-fn failed_final_refresh_keeps_the_chart_and_offers_retry_after_polling_stops() {
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
-    let id = "wrun_c303";
     let mut runs = api.inner.world_runs().unwrap();
     runs.runs.iter_mut().find(|r| r.id == id).unwrap().status = RunStatus::Completed;
     api.set_runs(Some(runs));
     let mut old = api.inner.world_run_metrics(id).unwrap();
-    let final_len = old.epochs.len();
-    assert!(final_len > 1);
     old.epochs.truncate(1);
     let release = CallGate::hold(&api.metrics_gate, &mut h, |t, cx| t.refresh_world_run_metrics(id, cx));
     h.step_cx(1, |t, cx| t.poll_world_active_runs(cx));
     assert!(h.upd(|t| t.world.metrics_refresh_queued.contains(id)));
-    // The in-flight read returns old data. Only the queued final read fails.
     api.set_metrics(Some(old));
     api.fail_metrics();
     h.release_tx(release);
@@ -523,7 +493,7 @@ fn failed_final_refresh_keeps_the_chart_and_offers_retry_after_polling_stops() {
 }
 
 #[test]
-fn a_run_created_during_the_initial_list_read_survives_the_delayed_empty_reply() {
+fn world_runs_in_flight_races_create_delete_retry_and_reconnect() {
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     let (previous, polls) = (h.read(|t| t.world_runs().len()), api.runs_polls());
     api.set_runs(Some(WorldRunList { runs: vec![] }));
@@ -534,10 +504,8 @@ fn a_run_created_during_the_initial_list_read_survives_the_delayed_empty_reply()
     api.set_runs(None);
     h.step_held(1, |t, w, cx| t.world_open_new_run_form(w, cx));
     h.step_cx(1, |t, cx| t.world_submit_new_run_form(cx));
-    let id = h.upd(|t| t.world.selected_run_id.clone()).expect("new run is selected");
+    let id = h.upd(|t| t.world.selected_run_id.clone()).expect("new run selected");
     assert!(h.upd(|t| t.world_runs().iter().any(|r| r.id == id)));
-    // If the new run stops before the first full list arrives there may be no
-    // more automatic polls. A failed reconciliation must stay recoverable.
     h.step_cx(1, |t, cx| t.world_stop_run(id.clone(), cx));
     api.fail_runs();
     h.release_tx(release);
@@ -545,8 +513,7 @@ fn a_run_created_during_the_initial_list_read_survives_the_delayed_empty_reply()
     h.check(|t| t.world.runs_stale && !t.world.has_active_run() && t.world_runs()[0].id == id);
     h.assert_mounted(&["world-runs-retry"]);
     h.activate_settle("world-runs-retry");
-    assert_eq!(api.runs_polls(), polls + 3);
-    assert!(!h.is_mounted("world-runs-retry"));
+    assert!(api.runs_polls() == polls + 3 && !h.is_mounted("world-runs-retry"));
     h.check(|t| {
         !t.world.runs_stale
             && t.world_runs().len() == previous + 1
@@ -554,10 +521,7 @@ fn a_run_created_during_the_initial_list_read_survives_the_delayed_empty_reply()
             && t.world.selected_run_id.as_ref() == Some(&id)
             && t.world_metrics_ready(&id)
     });
-}
 
-#[test]
-fn a_poll_started_before_deletion_cannot_restore_a_removed_world_run() {
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     let deleted = "wrun_b202";
     h.act_settle(|t, cx| t.world_select_run(deleted.into(), cx));
@@ -579,16 +543,10 @@ fn a_poll_started_before_deletion_cannot_restore_a_removed_world_run() {
             && t.world.selected_run_id.as_deref() == Some(t.world_runs()[0].id.as_str())
             && !t.world.run_metrics.contains_key(deleted)
     });
-}
 
-#[test]
-fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete() {
     let (api, mut h) = open_world_spy(true, WorldTab::Runs);
     let (run_a, run_b) = ("wrun_c303".to_string(), "wrun_b202".to_string());
     assert_eq!(h.read(|t| t.world.selected_run_id.clone()), Some(run_a.clone()));
-
-    // 1. Gated retry transitions immediately to Load::Loading (unmounting world-rm-retry),
-    //    suppresses duplicate retry and live refresh, and switching runs does not leak metrics.
     h.mutate_frame(|t| t.fail_world_metrics(&run_a, "boom"));
     h.assert_mounted(&["world-rm-retry"]);
     let polls0 = api.metrics_polls();
@@ -600,28 +558,21 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
         !h.update(|t, w, _| t.focus.borrow().get("world-rm-retry").is_some_and(|fh| w.is_focus_mounted(fh)))
     );
     assert_eq!(api.metrics_polls(), polls0 + 1);
-
-    // Second retry while Loading no-ops; live poll while Loading queues a follow-up refresh
-    // without issuing an immediate duplicate request.
     h.step_cx(1, |t, cx| {
         t.retry_world_run_metrics("wrun_c303", cx);
         t.refresh_world_run_metrics("wrun_c303", cx);
     });
-    assert_eq!(api.metrics_polls(), polls0 + 1);
-    assert!(h.upd(|t| t.world.metrics_refresh_queued.contains(&run_a)));
+    assert!(api.metrics_polls() == polls0 + 1 && h.upd(|t| t.world.metrics_refresh_queued.contains(&run_a)));
 
-    // Switching to wrun_b202 while wrun_c303's retry is gated loads wrun_b202 independently without leak.
-    let mut b_metrics = api.inner.world_run_metrics(&run_b).unwrap();
+    let (mut b_metrics, a_metrics) =
+        (api.inner.world_run_metrics(&run_b).unwrap(), api.inner.world_run_metrics(&run_a).unwrap());
     b_metrics.epochs.truncate(1);
-    let a_metrics = api.inner.world_run_metrics(&run_a).unwrap();
     let mut a_stale = a_metrics.clone();
     a_stale.epochs.truncate(2);
     assert!(a_metrics.epochs.len() > a_stale.epochs.len() && a_stale.epochs.len() > b_metrics.epochs.len());
     api.set_metrics(Some(b_metrics));
     h.step_cx(1, |t, cx| t.world_select_run(run_b.clone(), cx));
     assert_eq!(h.upd(|t| t.world_metrics_len(&run_b)), Some(1));
-    // Releasing wrun_c303's retry lands a_stale, then immediately fires the queued follow-up refresh
-    // so final epochs are never dropped when a run finishes mid-load.
     let before_release = api.metrics_polls();
     api.set_metrics(Some(a_stale));
     h.release_tx(release_retry);
@@ -634,28 +585,22 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
         )),
         (Some(a_metrics.epochs.len()), Some(1), true)
     );
-    // 2. Older failing live poll finishing after user clicks Retry cannot clobber Load::Loading or Ready.
+
     h.act_settle(|t, cx| t.world_select_run(run_a.clone(), cx));
     h.mutate_frame(|t| t.fail_world_metrics(&run_a, "initial fail"));
     let release_stale_poll =
         CallGate::hold(&api.metrics_gate, &mut h, |t, cx| t.refresh_world_run_metrics("wrun_c303", cx));
-    // Now user clicks Retry: supersedes stale poll's ticket and moves to Load::Loading.
     let (entered_retry, release_fresh_retry) = CallGate::arm(&api.metrics_gate);
     h.step_cx(2, |t, cx| t.retry_world_run_metrics("wrun_c303", cx));
-    entered_retry
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("fresh retry reached gate within 5s");
+    entered_retry.recv_timeout(std::time::Duration::from_secs(5)).expect("fresh retry reached gate");
     assert!(matches!(h.upd(|t| t.world.run_metrics.get(&run_a).cloned()), Some(Load::Loading)));
-    // Fail and release the stale poll first: must be ignored so Load::Loading stays intact.
     api.fail_metrics();
     release_stale_poll.send(()).unwrap();
     h.step_read(1, |_| ());
     assert!(matches!(h.upd(|t| t.world.run_metrics.get(&run_a).cloned()), Some(Load::Loading)));
-    // Releasing the fresh retry succeeds cleanly.
     h.release_tx(release_fresh_retry);
     h.check(|t| t.world_metrics_ready(&run_a));
 
-    // 3. Deleting a run while a retry is in flight invalidates its ticket and never resurrects metrics.
     h.act_settle(|t, cx| t.world_select_run(run_b.clone(), cx));
     h.mutate_frame(|t| t.fail_world_metrics(&run_b, "err"));
     let release_deleted_retry =
@@ -668,8 +613,6 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
     h.release_tx(release_deleted_retry);
     h.check(|t| !t.world.run_metrics.contains_key(&run_b) && !t.world.metrics_ticket.contains_key(&run_b));
 
-    // 4. Reconnecting while a diagnostics retry is in flight and later returns `server_unreachable`
-    // re-fetches the selected run's metrics instead of leaving the panel stuck loading.
     h.act_settle(|t, cx| t.world_select_run(run_a.clone(), cx));
     h.mutate_frame(|t| t.fail_world_metrics(&run_a, "initial fail"));
     let release_unreach =
@@ -677,8 +620,5 @@ fn world_run_metrics_retry_coordinates_with_loading_selection_refresh_and_delete
     h.step_cx(1, |t, cx| t.reconnected(cx));
     api.fail_metrics_unreachable();
     h.release_tx(release_unreach);
-    assert!(
-        h.read(|t| t.world_metrics_ready(&run_a)),
-        "selected run metrics must re-load after reconnect drops a late server_unreachable retry"
-    );
+    h.check(|t| t.world_metrics_ready(&run_a));
 }

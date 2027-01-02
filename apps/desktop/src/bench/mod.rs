@@ -19,6 +19,7 @@ use crate::app::{FoloApp, Route};
 use crate::input::TextInput;
 use crate::store::Load;
 
+pub(crate) use compare::displayed_scaled;
 #[cfg(test)]
 pub use compare::reconcile_compare_entries;
 pub use compare::{

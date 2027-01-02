@@ -80,30 +80,22 @@ impl MockRl {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{}-rl", base.name));
-        let transfer = match base.kind {
-            RlBaseModelKind::Omni | RlBaseModelKind::OmniRl => RlTransferSummary {
-                source_task: base.kind.as_str().into(),
-                loaded_tensors: 58,
-                total_tensors: 62,
-                note: Some("Direct Omni weights loaded; actor-critic heads ready.".into()),
-            },
-            RlBaseModelKind::World => RlTransferSummary {
-                source_task: "world".into(),
-                loaded_tensors: 42,
-                total_tensors: 62,
-                note: Some(
-                    "Auto-transferred world dynamics encoder; initialized policy & value heads.".into(),
-                ),
-            },
-            RlBaseModelKind::Detect => RlTransferSummary {
-                source_task: "detect".into(),
-                loaded_tensors: 34,
-                total_tensors: 62,
-                note: Some(
-                    "Auto-transferred detector visual backbone; initialized dynamics & actor-critic heads."
-                        .into(),
-                ),
-            },
+        let (loaded_tensors, note) = match base.kind {
+            RlBaseModelKind::Omni | RlBaseModelKind::OmniRl => {
+                (58, "Direct Omni weights loaded; actor-critic heads ready.")
+            }
+            RlBaseModelKind::World => {
+                (42, "Auto-transferred world dynamics encoder; initialized policy & value heads.")
+            }
+            RlBaseModelKind::Detect => {
+                (34, "Auto-transferred detector visual backbone; initialized dynamics & actor-critic heads.")
+            }
+        };
+        let transfer = RlTransferSummary {
+            source_task: base.kind.as_str().into(),
+            loaded_tensors,
+            total_tensors: 62,
+            note: Some(note.into()),
         };
         let total_iterations = cfg.iterations.clamp(1, 200);
         let created = time::format(now);
@@ -150,17 +142,15 @@ impl MockRl {
         if !self.frozen {
             let store = Arc::clone(self);
             let sim_envs: Vec<(String, String)> = cfg.env_ids.iter().cloned().zip(env_names).collect();
-            let action_space = env_space;
             let policy_name = format!("{name}-policy");
             std::thread::spawn(move || {
-                Self::simulate_run(
-                    store,
+                store.simulate_run(
                     run_id,
                     stop_flag,
                     transfer,
                     total_iterations,
                     sim_envs,
-                    action_space,
+                    env_space,
                     policy_name,
                     base,
                     now,
@@ -172,7 +162,7 @@ impl MockRl {
 
     #[allow(clippy::too_many_arguments)]
     fn simulate_run(
-        store: Arc<Self>,
+        self: Arc<Self>,
         run_id: String,
         stop_flag: Arc<AtomicBool>,
         transfer: RlTransferSummary,
@@ -183,44 +173,35 @@ impl MockRl {
         base: RlBaseModel,
         now: i64,
     ) {
-        let emit = |ev: RlEvent| {
-            let mut g = store.inner.lock().unwrap();
+        let with_entry = |f: &dyn Fn(&mut MockRlRunEntry)| {
+            let mut g = self.inner.lock().unwrap();
             if let Ok(entry) = g.run_entry_mut(&run_id) {
-                entry.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
+                f(entry);
             }
         };
+        let emit = |ev: RlEvent| with_entry(&|e| e.subscribers.retain(|tx| tx.send(ev.clone()).is_ok()));
         let step_wait = Duration::from_millis(18);
-        let phases = [
+        for (phase, detail, xfer) in [
             (RlRunPhase::PreparingBase, Some("Transferring weights".into()), Some(transfer)),
             (RlRunPhase::AdaptingDynamics, Some("Adapting world dynamics".into()), None),
             (RlRunPhase::CollectingEpisodes, Some("Rolling out episodes".into()), None),
             (RlRunPhase::TrainingRl, Some("Dyna actor-critic updates".into()), None),
-        ];
-        for (phase, detail, xfer) in phases {
+        ] {
             if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
-            {
-                let mut g = store.inner.lock().unwrap();
-                if let Ok(entry) = g.run_entry_mut(&run_id) {
-                    entry.run.phase = phase;
-                    entry.run.phase_detail = detail.clone();
-                }
-            }
+            with_entry(&|e| (e.run.phase, e.run.phase_detail) = (phase, detail.clone()));
             emit(RlEvent::Phase(RlPhaseEvent { phase, detail, transfer: xfer }));
             std::thread::sleep(step_wait);
         }
-        let mut best = f32::NEG_INFINITY;
-        let mut last_ret = 0.0f32;
-        let mut latest_scores = Vec::new();
+        let (mut best, mut last_ret, mut latest_scores) = (f32::NEG_INFINITY, 0.0f32, Vec::new());
         for it in 1..=total_iterations {
             if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
             let f = it as f32 / total_iterations as f32;
             let mean_return = 2.5 + 12.0 * f + (it as f32 * 0.7).sin() * 0.35;
-            best = best.max(mean_return);
-            last_ret = mean_return;
+            (best, last_ret) = (best.max(mean_return), mean_return);
             let rec = RlRunIteration {
                 iteration: it,
                 total_iterations,
@@ -241,17 +222,12 @@ impl MockRl {
                 })
                 .collect();
             latest_scores = scores.clone();
-            {
-                let mut g = store.inner.lock().unwrap();
-                if let Ok(entry) = g.run_entry_mut(&run_id) {
-                    entry.run.iteration = it;
-                    entry.run.mean_return = Some(mean_return);
-                    entry.run.best_return = Some(best);
-                    entry.run.env_scores = scores.clone();
-                    entry.metrics.iterations.push(rec);
-                    entry.metrics.env_scores = scores.clone();
-                }
-            }
+            with_entry(&|e| {
+                (e.run.iteration, e.run.mean_return, e.run.best_return, e.run.env_scores) =
+                    (it, Some(mean_return), Some(best), scores.clone());
+                e.metrics.iterations.push(rec);
+                e.metrics.env_scores = scores.clone();
+            });
             emit(RlEvent::Iteration(rec));
             if it == total_iterations || it % 4 == 0 {
                 emit(RlEvent::EnvEval(RlEnvEvalEvent { iteration: it, scores }));
@@ -261,7 +237,7 @@ impl MockRl {
         if stop_flag.load(Ordering::Relaxed) {
             return;
         }
-        let mut g = store.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         g.seq += 1;
         let pid = format!("rlpol_{:04x}", (hash(&run_id) ^ g.seq) & 0xFFFF);
         let finished = time::format(now + total_iterations as i64);
@@ -300,12 +276,10 @@ impl MockRl {
             },
         );
         if let Ok(entry) = g.run_entry_mut(&run_id) {
-            entry.run.status = RlRunStatus::Done;
-            entry.run.phase = RlRunPhase::Done;
-            entry.run.phase_detail = Some(format!("Saved policy {pid}"));
-            entry.run.policy_id = Some(pid.clone());
-            entry.run.finished = Some(finished);
-            entry.run.env_scores = latest_scores;
+            (entry.run.status, entry.run.phase, entry.run.phase_detail) =
+                (RlRunStatus::Done, RlRunPhase::Done, Some(format!("Saved policy {pid}")));
+            (entry.run.policy_id, entry.run.finished, entry.run.env_scores) =
+                (Some(pid.clone()), Some(finished), latest_scores);
             let done = RlEvent::Done(RlRunDone {
                 mean_return: Some(last_ret),
                 best_return: Some(best),
@@ -324,10 +298,12 @@ impl MockRl {
             err("run_not_active", format!("RL run '{id}' is not active"))
         );
         entry.stop_flag.store(true, Ordering::Relaxed);
-        entry.run.status = RlRunStatus::Stopped;
-        entry.run.phase = RlRunPhase::Stopped;
-        entry.run.phase_detail = Some("Stopped on request".into());
-        entry.run.finished = Some(time::format(now));
+        (entry.run.status, entry.run.phase, entry.run.phase_detail, entry.run.finished) = (
+            RlRunStatus::Stopped,
+            RlRunPhase::Stopped,
+            Some("Stopped on request".into()),
+            Some(time::format(now)),
+        );
         entry.subscribers.retain(|tx| tx.send(RlEvent::Stopped).is_ok());
         entry.subscribers.clear();
         Ok(entry.run.clone())

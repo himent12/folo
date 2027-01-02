@@ -442,28 +442,27 @@ impl FoloApp {
                 .any(|(k, fh)| prefixes.iter().any(|p| k.starts_with(p)) && fh.is_focused(window))
         };
         let any_input = |inputs: &[&Entity<TextInput>]| inputs.iter().any(|i| input_focused(i, window, cx));
+        let dlg = |prefix: &str| has_prefix(&[prefix, "dialog-close"]);
         if self.confirm_close.is_some() {
-            has_prefix(&["close-", "dialog-close"])
+            dlg("close-")
         } else if let Some(p) = &self.palette {
             input_focused(&p.input, window, cx)
         } else if self.confirm_delete.is_some() {
-            has_prefix(&["del-", "dialog-close"])
+            dlg("del-")
         } else if self.confirm_stop.is_some() {
-            has_prefix(&["stop-", "dialog-close"])
+            dlg("stop-")
         } else if self.cloud.disconnect.is_some() {
-            has_prefix(&["cd-", "dialog-close"])
+            dlg("cd-")
         } else if self.cloud.terminate.is_some() {
-            has_prefix(&["ct-", "dialog-close"])
+            dlg("ct-")
         } else if let Some(f) = &self.cloud.connect {
-            has_prefix(&["cc-", "dialog-close"])
-                || f.fields.iter().chain([&f.name]).any(|i| input_focused(i, window, cx))
+            dlg("cc-") || f.fields.iter().chain([&f.name]).any(|i| input_focused(i, window, cx))
         } else if let Some(f) = &self.new_run {
-            has_prefix(&["nr-", "dialog-close"])
-                || any_input(&[&f.name, &f.epochs_input, &f.lr_input, &f.close_input, &f.hours_input])
+            dlg("nr-") || any_input(&[&f.name, &f.epochs_input, &f.lr_input, &f.close_input, &f.hours_input])
         } else if let Some(f) = &self.register {
-            has_prefix(&["reg-", "dialog-close"]) || any_input(&[&f.path, &f.name])
+            dlg("reg-") || any_input(&[&f.path, &f.name])
         } else if let Some(f) = &self.synth {
-            has_prefix(&["syn-", "dialog-close"]) || any_input(&[&f.name, &f.images])
+            dlg("syn-") || any_input(&[&f.name, &f.images])
         } else if self.inspector.is_some() {
             has_prefix(&["insp-"]) || self.inspector_focus.is_focused(window)
         } else {

@@ -168,11 +168,6 @@ pub struct HttpBackend {
 }
 
 impl HttpBackend {
-    /// `base` like `http://127.0.0.1:7878` (no trailing `/api`).
-    pub fn new(base: &str) -> Self {
-        Self::with_stream_limits(base, STREAM_HANDSHAKE, STREAM_SILENCE)
-    }
-
     fn with_stream_limits(base: &str, handshake: Duration, silence: Duration) -> Self {
         let typed = base.trim();
         let not_an_address = (!address_ok(typed)).then(|| typed.to_string());
@@ -191,11 +186,19 @@ impl HttpBackend {
     }
 
     crate::impl_fns! {
+        /// `base` like `http://127.0.0.1:7878` (no trailing `/api`).
+        pub fn new(base: &str) -> Self => Self::with_stream_limits(base, STREAM_HANDSHAKE, STREAM_SILENCE);
         pub fn base(&self) -> &str => &self.base;
         fn url(&self, path: &str) -> String => if self.not_an_address.is_some() { format!("{NOT_SENT}:///api{path}") } else { format!("{}/api{path}", self.base) };
         fn host(&self) -> String => self.base.trim_start_matches("http://").trim_start_matches("https://").to_string();
+        /// Scheme + host + port only (never logs path, query, or userinfo, which may contain tokens).
+        fn origin(&self) -> String => { let uri = self.base.parse::<ureq::http::Uri>().ok(); let (scheme, host) = uri.as_ref().map_or(("", ""), |u| (u.scheme_str().unwrap_or(""), u.host().unwrap_or(""))); let port = uri.as_ref().and_then(|u| u.port_u16()).map(|p| format!(":{p}")).unwrap_or_default(); format!("{scheme}://{host}{port}") };
         fn not_folo_log(&self, status: u16) -> String => format!("folo-desktop: {} answered HTTP {status}, not as a FOLO server", self.origin());
         fn check_status(&self, resp: ureq::http::Response<ureq::Body>) -> ApiResult<ureq::http::Response<ureq::Body>> => if resp.status().as_u16() >= 400 { Err(self.error_response(resp)) } else { Ok(resp) };
+        fn error_response(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiError => { let s = resp.status().as_u16(); match json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).ok() { Some(b) => server_error(b, s), None => status_error(s) } };
+        fn body_failed(&self, e: ureq::Error, what: &str) -> ApiError => match e { ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => self.unreachable(&e), e => ApiError::new("bad_response", format!("{what}{e}")) };
+        fn get_image_bytes(&self, path: &str) -> ApiResult<Vec<u8>> => { let mut resp = self.check_status(self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?)?; resp.body_mut().with_config().limit(IMAGE_LIMIT).read_to_vec().map_err(|e| self.body_failed(e, "")) };
+        fn get_image(&self, path: &str, thumb: Option<u32>) -> ApiResult<ImageData> => { let with_thumb = thumb.map(|t| format!("{path}{}thumb={t}", if path.contains('?') { '&' } else { '?' })); self.get_image_bytes(with_thumb.as_deref().unwrap_or(path)).map(ImageData::Encoded) };
         fn finish<T: DeserializeOwned>(&self, res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> ApiResult<T> => self.decode(res.map_err(|e| self.unreachable(&e))?);
         fn get<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> => self.finish(self.agent.get(&self.url(path)).call());
         fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> => self.finish(self.agent.post(&self.url(path)).send_json(body));
@@ -204,15 +207,6 @@ impl HttpBackend {
         fn put<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> ApiResult<T> => self.finish(self.agent.put(&self.url(path)).send_json(body));
         fn delete<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> => self.finish(self.agent.delete(&self.url(path)).call());
         fn arch_gen(&self) -> u64 => self.arch_cache.lock().unwrap().generation;
-    }
-
-    /// Scheme + host + port only (never logs path, query, or userinfo, which may contain tokens).
-    fn origin(&self) -> String {
-        let uri = self.base.parse::<ureq::http::Uri>().ok();
-        let (scheme, host) =
-            uri.as_ref().map_or(("", ""), |u| (u.scheme_str().unwrap_or(""), u.host().unwrap_or("")));
-        let port = uri.as_ref().and_then(|u| u.port_u16()).map(|p| format!(":{p}")).unwrap_or_default();
-        format!("{scheme}://{host}{port}")
     }
 
     fn unreachable(&self, _e: &ureq::Error) -> ApiError {
@@ -240,23 +234,6 @@ impl HttpBackend {
             .with_hint(hint)
     }
 
-    fn error_response(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiError {
-        let status = resp.status().as_u16();
-        match json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).ok() {
-            Some(b) => server_error(b, status),
-            None => status_error(status),
-        }
-    }
-
-    fn body_failed(&self, e: ureq::Error, what: &str) -> ApiError {
-        match e {
-            ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => {
-                self.unreachable(&e)
-            }
-            e => ApiError::new("bad_response", format!("{what}{e}")),
-        }
-    }
-
     fn decode<T: DeserializeOwned>(&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiResult<T> {
         let status = resp.status().as_u16();
         if status >= 400 {
@@ -267,20 +244,6 @@ impl HttpBackend {
         }
         json(resp.body_mut(), 256 << 20)
             .map_err(|e| self.body_failed(e, "Unexpected response from folo serve: "))
-    }
-
-    fn get_image_bytes(&self, path: &str) -> ApiResult<Vec<u8>> {
-        let mut resp =
-            self.check_status(self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?)?;
-        resp.body_mut().with_config().limit(IMAGE_LIMIT).read_to_vec().map_err(|e| self.body_failed(e, ""))
-    }
-
-    fn get_image(&self, path: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        let with_thumb = thumb.map(|t| {
-            let separator = if path.contains('?') { '&' } else { '?' };
-            format!("{path}{separator}thumb={t}")
-        });
-        self.get_image_bytes(with_thumb.as_deref().unwrap_or(path)).map(ImageData::Encoded)
     }
 
     fn get_with_header<T: DeserializeOwned>(
@@ -527,6 +490,10 @@ impl Backend for HttpBackend {
         fn create_label_job(&self, req: &CreateLabelJob) -> ApiResult<LabelJob> => if req.path.is_some() { self.post_slow("/label/jobs", req) } else { self.post("/label/jobs", req) };
         fn bench_images(&self, id: &str, offset: u32, limit: u32, condition: Option<(&str, u8)>) -> ApiResult<BenchImagePage> => self.get(&format!("/bench/benchmarks/{}/images?offset={offset}&limit={limit}{}", seg(id), cond_query('&', condition)));
         fn bench_image(&self, id: &str, image_id: &str, condition: Option<(&str, u8)>, thumb: Option<u32>) -> ApiResult<ImageData> => self.get_image(&format!("/bench/benchmarks/{}/images/{}{}", seg(id), seg(image_id), cond_query('?', condition)), thumb);
+        fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> => self.post(&format!("/models/{}/export", seg(id)), &folo_api::ExportRequest { format: if format == "onnx" { folo_api::ExportFormat::Onnx } else { folo_api::ExportFormat::FoloF16 } });
+        fn clear_arch_cache(&self) => { let mut c = self.arch_cache.lock().unwrap(); c.generation = c.generation.wrapping_add(1); c.runs.clear(); c.models.clear(); };
+        fn forget_model_arch(&self, id: &str, run_id: Option<&str>) => { let mut c = self.arch_cache.lock().unwrap(); c.generation = c.generation.wrapping_add(1); c.models.remove(id); if let Some(rid) = run_id { c.runs.remove(rid); } };
+        fn estimate_run_with_arch(&self, config: &TrainConfig, arch_override: Option<&str>) -> ApiResult<RunEstimate> => match arch_override { None => self.estimate_run(config), Some(arch) => self.post("/runs/estimate", &Self::run_body(config, Some(arch), None)?) };
     }
 
     fn health(&self) -> ApiResult<Health> {
@@ -599,12 +566,6 @@ impl Backend for HttpBackend {
         Ok(self.post_slow::<_, Resp>("/val", &body)?.thresholds)
     }
 
-    fn export_model(&self, id: &str, format: &str) -> ApiResult<ExportResult> {
-        let format =
-            if format == "onnx" { folo_api::ExportFormat::Onnx } else { folo_api::ExportFormat::FoloF16 };
-        self.post(&format!("/models/{}/export", seg(id)), &folo_api::ExportRequest { format })
-    }
-
     fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> {
         if opts.format != "onnx" {
             return self.export_model(id, opts.format);
@@ -665,22 +626,6 @@ impl Backend for HttpBackend {
         Ok(None)
     }
 
-    fn clear_arch_cache(&self) {
-        let mut cache = self.arch_cache.lock().unwrap();
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.runs.clear();
-        cache.models.clear();
-    }
-
-    fn forget_model_arch(&self, id: &str, run_id: Option<&str>) {
-        let mut cache = self.arch_cache.lock().unwrap();
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.models.remove(id);
-        if let Some(rid) = run_id {
-            cache.runs.remove(rid);
-        }
-    }
-
     fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> {
         #[derive(serde::Deserialize)]
         struct Detail {
@@ -704,17 +649,6 @@ impl Backend for HttpBackend {
             self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into());
         }
         Ok(run)
-    }
-
-    fn estimate_run_with_arch(
-        &self,
-        config: &TrainConfig,
-        arch_override: Option<&str>,
-    ) -> ApiResult<RunEstimate> {
-        match arch_override {
-            None => self.estimate_run(config),
-            Some(arch) => self.post("/runs/estimate", &Self::run_body(config, Some(arch), None)?),
-        }
     }
 
     fn run_cli(&self, id: &str) -> ApiResult<CliCommand> {

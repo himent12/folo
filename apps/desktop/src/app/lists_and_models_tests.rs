@@ -820,13 +820,12 @@ fn folo2_new_run_colab_swarm_list_filters_int8_cli_arch_caches_and_models_compar
 }
 
 #[test]
-fn replacement_checkpoint_refreshes_evaluation_and_drops_calibrated_cutoffs() {
+fn replacement_checkpoint_refreshes_eval_calibration_and_arch_probes() {
     let id = "m_31aa";
     let mut h = AppHarness::open_live(mock(), 960., 620., crate::theme::Mode::Dark);
     h.nav(Route::Model(id.into()));
     h.activate_settle("pr-calibrate-thresholds");
     h.assert_mounted(&["pr-copy-thresholds"]);
-    // A change to another checkpoint must preserve this calibration.
     h.mutate(|t| t.model_item_mut("m_31ab").bytes += 1);
     h.refresh_lists();
     h.settle();
@@ -835,33 +834,22 @@ fn replacement_checkpoint_refreshes_evaluation_and_drops_calibrated_cutoffs() {
     h.capture_live("model-calibrated");
 
     let mut metrics = h.read(|t| t.store.model(id).unwrap().metrics.unwrap());
-    metrics.map50 = 0.81;
-    metrics.map50_95 = 0.53;
-    metrics.best_f1_conf = Some(0.61);
-    let replacement = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
-    let expected = replacement.model_eval(id).unwrap();
-    h.mutate(|t| t.store.api = replacement);
-    h.refresh_lists();
-    h.settle();
+    (metrics.map50, metrics.map50_95, metrics.best_f1_conf) = (0.81, 0.53, Some(0.61));
+    let expected = MockBackend::new(4200, true).with_model_metrics(id, metrics).model_eval(id).unwrap();
+    h.refresh_with_mock(|b| b.with_model_metrics(id, metrics));
     h.capture_live("model-replaced");
     h.read(|t| {
-        assert_eq!(t.store.model(id).unwrap().metrics, Some(metrics));
         let ev = t.store.evals[id].ready().unwrap();
-        assert_eq!(ev.best_f1_conf, expected.best_f1_conf);
-        assert_eq!(ev.per_class, expected.per_class);
-        assert!(!t.store.calibrations.contains_key(id));
+        assert!(
+            t.store.model(id).unwrap().metrics == Some(metrics) && !t.store.calibrations.contains_key(id)
+        );
+        assert!(ev.best_f1_conf == expected.best_f1_conf && ev.per_class == expected.per_class);
     });
     h.assert_unmounted(&["pr-copy-thresholds"]);
     h.activate_settle("pr-open-playground");
     h.check(|t| t.play_conf == 0.61 && t.play_thresholds.per_class.is_empty());
-}
 
-#[test]
-fn replacement_checkpoint_rejects_old_evaluation_and_calibration_in_flight() {
     let (api, mut h) = AppHarness::open_mock();
-    let id = "m_31aa";
-    let mut metrics = h.read(|t| t.store.model(id).unwrap().metrics.unwrap());
-    metrics.best_f1_conf = Some(0.61);
     let replacement = Arc::new(MockBackend::new(4200, true).with_model_metrics(id, metrics));
     let eval = h.hold_step(&api, "model_eval", |t, _, cx| t.ensure_eval(id, cx));
     let cal = api.hold("val_thresholds");
@@ -874,10 +862,7 @@ fn replacement_checkpoint_rejects_old_evaluation_and_calibration_in_flight() {
         t.store.api = replacement.clone();
         t.refresh_lists(cx);
     });
-    h.step_read(2, |t| {
-        assert!(!t.store.evals.contains_key(id));
-        assert!(!t.store.calibrations.contains_key(id));
-    });
+    h.step_read(2, |t| assert!(!t.store.evals.contains_key(id) && !t.store.calibrations.contains_key(id)));
     h.step_cx(2, |t, cx| t.ensure_eval(id, cx));
     let fresh = replacement.hold("val_thresholds");
     h.step_cx(3, calibrate);
@@ -885,21 +870,17 @@ fn replacement_checkpoint_rejects_old_evaluation_and_calibration_in_flight() {
     drop((eval, cal));
     h.app.run_until_held(1);
     h.step_read(1, |t| {
-        assert_eq!(t.store.evals[id].ready().unwrap().best_f1_conf, Some(0.61));
-        assert!(t.store.calibrations[id].is_loading());
+        assert!(
+            t.store.evals[id].ready().unwrap().best_f1_conf == Some(0.61)
+                && t.store.calibrations[id].is_loading()
+        );
     });
     h.release(fresh);
     h.check(|t| t.store.calibrations[id].ready().unwrap().global.best_conf == 0.61);
-}
 
-#[test]
-fn replacement_checkpoint_invalidates_arch_cache_and_rejects_stale_probes() {
-    let id = "m_31aa";
     let old_api = Arc::new(MockBackend::new(4200, true).with_model_arch(id, Some("folo2-s")));
     let mut h = AppHarness::open_with(old_api.clone());
-    h.read(|t| {
-        assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v2(Arch::S));
-    });
+    h.check(|t| t.store.model_arch(t.store.model(id).unwrap()) == ModelArch::v2(Arch::S));
     let old_probe = h.hold_step(&old_api, "model_arch m_31aa", |t, _, cx| {
         t.server_mode = ServerMode::Local;
         t.store.model_archs.remove(id);
@@ -914,40 +895,37 @@ fn replacement_checkpoint_invalidates_arch_cache_and_rejects_stale_probes() {
         t.refresh_lists(cx);
     });
     fresh_probe.wait_held();
+    let check_probing = |t: &mut FoloApp| {
+        assert!(
+            !t.store.model_archs.contains_key(id)
+                && !t.store.probed_model_archs.contains(id)
+                && t.store.probing_model_archs.contains(id)
+        );
+    };
     h.step_read(2, |t| {
-        assert!(!t.store.model_archs.contains_key(id) && !t.store.probed_model_archs.contains(id));
-        assert!(t.store.probing_model_archs.contains(id));
+        check_probing(t);
         assert_eq!(t.store.model_arch(t.store.model("m_7c12").unwrap()), ModelArch::v2(Arch::N));
     });
     drop(old_probe);
     h.app.run_until_held(1);
-    h.step_read(1, |t| {
-        assert!(!t.store.model_archs.contains_key(id) && !t.store.probed_model_archs.contains(id));
-        assert!(t.store.probing_model_archs.contains(id));
-    });
+    h.step_read(1, check_probing);
     h.release(fresh_probe);
-    h.read(|t| {
-        assert!(!t.store.probing_model_archs.contains(id) && t.store.probed_model_archs.contains(id));
-        assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v1(Arch::N));
+    h.check(|t| {
+        !t.store.probing_model_archs.contains(id)
+            && t.store.probed_model_archs.contains(id)
+            && t.store.model_arch(t.store.model(id).unwrap()) == ModelArch::v1(Arch::N)
     });
-    // A late run_cli answer must not override a directly probed model arch.
     h.mutate(|t| t.store.note_run_arch("run_52e8", ModelArch::v2(Arch::L)));
-    h.read(|t| assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v1(Arch::N)));
+    h.check(|t| t.store.model_arch(t.store.model(id).unwrap()) == ModelArch::v1(Arch::N));
 
-    // Replacing a probed v1 checkpoint with a v2 checkpoint updates its arch, and replacing a
-    // run-backed v2 checkpoint (`m_7c12`) with v1 clears both model and run arch caches.
-    let v2_api = Arc::new(
-        MockBackend::new(4200, true)
-            .with_model_mut(id, |m| m.bytes += 2)
+    h.refresh_with_mock(|b| {
+        b.with_model_mut(id, |m| m.bytes += 2)
             .with_model_arch(id, Some("folo2-m"))
             .with_model_mut("m_7c12", |m| m.bytes += 1)
-            .with_model_arch("m_7c12", None),
-    );
-    h.mutate(|t| t.store.api = v2_api);
-    h.refresh_lists();
-    h.settle();
-    h.read(|t| {
-        assert_eq!(t.store.model_arch(t.store.model(id).unwrap()), ModelArch::v2(Arch::M));
-        assert_eq!(t.store.model_arch(t.store.model("m_7c12").unwrap()), ModelArch::v1(Arch::N));
+            .with_model_arch("m_7c12", None)
+    });
+    h.check(|t| {
+        t.store.model_arch(t.store.model(id).unwrap()) == ModelArch::v2(Arch::M)
+            && t.store.model_arch(t.store.model("m_7c12").unwrap()) == ModelArch::v1(Arch::N)
     });
 }
