@@ -5,14 +5,14 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use folo_core::{DType, Device, Tensor};
+use folo_core::{Device, Tensor};
 use folo_data::world::{ActionSpace, EpisodeTransitions, InMemoryWorldDataset, WorldDataset};
 use folo_data::{DataError, Image, Split};
 use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{
     SpatialCodec, WorldVae, WorldVaeEpochEvent, WorldVaeMeta, WorldVaeTrainConfig, WorldVaeTrainer,
-    image_to_neg_one_tensor, inspect_world_vae_meta, load_world_vae,
+    inspect_world_vae_meta, load_world_vae,
 };
 
 use crate::common::*;
@@ -82,20 +82,8 @@ impl WorldDataset for TestWorldDataset {
 }
 
 fn dataset_frames_tensor(ds: &InMemoryWorldDataset) -> Tensor {
-    let parts: Vec<Tensor> = ds
-        .episodes
-        .iter()
-        .flat_map(|e| &e.frames)
-        .map(|img| {
-            image_to_neg_one_tensor(img, Device::Cpu, DType::F32)
-                .unwrap()
-                .add_scalar(1.0)
-                .unwrap()
-                .mul_scalar(0.5)
-                .unwrap()
-        })
-        .collect();
-    Tensor::cat(&parts, 0).unwrap()
+    let all: Vec<Image> = ds.episodes.iter().flat_map(|e| e.frames.iter().cloned()).collect();
+    images_to_rgb01_tensor(&all, false, Device::Cpu)
 }
 
 fn load_pair(dir: &std::path::Path) -> ((WorldVae, WorldVaeMeta), (WorldVae, WorldVaeMeta)) {

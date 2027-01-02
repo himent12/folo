@@ -9,8 +9,10 @@ use folo_nn::Module;
 use folo_world::vae::VaeUpsample;
 use folo_world::{PIXEL_IDENTITY_CODEC, Result, SpatialCodec, WorldVae, WorldVaeConfig};
 
-use super::common::{assert_close, f32s, gpu, private_gpu_ctx, tiny_vae_cfg};
-use super::rand_rgb;
+use super::common::{
+    assert_close, assert_finite_diff_1d_vs_fd, assert_finite_diff_param, f32s, gpu, gpu_dtypes, prep_gpu,
+    private_gpu_ctx, rand_rgb, tiny_vae_cfg,
+};
 
 /// Minimal custom [`SpatialCodec`] relying on the defaulted `encode_neg_one` / `decode_neg_one`.
 struct ScaleOnlyCodec;
@@ -141,93 +143,46 @@ fn world_vae_commuted_nearest_and_pixel_shuffle_grad_check() {
             let z = Tensor::randn([1, 2, z_side, z_side], 0.0, 0.35, &mut rng).requires_grad_();
             let weights = Tensor::randn([1, 3, img_side, img_side], 0.0, 1.0, &mut rng);
 
-            let loss = vae.decode_neg_one_unscaled(&z).unwrap().mul(&weights).unwrap().sum_all().unwrap();
-            let grads = loss.backward().unwrap();
-
-            // Check input latent gradient via central finite differences.
-            let dz = f32s(grads.get(&z).expect("latent grad"));
-            let z_orig = f32s(&z);
+            let score = |zin: &Tensor| {
+                vae.decode_neg_one_unscaled(zin).unwrap().mul(&weights).unwrap().sum_all().unwrap()
+            };
+            let grads = score(&z).backward().unwrap();
             let eps = 2e-3f32;
-            for i in 0..z_orig.len() {
-                let mut zp = z_orig.clone();
-                let mut zm = z_orig.clone();
-                zp[i] += eps;
-                zm[i] -= eps;
-                let lp = {
+            let z_orig = f32s(&z);
+            assert_finite_diff_1d_vs_fd(
+                &z_orig,
+                &f32s(grads.get(&z).expect("latent grad")),
+                eps,
+                2e-3,
+                2e-3,
+                0,
+                &format!("{upsample:?} d={downsample} z"),
+                |v| {
                     let _ng = no_grad();
-                    let t = Tensor::from_vec(zp, [1, 2, z_side, z_side]).unwrap();
-                    vae.decode_neg_one_unscaled(&t)
-                        .unwrap()
-                        .mul(&weights)
-                        .unwrap()
-                        .sum_all()
-                        .unwrap()
-                        .item::<f32>()
-                        .unwrap()
-                };
-                let lm = {
-                    let _ng = no_grad();
-                    let t = Tensor::from_vec(zm, [1, 2, z_side, z_side]).unwrap();
-                    vae.decode_neg_one_unscaled(&t)
-                        .unwrap()
-                        .mul(&weights)
-                        .unwrap()
-                        .sum_all()
-                        .unwrap()
-                        .item::<f32>()
-                        .unwrap()
-                };
-                let fd = (lp - lm) / (2.0 * eps);
-                assert!(
-                    (dz[i] - fd).abs() <= 2e-3 * (1.0 + fd.abs()),
-                    "{upsample:?} d={downsample} z[{i}]: analytic {} vs fd {fd}",
-                    dz[i]
-                );
-            }
-
+                    score(&Tensor::from_vec(v, [1, 2, z_side, z_side]).unwrap()).item::<f32>().unwrap()
+                },
+            );
             // Check representative decoder parameter gradients (norm1, skip, conv1, conv2, dec_out).
-            let target_names = [
+            for target in [
                 "dec.up.0.res.norm1.weight",
                 "dec.up.0.res.conv1.weight",
                 "dec.up.0.res.conv2.weight",
                 "dec.up.1.res.skip.weight",
                 "dec.out.weight",
-            ];
-            for target in target_names {
-                let Some(entry) = named.iter().find(|n| n.name == target) else {
-                    continue;
-                };
+            ] {
+                let Some(entry) = named.iter().find(|n| n.name == target) else { continue };
                 let g_vec =
                     f32s(grads.get(&entry.tensor).unwrap_or_else(|| panic!("missing grad for {target}")));
-                let orig = f32s(&entry.tensor);
-                for &idx in &[0usize, orig.len() / 2, orig.len() - 1] {
-                    let eval_at = |delta: f32| {
-                        let mut v = orig.clone();
-                        v[idx] += delta;
-                        let _ng = no_grad();
-                        entry.tensor.copy_from(&Tensor::from_vec(v, entry.tensor.dims()).unwrap()).unwrap();
-                        let out = vae
-                            .decode_neg_one_unscaled(&z.detach())
-                            .unwrap()
-                            .mul(&weights)
-                            .unwrap()
-                            .sum_all()
-                            .unwrap()
-                            .item::<f32>()
-                            .unwrap();
-                        entry
-                            .tensor
-                            .copy_from(&Tensor::from_vec(orig.clone(), entry.tensor.dims()).unwrap())
-                            .unwrap();
-                        out
-                    };
-                    let fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps);
-                    assert!(
-                        (g_vec[idx] - fd).abs() <= 2e-3 * (1.0 + fd.abs()),
-                        "{upsample:?} d={downsample} {target}[{idx}]: analytic {} vs fd {fd}",
-                        g_vec[idx]
-                    );
-                }
+                let n = g_vec.len();
+                assert_finite_diff_param(
+                    &entry.tensor,
+                    &g_vec,
+                    &[0, n / 2, n - 1],
+                    eps,
+                    2e-3,
+                    &format!("{upsample:?} d={downsample} {target}"),
+                    || score(&z.detach()).item::<f32>().unwrap(),
+                );
             }
         }
     }
@@ -237,42 +192,27 @@ fn world_vae_commuted_nearest_and_pixel_shuffle_grad_check() {
 fn gpu_world_vae_halo_up2x_out3_parity_dispatch_trace_and_plans() {
     let Some(dev) = gpu() else { return };
     let ctx = folo_gpu::context_for(dev).expect("gpu context");
-    let f16_ok = ctx.caps().shader_f16;
-    let dtypes: &[DType] = if f16_ok { &[DType::F32, DType::F16] } else { &[DType::F32] };
     let mut rng = Rng::seed(4104);
 
     // 1. CPU vs GPU parity for Nearest and PixelShuffle across F32 & F16 with non-unit latent_scale.
     for upsample in [VaeUpsample::Nearest, VaeUpsample::PixelShuffle] {
         let vcfg = tiny_vae_cfg(8, 8).with_upsample(upsample).with_latent_scale(0.7);
         let cpu_vae = WorldVae::new(vcfg.clone(), &mut Rng::seed(55)).unwrap();
-        let rgb01_cpu = rand_rgb([2, 3, 64, 64], 0.2, &mut rng);
-        let rgb_neg1_cpu = rgb01_cpu.mul_scalar(2.0).unwrap().sub_scalar(1.0).unwrap();
-        let z_cpu = {
+        let rgb_neg1_cpu =
+            rand_rgb([2, 3, 64, 64], 0.2, &mut rng).mul_scalar(2.0).unwrap().sub_scalar(1.0).unwrap();
+        let (z_cpu, dec_neg1_cpu) = {
             let _ng = no_grad();
-            cpu_vae.encode_neg_one(&rgb_neg1_cpu).unwrap()
-        };
-        let dec_neg1_cpu = {
-            let _ng = no_grad();
-            cpu_vae.decode_neg_one(&z_cpu).unwrap()
+            let z = cpu_vae.encode_neg_one(&rgb_neg1_cpu).unwrap();
+            let d = cpu_vae.decode_neg_one(&z).unwrap();
+            (z, d)
         };
 
-        for &dt in dtypes {
-            let mut gpu_vae = cpu_vae.clone_weights().unwrap();
-            if dt != DType::F32 {
-                gpu_vae.to_dtype(dt).unwrap();
-            }
-            gpu_vae.to_device(dev).unwrap();
-            gpu_vae.eval();
-
+        for &dt in gpu_dtypes(dev) {
+            let gpu_vae = prep_gpu(cpu_vae.clone_weights().unwrap(), dev, dt, true);
             let rgb_neg1_g = rgb_neg1_cpu.to_dtype(dt).unwrap().to_device(dev).unwrap();
-            let z_g = {
-                let _ng = no_grad();
-                gpu_vae.encode_neg_one(&rgb_neg1_g).unwrap()
-            };
-            let dec_neg1_g = {
-                let _ng = no_grad();
-                gpu_vae.decode_neg_one(&z_g).unwrap()
-            };
+            let _ng = no_grad();
+            let z_g = gpu_vae.encode_neg_one(&rgb_neg1_g).unwrap();
+            let dec_neg1_g = gpu_vae.decode_neg_one(&z_g).unwrap();
             let tol = if dt == DType::F16 { 1.5e-2 } else { 2e-3 };
             assert_close(&z_g, &z_cpu, tol, tol, "gpu encode_neg_one");
             assert_close(&dec_neg1_g, &dec_neg1_cpu, tol, tol, "gpu decode_neg_one");
@@ -283,38 +223,21 @@ fn gpu_world_vae_halo_up2x_out3_parity_dispatch_trace_and_plans() {
             let visit = |f: &mut dyn FnMut(&Tensor)| {
                 gpu_vae.named_tensors().iter().for_each(|nt| f(&nt.tensor));
             };
-            let _ng = no_grad();
-            let run_enc = || {
-                plans
-                    .run(&[0, dt as u64], &rgb_neg1_g, &visit, |x| {
-                        Ok::<_, folo_world::WorldError>(vec![gpu_vae.encode_neg_one(x)?])
-                    })
-                    .unwrap()
-                    .pop()
-                    .unwrap()
+            let run3 = |key: u64, inp: &Tensor, op: fn(&WorldVae, &Tensor) -> Result<Tensor>| {
+                let mut last = None;
+                for _ in 0..3 {
+                    last = plans
+                        .run(&[key, dt as u64], inp, &visit, |x| {
+                            Ok::<_, folo_world::WorldError>(vec![op(&gpu_vae, x)?])
+                        })
+                        .unwrap()
+                        .pop();
+                }
+                last.unwrap()
             };
-            let run_dec = || {
-                plans
-                    .run(&[1, dt as u64], &z_g, &visit, |x| {
-                        Ok::<_, folo_world::WorldError>(vec![gpu_vae.decode_neg_one(x)?])
-                    })
-                    .unwrap()
-                    .pop()
-                    .unwrap()
-            };
-            for _ in 0..2 {
-                let _ = run_enc();
-            }
-            let z_plan = run_enc();
-            for _ in 0..2 {
-                let _ = run_dec();
-            }
-            let dec_plan = run_dec();
-            assert!(
-                plans.replays() >= 2,
-                "expected ForwardPlans replay for encode/decode, refusal={:?}",
-                plans.refusal()
-            );
+            let z_plan = run3(0, &rgb_neg1_g, WorldVae::encode_neg_one);
+            let dec_plan = run3(1, &z_g, WorldVae::decode_neg_one);
+            assert!(plans.replays() >= 2, "expected ForwardPlans replay, refusal={:?}", plans.refusal());
             assert_close(&z_plan, &z_g, 1e-5, 1e-5, "plan encode_neg_one parity");
             assert_close(&dec_plan, &dec_neg1_g, 1e-5, 1e-5, "plan decode_neg_one parity");
         }
@@ -326,55 +249,41 @@ fn gpu_world_vae_halo_up2x_out3_parity_dispatch_trace_and_plans() {
         let (pctx, pdev) = private_gpu_ctx(9);
         pctx.set_tensor_cores(false);
         for upsample in [VaeUpsample::Nearest, VaeUpsample::PixelShuffle] {
-            let vcfg = WorldVaeConfig::new(8, 8).with_upsample(upsample);
-            let mut vae = WorldVae::new(vcfg, &mut Rng::seed(89)).unwrap();
-            vae.to_device(pdev).unwrap();
-            vae.eval();
-
+            let vae = prep_gpu(
+                WorldVae::new(WorldVaeConfig::new(8, 8).with_upsample(upsample), &mut Rng::seed(89)).unwrap(),
+                pdev,
+                DType::F32,
+                true,
+            );
             let z = Tensor::randn([1, 8, 32, 32], 0.0, 0.4, &mut rng).to_device(pdev).unwrap();
             let _ng = no_grad();
-            // Warm up pipelines before tracing.
-            let _ = vae.decode_neg_one(&z).unwrap();
-            let _ = vae.decode(&z).unwrap();
-
-            pctx.trace_begin();
-            let y_neg1 = vae.decode_neg_one(&z).unwrap();
-            let names_neg1: Vec<&str> = pctx.trace_end().into_iter().map(|o| o.name).collect();
-            pctx.trace_begin();
-            let _y_01 = vae.decode(&z).unwrap();
-            let names_01: Vec<&str> = pctx.trace_end().into_iter().map(|o| o.name).collect();
+            let (_, _) = (vae.decode_neg_one(&z).unwrap(), vae.decode(&z).unwrap());
+            let trace = |op: fn(&WorldVae, &Tensor) -> Result<Tensor>| {
+                pctx.trace_begin();
+                let y = op(&vae, &z).unwrap();
+                (y, pctx.trace_end().into_iter().map(|o| o.name).collect::<Vec<_>>())
+            };
+            let ((y_neg1, names_neg1), (_, names_01)) =
+                (trace(WorldVae::decode_neg_one), trace(WorldVae::decode));
 
             assert!(y_neg1.to_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
             assert!(
                 names_neg1.len() + 2 <= names_01.len(),
-                "{upsample:?}: decode_neg_one ({}) should skip the 2 rescale dispatches of decode ({})",
+                "{upsample:?}: {} vs {}",
                 names_neg1.len(),
                 names_01.len()
             );
             assert!(
-                names_neg1.contains(&"conv_halo_out3_tanh"),
-                "{upsample:?}: expected conv_halo_out3_tanh in {names_neg1:?}"
-            );
-            assert!(
-                names_neg1.contains(&"conv_halo_res"),
-                "{upsample:?}: expected conv_halo_res in {names_neg1:?}"
+                names_neg1.contains(&"conv_halo_out3_tanh") && names_neg1.contains(&"conv_halo_res"),
+                "{names_neg1:?}"
             );
             match upsample {
-                VaeUpsample::Nearest => {
-                    assert!(
-                        names_neg1.contains(&"conv_halo_up2x"),
-                        "Nearest: expected conv_halo_up2x in {names_neg1:?}"
-                    );
-                    assert!(
-                        !names_neg1.contains(&"conv2d_up2x_pack"),
-                        "Nearest 256x256 should not fall back to conv2d_up2x_pack: {names_neg1:?}"
-                    );
-                }
+                VaeUpsample::Nearest => assert!(
+                    names_neg1.contains(&"conv_halo_up2x") && !names_neg1.contains(&"conv2d_up2x_pack"),
+                    "Nearest: {names_neg1:?}"
+                ),
                 VaeUpsample::PixelShuffle => {
-                    assert!(
-                        names_neg1.contains(&"conv_halo"),
-                        "PixelShuffle: expected conv_halo in {names_neg1:?}"
-                    );
+                    assert!(names_neg1.contains(&"conv_halo"), "PixelShuffle: {names_neg1:?}")
                 }
             }
 
@@ -382,15 +291,13 @@ fn gpu_world_vae_halo_up2x_out3_parity_dispatch_trace_and_plans() {
             let mut z_nan = vec![0.0f32; 8 * 32 * 32];
             z_nan[0] = f32::NAN;
             let z_nan_t = Tensor::from_vec(z_nan, [1, 8, 32, 32]).unwrap().to_device(pdev).unwrap();
-            let y_nan = vae.decode_neg_one(&z_nan_t).unwrap().to_vec::<f32>().unwrap();
             assert!(
-                y_nan.iter().any(|v| v.is_nan()),
-                "{upsample:?}: NaN must propagate through decode_neg_one"
+                vae.decode_neg_one(&z_nan_t).unwrap().to_vec::<f32>().unwrap().iter().any(|v| v.is_nan())
             );
         }
         assert!(
             pctx.kernels_without_registry().is_empty(),
-            "unregistered GPU kernels: {:?}",
+            "unregistered: {:?}",
             pctx.kernels_without_registry()
         );
     }

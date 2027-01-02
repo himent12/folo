@@ -7,14 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use folo_core::rng::Rng;
 use folo_core::{DType, Tensor, with_autocast};
 use folo_data::world::Action;
-use folo_nn::Module;
 use folo_world::{BatchedNoiseMode, BatchedRolloutStep, LatentFlowWorldModel, OdeSolver, SampleConfig};
 
 use super::SchemaFlipWorldModel;
 use super::common::{
     assert_close, assert_slice_close, assert_tight_dense, batched_e, clone_flow_model, clone_latent_model,
-    disc_acts, flow_raw, gpu, gpu_dtypes, randomize_zero_init_layers, rollout_e, synth_image, tiny_cfg,
-    tiny_vae,
+    disc_acts, flow_raw, gpu, gpu_dtypes, prep_gpu, randomize_zero_init_layers, rollout_e, synth_image,
+    tiny_cfg, tiny_vae,
 };
 
 #[track_caller]
@@ -153,14 +152,7 @@ fn gpu_batched_latent_autocast_shared_slot_and_schema_flip() {
     for &dt in gpu_dtypes(dev) {
         let base = flow_raw(tiny_cfg(16, 1, 4).with_reward_done(true), 95);
         randomize_zero_init_layers(&base, 955, 0.15);
-        let mk_m = || {
-            let mut m = clone_flow_model(&base, folo_core::Device::Cpu);
-            if dt != DType::F32 {
-                m.to_dtype(dt).unwrap();
-            }
-            m.to_device(dev).unwrap();
-            m
-        };
+        let mk_m = || prep_gpu(clone_flow_model(&base, folo_core::Device::Cpu), dev, dt, false);
         let sc0 = SampleConfig::new(OdeSolver::Euler, 1);
         let (mut planned, mut eager) = (batched_e(mk_m(), sc0, 1, 515), batched_e(mk_m(), sc0, 1, 515));
         eager.set_plans_enabled(false);

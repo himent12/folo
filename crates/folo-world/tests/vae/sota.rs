@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{Device, Tensor};
 use folo_nn::Module;
 use folo_nn::io::{FileKind, FileMetadata, write_weights_any};
 use folo_test_support::TestDir;
@@ -15,7 +15,10 @@ use folo_world::{
 };
 
 use crate::common::*;
-use crate::{check_latent_gpu_plans, check_vae_cpu_gpu_parity, rand_rgb, train_vae, verify_vae_io_and_f16};
+use crate::{
+    check_latent_gpu_plans, check_vae_cpu_gpu_parity, check_vae_gpu_amp_smoke, train_vae,
+    verify_vae_io_and_f16,
+};
 
 fn zero_vae_loss_cfg() -> VaeLossConfig {
     VaeLossConfig {
@@ -96,11 +99,9 @@ fn check_ssim_flat_and_nan(dev: Device, label: &str) {
         let r = to_dev(&Tensor::from_vec(vals.clone(), [1, 3, 5, 5]).unwrap(), dev).requires_grad_();
         let l = VaeLoss::compute(&ssim_only, &r, &t220, &mu, &lv).unwrap();
         assert_abs_lt(l.ssim_loss, ref_flat_ssim_loss(&vals[..25], &t220_v[..25]), ltol, label);
-        let g0 = f32s(l.total.backward().unwrap().get(&r).unwrap())[0];
-        let (mut p, mut m) = (vals.clone(), vals);
-        (p[0], m[0]) = (p[0] + 5e-4, m[0] - 5e-4);
-        let num = (eval_s(p, &t220) - eval_s(m, &t220)) / 1e-3;
-        assert!(g0.abs() > 1e-5 && (g0 - num).abs() <= 2e-5 + 5e-3 * num.abs(), "{label}: {g0} vs {num}");
+        let grad = f32s(l.total.backward().unwrap().get(&r).unwrap());
+        assert!(grad[0].abs() > 1e-5, "{label}: tiny grad {}", grad[0]);
+        assert_finite_diff_1d_vs_fd(&vals, &grad, 5e-4, 2e-5, 5e-3, 1, label, |v| eval_s(v, &t220));
     }
 
     for bad_val in [f32::NAN, f32::INFINITY] {
@@ -348,8 +349,7 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
     let _ = check_vae_cpu_gpu_parity(&vcfg, dev, 61, 5e-3, 1.5e-2, &mut rng);
     check_ssim_flat_and_nan(dev, "gpu");
 
-    let f16_ok = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
-    for &dt in if f16_ok { &[DType::F32, DType::F16][..] } else { &[DType::F32][..] } {
+    for &dt in gpu_dtypes(dev) {
         check_latent_gpu_plans(
             vcfg.clone(),
             tiny_cfg(64, 2, 5).with_latent_channels(8),
@@ -361,9 +361,8 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
             &mut rng,
         );
     }
-    if f16_ok {
-        let ds = arena_ds(1, 4, 32, 808);
-        let sum = train_vae(
+    if gpu_f16().is_some() {
+        let sum = check_vae_gpu_amp_smoke(
             WorldVaeTrainConfig {
                 vae: tiny_vae_cfg(4, 4).with_upsample(VaeUpsample::PixelShuffle),
                 batch_size: 2,
@@ -374,14 +373,8 @@ fn gpu_pixel_shuffle_vae_parity_amp_and_forward_plans() {
                 device: dev,
                 ..tiny_vae_train_cfg(2)
             },
-            ds.clone(),
-            Some(ds),
+            arena_ds(1, 4, 32, 808),
         );
-        assert!(
-            sum.epochs_completed == 2
-                && sum.steps_completed >= 2
-                && sum.final_train_loss.is_finite()
-                && sum.latent_scale.is_finite()
-        );
+        assert!(sum.epochs_completed == 2 && sum.steps_completed >= 2);
     }
 }

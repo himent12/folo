@@ -18,6 +18,14 @@ impl<W: WorldModel> WorldModel for FullForward<W> {
         self.0.config()
     }
 
+    fn supports_action_history(&self) -> bool {
+        self.0.supports_action_history()
+    }
+
+    fn memory_shape(&self, batch: usize, hw: [usize; 2]) -> Option<[usize; 4]> {
+        self.0.memory_shape(batch, hw)
+    }
+
     fn codec(&self) -> &dyn SpatialCodec {
         self.0.codec()
     }

@@ -390,50 +390,44 @@ impl DiTWorldModel {
                 };
             }
             let run_mem_here = loop_step == 0 && self.spatial_memory.is_some();
-            if use_pipelined && !run_mem_here {
-                if is_last_loop && !self.blocks.is_empty() {
-                    let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
-                    let (_, h_fin) = run_dit_blocks_pipelined(
-                        &self.blocks,
-                        &self.rope2d,
-                        cur,
-                        &cond,
-                        [h_p, w_p],
-                        Some((&self.final_norm, &final_scale, &final_shift)),
-                        &mut req,
-                    )?;
+            let run_slice = |blocks: &[Arc<DiTBlock>],
+                             mut x: Tensor,
+                             fuse_final: bool,
+                             req: &mut VelocityRequest<'_>|
+             -> Result<(Option<Tensor>, Option<Tensor>)> {
+                if use_pipelined {
+                    if fuse_final && !blocks.is_empty() {
+                        let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
+                        return run_dit_blocks_pipelined(
+                            blocks,
+                            &self.rope2d,
+                            x,
+                            &cond,
+                            [h_p, w_p],
+                            Some((&self.final_norm, &final_scale, &final_shift)),
+                            req,
+                        );
+                    }
+                    return run_dit_blocks_pipelined(blocks, &self.rope2d, x, &cond, [h_p, w_p], None, req);
+                }
+                for blk in blocks {
+                    x = run_dit_block(blk, &self.rope2d, x, &cond, [h_p, w_p], ckpt, mhc, req)?;
+                }
+                Ok((Some(x), None))
+            };
+            if !run_mem_here {
+                let (x_next, h_fin) = run_slice(&self.blocks, cur, is_last_loop, &mut req)?;
+                if h_fin.is_some() {
                     h_final_pipelined = h_fin;
                     break;
                 }
-                let (x_next, _) = run_dit_blocks_pipelined(
-                    &self.blocks,
-                    &self.rope2d,
-                    cur,
-                    &cond,
-                    [h_p, w_p],
-                    None,
-                    &mut req,
-                )?;
                 state = x_next;
                 continue;
             }
-            if use_pipelined {
-                let (x_mid, _) = run_dit_blocks_pipelined(
-                    &self.blocks[..mid_idx],
-                    &self.rope2d,
-                    cur,
-                    &cond,
-                    [h_p, w_p],
-                    None,
-                    &mut req,
-                )?;
-                cur = x_mid.expect("pre-memory slice writes state");
-            } else {
-                for blk in &self.blocks[..mid_idx] {
-                    cur = run_dit_block(blk, &self.rope2d, cur, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
-                }
-            }
-            if run_mem_here && let Some(cell) = &self.spatial_memory {
+            cur = run_slice(&self.blocks[..mid_idx], cur, false, &mut req)?
+                .0
+                .expect("pre-memory slice writes state");
+            if let Some(cell) = &self.spatial_memory {
                 let (saved, feat_grid) = if mhc {
                     let collapsed = ManifoldHyperConnect::collapse_streams(&cur)?;
                     let grid = collapsed.transpose(1, 2)?.contiguous()?.reshape([lanes, d, h_p, w_p])?;
@@ -457,37 +451,12 @@ impl DiTWorldModel {
                 };
                 memory_out = Some(h_next);
             }
-            if use_pipelined {
-                if is_last_loop && !self.blocks[mid_idx..].is_empty() {
-                    let (final_scale, final_shift) = req.film(&self.final_film, &cond)?;
-                    let (_, h_fin) = run_dit_blocks_pipelined(
-                        &self.blocks[mid_idx..],
-                        &self.rope2d,
-                        cur,
-                        &cond,
-                        [h_p, w_p],
-                        Some((&self.final_norm, &final_scale, &final_shift)),
-                        &mut req,
-                    )?;
-                    h_final_pipelined = h_fin;
-                    break;
-                }
-                let (x_next, _) = run_dit_blocks_pipelined(
-                    &self.blocks[mid_idx..],
-                    &self.rope2d,
-                    cur,
-                    &cond,
-                    [h_p, w_p],
-                    None,
-                    &mut req,
-                )?;
-                state = x_next;
-            } else {
-                for blk in &self.blocks[mid_idx..] {
-                    cur = run_dit_block(blk, &self.rope2d, cur, &cond, [h_p, w_p], ckpt, mhc, &mut req)?;
-                }
-                state = Some(cur);
+            let (x_next, h_fin) = run_slice(&self.blocks[mid_idx..], cur, is_last_loop, &mut req)?;
+            if h_fin.is_some() {
+                h_final_pipelined = h_fin;
+                break;
             }
+            state = x_next;
         }
 
         // Final AdaLN + optional reward/done head + zero-init unpatchify projection.

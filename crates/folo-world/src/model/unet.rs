@@ -428,8 +428,8 @@ mod tests {
 
     #[test]
     fn adagn_owned_matches_borrowed_bit_identically_and_preserves_gradients() -> Result<()> {
+        use crate::test_util::{assert_close, bits};
         let mut rng = Rng::seed(2027);
-        let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         for (in_ch, out_ch) in [(8usize, 8usize), (16, 8)] {
             let blk = AdaGnResBlock::new(in_ch, out_ch, 16, 4, &mut rng)?;
             {
@@ -454,16 +454,10 @@ mod tests {
             let yo = blk.forward_owned(xo.clone(), &co)?;
             let go = yo.mul(&w)?.mean_all()?.backward()?;
             assert_eq!(bits(&yb), bits(&yo), "grad forward mismatch for {in_ch}->{out_ch}");
-            let chk = |got: &Tensor, want: &Tensor, label: &str| -> Result<()> {
-                for (a, b) in got.to_vec::<f32>()?.into_iter().zip(want.to_vec::<f32>()?) {
-                    assert!((a - b).abs() <= 1e-6, "{in_ch}->{out_ch} {label}: {a} vs {b}");
-                }
-                Ok(())
-            };
-            chk(go.get(&xo).unwrap(), gb.get(&xb).unwrap(), "dx")?;
-            chk(go.get(&co).unwrap(), gb.get(&cb).unwrap(), "dcond")?;
+            assert_close(go.get(&xo).unwrap(), gb.get(&xb).unwrap(), 1e-6, 0.0, "dx");
+            assert_close(go.get(&co).unwrap(), gb.get(&cb).unwrap(), 1e-6, 0.0, "dcond");
             for (name, p) in blk.named_parameters() {
-                chk(go.get(&p).unwrap(), gb.get(&p).unwrap(), &name)?;
+                assert_close(go.get(&p).unwrap(), gb.get(&p).unwrap(), 1e-6, 0.0, &name);
             }
         }
         Ok(())
@@ -471,7 +465,7 @@ mod tests {
 
     #[test]
     fn flow_world_buffer_reuse_preserves_live_outputs_and_backward() -> Result<()> {
-        use crate::config::{MemoryKind, WorldActionConfig, WorldScale};
+        use crate::config::MemoryKind;
 
         for (mem_ch, mem_kind, with_rd) in [
             (0usize, MemoryKind::ConvGru, false),
@@ -479,15 +473,10 @@ mod tests {
             (8, MemoryKind::DeltaNet, true),
         ] {
             let mut rng = Rng::seed(3100 + mem_ch as u64 + u64::from(with_rd));
-            let cfg = WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [8, 8],
-                2,
-                WorldActionConfig::Discrete { num_actions: 3 },
-            )
-            .with_memory_channels(mem_ch)
-            .with_memory_kind(mem_kind)
-            .with_reward_done(with_rd);
+            let cfg = crate::test_util::tiny_cfg(8, 2, 3)
+                .with_memory_channels(mem_ch)
+                .with_memory_kind(mem_kind)
+                .with_reward_done(with_rd);
             let mut model = FlowWorldModel::new(cfg, &mut rng)?;
             {
                 let _ng = folo_core::no_grad();

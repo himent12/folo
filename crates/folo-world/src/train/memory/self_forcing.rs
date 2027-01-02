@@ -86,7 +86,7 @@ mod tests {
     use folo_nn::Module;
 
     use super::super::{BpttOptions, compute_bptt_microbatch};
-    use crate::config::{WorldActionConfig, WorldModelConfig, WorldScale};
+    use crate::config::WorldModelConfig;
     use crate::error::Result;
     use crate::flow::{FlowObjective, FlowObjectiveConfig};
     use crate::model::{VelocityOutput, WorldModel};
@@ -190,14 +190,7 @@ mod tests {
         })
         .unwrap();
         let mem_cfg = |size: u32, l: usize| {
-            WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [size, size],
-                l,
-                WorldActionConfig::Discrete { num_actions: 4 },
-            )
-            .with_memory_channels(4)
-            .with_reward_done(false)
+            crate::test_util::tiny_cfg(size, l, 4).with_memory_channels(4).with_reward_done(false)
         };
         let pixel_cfg = mem_cfg(8, 2);
         let mk_spy = |cfg: WorldModelConfig, b: usize| SpyBpttModel {

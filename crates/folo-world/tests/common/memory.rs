@@ -19,8 +19,65 @@ use folo_world::{
 };
 
 use crate::common::{
-    assert_close, copy_module_tensors, flow_without_cfg_dropout, t_u32, tiny_train_cfg, to_dev,
+    assert_all_grads_finite, assert_close, assert_finite_diff_1d, copy_module_tensors, f32s,
+    flow_without_cfg_dropout, t_u32, tiny_train_cfg, to_dev,
 };
+
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub fn assert_cell_2step_bptt_fd<M: Module>(
+    cell: &M,
+    feat_shape: [usize; 4],
+    feat_std: f32,
+    state_shape: [usize; 4],
+    state_label: &str,
+    label: &str,
+    rng: &mut Rng,
+    forward: impl Fn(&Tensor, &Tensor) -> (Tensor, Tensor),
+) {
+    let (f1, f2, s_in, wf, ws) = (
+        Tensor::randn(feat_shape, 0.0, feat_std, rng).requires_grad_(),
+        Tensor::randn(feat_shape, 0.0, feat_std, rng).requires_grad_(),
+        Tensor::randn(state_shape, 0.0, 0.4, rng).requires_grad_(),
+        Tensor::randn(feat_shape, 0.0, 0.5, rng),
+        Tensor::randn(state_shape, 0.0, 0.5, rng),
+    );
+    let eval = |a: &Tensor, b: &Tensor, s: &Tensor| {
+        let (y1, s1) = forward(a, s);
+        let (y2, s2) = forward(b, &s1);
+        y1.mul(&wf)
+            .unwrap()
+            .sum_all()
+            .unwrap()
+            .add(&y2.mul(&wf).unwrap().sum_all().unwrap())
+            .unwrap()
+            .add(&s2.mul(&ws).unwrap().sum_all().unwrap())
+            .unwrap()
+    };
+    let grads = eval(&f1, &f2, &s_in).backward().unwrap();
+    assert_all_grads_finite(cell, &grads, Some(1e-6), label);
+    for (tag, target, is_s) in [(state_label, &s_in, true), ("f1", &f1, false)] {
+        assert_finite_diff_1d(
+            &f32s(target),
+            &f32s(grads.get(target).unwrap()),
+            1e-3,
+            5e-3,
+            2e-2,
+            8,
+            tag,
+            |v| {
+                let t = Tensor::from_vec(v, target.dims()).unwrap();
+                (if is_s {
+                    eval(&f1.detach(), &f2.detach(), &t)
+                } else {
+                    eval(&t, &f2.detach(), &s_in.detach())
+                })
+                .item::<f32>()
+                .unwrap()
+            },
+        );
+    }
+}
 
 pub fn delayed_cue_dataset(
     size: u32,

@@ -4,8 +4,8 @@
 //! resume, RolloutEngine/BatchedRolloutEngine/GPU ForwardPlans parity, and long-horizon recall.
 
 use super::memory_fixture::{
-    BpttBatch, assert_gpu_memory_rollout, assert_learns_recall, delayed_cue_dataset, eval_delayed_cue,
-    train_delayed_cue,
+    BpttBatch, assert_cell_2step_bptt_fd, assert_gpu_memory_rollout, assert_learns_recall,
+    delayed_cue_dataset, eval_delayed_cue, train_delayed_cue,
 };
 
 use folo_core::rng::Rng;
@@ -19,9 +19,9 @@ use folo_world::{
 };
 
 use super::common::{
-    assert_all_grads_finite, assert_close, assert_finite_diff_1d, batched_e, bits, clone_flow_model,
-    disc_acts, dit_raw, f32s, flow_raw, gpu, gpu_f16, perturb_layers, rollout_e, t_f32, t_u32, tiny_cfg,
-    tiny_dit_cfg, tiny_train_cfg, verify_bit_exact_resume, verify_world_io_and_f16,
+    assert_close, batched_e, bits, clone_flow_model, disc_acts, dit_raw, f32s, flow_raw, gpu, gpu_f16,
+    perturb_layers, rollout_e, t_f32, t_u32, tiny_cfg, tiny_dit_cfg, tiny_train_cfg, verify_bit_exact_resume,
+    verify_world_io_and_f16,
 };
 
 #[test]
@@ -108,48 +108,16 @@ fn delta_memory_zero_init_contractivity_erasure_and_grad_check() {
     // 4. 2-step BPTT finite-difference gradient check across all inputs & parameters.
     let cell_g = DeltaMemoryCell::new_with_heads(8, 8, 2, &mut rng).unwrap();
     perturb_layers(&cell_g, 1702, 0.35, &["fuse_out."]);
-    let (f1, f2, s_in, wf, ws) = (
-        Tensor::randn([1, 8, 2, 2], 0.0, 0.5, &mut rng).requires_grad_(),
-        Tensor::randn([1, 8, 2, 2], 0.0, 0.5, &mut rng).requires_grad_(),
-        Tensor::randn([1, 8, 4, 1], 0.0, 0.4, &mut rng).requires_grad_(),
-        Tensor::randn([1, 8, 2, 2], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 8, 4, 1], 0.0, 0.5, &mut rng),
+    assert_cell_2step_bptt_fd(
+        &cell_g,
+        [1, 8, 2, 2],
+        0.5,
+        [1, 8, 4, 1],
+        "s_in",
+        "delta cell_g",
+        &mut rng,
+        |a, s| cell_g.forward(a, s).unwrap(),
     );
-    let eval = |a: &Tensor, b: &Tensor, s: &Tensor| {
-        let (y1, s1s) = cell_g.forward(a, s).unwrap();
-        let (y2, s2s) = cell_g.forward(b, &s1s).unwrap();
-        y1.mul(&wf)
-            .unwrap()
-            .sum_all()
-            .unwrap()
-            .add(&y2.mul(&wf).unwrap().sum_all().unwrap())
-            .unwrap()
-            .add(&s2s.mul(&ws).unwrap().sum_all().unwrap())
-            .unwrap()
-    };
-    let grads = eval(&f1, &f2, &s_in).backward().unwrap();
-    assert_all_grads_finite(&cell_g, &grads, Some(1e-6), "delta cell_g");
-    for (label, target, is_s) in [("s_in", &s_in, true), ("f1", &f1, false)] {
-        assert_finite_diff_1d(
-            &f32s(target),
-            &f32s(grads.get(target).unwrap()),
-            1e-3,
-            5e-3,
-            2e-2,
-            8,
-            label,
-            |vals| {
-                let t = Tensor::from_vec(vals, target.dims()).unwrap();
-                if is_s {
-                    eval(&f1.detach(), &f2.detach(), &t)
-                } else {
-                    eval(&t, &f2.detach(), &s_in.detach())
-                }
-                .item::<f32>()
-                .unwrap()
-            },
-        );
-    }
 }
 
 #[test]

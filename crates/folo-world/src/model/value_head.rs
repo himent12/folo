@@ -429,10 +429,7 @@ impl WorldValueHead {
             stages.push(ValueConvStage::new(cur_ch, out_ch, config.groups, rng)?);
             cur_ch = out_ch;
         }
-        let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
-            WorldError::Invalid(format!("WorldValueHead: 2 * last_channels ({cur_ch}) overflows usize"))
-        })?;
-        let fc1 = Linear::new(pooled_dim, config.hidden_dim, true, rng);
+        let fc1 = Linear::new(cur_ch * 2, config.hidden_dim, true, rng);
         // Zero-initialise the final projection layer (DreamerV3 trick) so initial V(s) == 0.0.
         let out = zero_linear(config.hidden_dim, config.dist.num_bins)?;
         let bins_f32 = config.dist.bin_centers_tensor(Device::Cpu)?;
@@ -622,9 +619,7 @@ fn validate_value_head_header_shapes(file: &FoloFile, cfg: &WorldValueHeadConfig
         }
         cur_ch = out_ch;
     }
-    let pooled_dim = cur_ch.checked_mul(2).ok_or_else(|| {
-        WorldError::Invalid(format!("world-value header: 2 * last_channels ({cur_ch}) overflows usize"))
-    })?;
+    let pooled_dim = cur_ch * 2;
     for (name, shape) in [
         ("fc1.weight", [cfg.hidden_dim, pooled_dim].as_slice()),
         ("fc1.bias", &[cfg.hidden_dim]),

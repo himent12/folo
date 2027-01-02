@@ -384,10 +384,8 @@ impl<'a> VelocityRequest<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        OdeSolver, SampleConfig, WorldActionConfig, WorldModelConfig, WorldScale,
-        sample_next_frame_from_noise,
-    };
+    use crate::test_util::{assert_close_abs_lt, tiny_cfg};
+    use crate::{OdeSolver, SampleConfig, sample_next_frame_from_noise};
     use folo_core::{no_grad, rng::Rng};
     use std::cell::{Cell, RefCell};
 
@@ -411,13 +409,7 @@ mod tests {
         // lookup must neither advance a cursor nor overwrite a different layer.
         let _guard = no_grad();
         let mut rng = Rng::seed(31);
-        let cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        );
-        let model = FlowWorldModel::new(cfg, &mut rng)?;
+        let model = FlowWorldModel::new(tiny_cfg(8, 2, 3), &mut rng)?;
         let (real, null) = (Tensor::from_slice(&[1u32, 2], [1, 2])?, Tensor::from_slice(&[3u32, 3], [1, 2])?);
         let tau = Tensor::from_slice(&[0.12f32], [1])?;
         let times = [0.0f32, 0.25, 0.5].map(|t| Tensor::from_slice(&[t], [1]).unwrap());
@@ -444,14 +436,7 @@ mod tests {
                     for layer in &layers {
                         let ((scale, shift), (s, b)) = (grid.film(stage, layer)?, layer.project(&cond)?);
                         for (rows, expected) in [(scale, s), (shift, b)] {
-                            for (x, y) in rows
-                                .narrow(0, lane, 1)?
-                                .to_vec::<f32>()?
-                                .into_iter()
-                                .zip(expected.to_vec::<f32>()?)
-                            {
-                                assert!((x - y).abs() < 1e-5, "stage {stage} lane {lane}: {x} vs {y}");
-                            }
+                            assert_close_abs_lt(&rows.narrow(0, lane, 1)?, &expected, 1e-5, "grid film");
                         }
                     }
                 }
@@ -461,24 +446,13 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_sampler_reads_the_batched_grid_only_within_budget() -> Result<()> {
         use folo_nn::Module;
-        let Some(dev) = folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok())
-        else {
-            return Ok(());
-        };
+        let Some(dev) = crate::test_util::test_gpu_device() else { return Ok(()) };
         let _guard = no_grad();
-        let cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        );
-        let mut model = FlowWorldModel::new(cfg, &mut Rng::seed(34))?;
+        let mut model = FlowWorldModel::new(tiny_cfg(8, 2, 3), &mut Rng::seed(34))?;
         model.to_device(dev)?;
         model.eval();
         let sample = SampleConfig::new(OdeSolver::Midpoint, 2).with_cfg_scale(1.7);
@@ -498,36 +472,28 @@ mod tests {
     fn batched_grid_separates_guidance_without_pairing_samples() -> Result<()> {
         // Exercise the GPU row layout and deferred validation on CPU-only CI.
         let _guard = no_grad();
-        let cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        );
-        let model = FlowWorldModel::new(cfg, &mut Rng::seed(32))?;
-        let real = Tensor::from_slice(&[1u32, 2, 0, 1], [2, 2])?;
-        let null = Tensor::from_slice(&[3u32; 4], [2, 2])?;
+        let model = FlowWorldModel::new(tiny_cfg(8, 2, 3), &mut Rng::seed(32))?;
+        let (real, null) =
+            (Tensor::from_slice(&[1u32, 2, 0, 1], [2, 2])?, Tensor::from_slice(&[3u32; 4], [2, 2])?);
         let tau = Tensor::from_slice(&[0.12f32; 2], [2])?;
         let times = [0.0f32, 0.25, 0.5].map(|t| Tensor::from_slice(&[t], [1]).unwrap());
         let mut cache = SolveCache::default();
         NativeSampler::Unet(&model).prepare(&mut cache, &times, &tau, &real, Some(&null), false)?;
         assert!(cache.grid.is_none());
-        let x = Tensor::zeros([2, 3, 8, 8]);
-        let ctx = Tensor::zeros([2, 6, 8, 8]);
+        let (x, ctx) = (Tensor::zeros([2, 3, 8, 8]), Tensor::zeros([2, 6, 8, 8]));
         for stage in [0, 1, 1, 2] {
             let t = times[stage].broadcast_to([2])?;
             for (branch, action) in [&real, &null].into_iter().enumerate() {
                 let mut req = VelocityRequest::single(&x, &ctx, &t, &tau, action, None);
-                req.solve = Some(&mut cache);
-                req.stage = 2 * stage + branch;
-                req.null = branch == 1;
+                (req.solve, req.stage, req.null) = (Some(&mut cache), 2 * stage + branch, branch == 1);
                 let got = req.condition(&model.cond_embed, 2)?;
                 assert!(!req.paired());
-                let expected = model.cond_embed.forward(&t, &tau, action, 2)?;
-                assert_eq!(got.dims(), expected.dims());
-                for (x, y) in got.to_vec::<f32>()?.into_iter().zip(expected.to_vec::<f32>()?) {
-                    assert!((x - y).abs() < 1e-5, "stage {stage} branch {branch}: {x} vs {y}");
-                }
+                assert_close_abs_lt(
+                    &got,
+                    &model.cond_embed.forward(&t, &tau, action, 2)?,
+                    1e-5,
+                    "batched grid",
+                );
             }
         }
         assert_eq!(cache.grid.unwrap().cond.dims()[0], 12);
@@ -537,17 +503,9 @@ mod tests {
     #[test]
     fn only_the_final_conditioned_evaluation_emits_heads() -> Result<()> {
         use OdeSolver::{Euler, Heun, Midpoint, UniPc2};
-        let cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            2,
-            WorldActionConfig::Discrete { num_actions: 3 },
-        )
-        .with_reward_done(true);
-        let model = FlowWorldModel::new(cfg, &mut Rng::seed(33))?;
-        let ctx = Tensor::zeros([1, 6, 8, 8]);
-        let action = Tensor::from_slice(&[0u32], [1])?;
-        let x = Tensor::zeros([1, 3, 8, 8]);
+        let model = FlowWorldModel::new(tiny_cfg(8, 2, 3).with_reward_done(true), &mut Rng::seed(33))?;
+        let (ctx, action, x) =
+            (Tensor::zeros([1, 6, 8, 8]), Tensor::from_slice(&[0u32], [1])?, Tensor::zeros([1, 3, 8, 8]));
         let calls = |solver, steps, guided: bool| -> Result<Calls> {
             let cfg = SampleConfig::new(solver, steps).with_cfg_scale(if guided { 1.5 } else { 1.0 });
             CALLS.set(Some(vec![]));

@@ -762,10 +762,8 @@ pub(crate) fn evaluate_trajectories<'a, W: WorldModel>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        FlowWorldModel, NativeSampler, OdeSolver, SampleConfig, VelocityOutput, WorldActionConfig,
-        WorldModelConfig, WorldScale,
-    };
+    use crate::test_util::{test_gpu_device, tiny_cfg};
+    use crate::{FlowWorldModel, NativeSampler, OdeSolver, SampleConfig, VelocityOutput, WorldModelConfig};
     use folo_core::rng::Rng;
     use folo_nn::Module;
 
@@ -829,20 +827,9 @@ mod tests {
             scores.finish()
         }
 
-        let dev = folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok())
-            .unwrap_or(Device::Cpu);
+        let dev = test_gpu_device().unwrap_or(Device::Cpu);
         let make = || -> Result<FlowWorldModel> {
-            let cfg = WorldModelConfig::new(
-                WorldScale::TinyTest,
-                [8, 8],
-                1,
-                WorldActionConfig::Discrete { num_actions: 2 },
-            )
-            .with_reward_done(true);
-            let mut model = FlowWorldModel::new(cfg, &mut Rng::seed(9))?;
+            let mut model = FlowWorldModel::new(tiny_cfg(8, 1, 2).with_reward_done(true), &mut Rng::seed(9))?;
             model.to_device(dev)?;
             Ok(model)
         };

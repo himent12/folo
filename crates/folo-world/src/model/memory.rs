@@ -341,24 +341,7 @@ mod tests {
 
     use super::{SpatialMemoryCell, match_dtype};
     use crate::codec::{copy_module_weights, move_module_to, tensor_to_cpu_f32 as to_f32};
-
-    #[track_caller]
-    fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
-        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
-        for (i, (a, b)) in to_f32(got).unwrap().into_iter().zip(to_f32(want).unwrap()).enumerate() {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= tol + tol * b.abs(),
-                "{label}[{i}]: {a} vs {b} (tol={tol})"
-            );
-        }
-    }
-
-    fn test_gpu_device() -> Option<Device> {
-        folo_gpu::GpuContext::shared()
-            .ok()
-            .filter(|c| c.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok())
-            .and_then(|_| folo_gpu::init().ok())
-    }
+    use crate::test_util::{assert_close, bits, test_gpu_device};
 
     fn randomize_fuse_out(cell: &SpatialMemoryCell, std: f32, rng: &mut Rng) {
         let _ng = no_grad();
@@ -430,7 +413,6 @@ mod tests {
         let cell_cpu = SpatialMemoryCell::new(16, 8, &mut rng).unwrap();
         randomize_fuse_out(&cell_cpu, 0.3, &mut rng);
 
-        let bits = |t: &Tensor| to_f32(t).unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
         for batch in [1usize, 2] {
             let (feat, h0) = (
                 Tensor::randn([batch, 16, 4, 4], 0.0, 0.5, &mut rng),
@@ -470,10 +452,10 @@ mod tests {
             (g_t.get(&f1_t).unwrap(), g_r.get(&f1_r).unwrap(), "cpu df1"),
             (g_t.get(&h0_t).unwrap(), g_r.get(&h0_r).unwrap(), "cpu dh0"),
         ] {
-            assert_close(got, want, 1e-5, tag);
+            assert_close(got, want, 1e-5, 1e-5, tag);
         }
         for (name, p) in cell_cpu.named_parameters() {
-            assert_close(g_t.get(&p).unwrap(), g_r.get(&p).unwrap(), 1e-5, &format!("cpu grad {name}"));
+            assert_close(g_t.get(&p).unwrap(), g_r.get(&p).unwrap(), 1e-5, 1e-5, &format!("cpu grad {name}"));
         }
 
         let Some(dev) = test_gpu_device() else { return };
@@ -492,8 +474,8 @@ mod tests {
             (y, h, pctx.trace_end())
         };
         assert!(!ops.is_empty());
-        assert_close(&y1_ge, &y1_r, 3e-4, "gpu y1");
-        assert_close(&h1_ge, &h1_r, 3e-4, "gpu h1");
+        assert_close(&y1_ge, &y1_r, 3e-4, 3e-4, "gpu y1");
+        assert_close(&h1_ge, &h1_r, 3e-4, 3e-4, "gpu h1");
         let count_ops = |f: fn(&str) -> bool| ops.iter().filter(|o| f(o.name)).count();
         assert_eq!(count_ops(|n| matches!(n, "ew1" | "unary")), 0);
         if pctx.caps().max_storage_buffers >= folo_gpu::kernels::gemm_cat::CAT_STORAGE_BUFFERS {
@@ -511,18 +493,24 @@ mod tests {
             (g_gt.get(&f1_gt).unwrap(), g_r.get(&f1_r).unwrap(), 6e-4, "gpu df1"),
             (g_gt.get(&h0_gt).unwrap(), g_r.get(&h0_r).unwrap(), 6e-4, "gpu dh0"),
         ] {
-            assert_close(got, want, tol, tag);
+            assert_close(got, want, tol, tol, tag);
         }
         for ((name, pc), (_, pg)) in cell_cpu.named_parameters().into_iter().zip(cell_gpu.named_parameters())
         {
-            assert_close(g_gt.get(&pg).unwrap(), g_r.get(&pc).unwrap(), 8e-4, &format!("gpu grad {name}"));
+            assert_close(
+                g_gt.get(&pg).unwrap(),
+                g_r.get(&pc).unwrap(),
+                8e-4,
+                8e-4,
+                &format!("gpu grad {name}"),
+            );
         }
 
         if folo_core::backend::computes_f16(dev) {
             let chk_f16 = |y: &Tensor, h: &Tensor, yr: &Tensor, hr: &Tensor, tag: &str| {
                 assert_eq!((y.dtype(), h.dtype()), (DType::F16, DType::F16), "{tag}");
-                assert_close(y, yr, 3e-2, tag);
-                assert_close(h, hr, 3e-2, tag);
+                assert_close(y, yr, 3e-2, 3e-2, tag);
+                assert_close(h, hr, 3e-2, 3e-2, tag);
             };
             let [f1_a, h0_a] =
                 [&f1_g, &h0_g].map(|t| t.to_dtype(DType::F16).unwrap().detach().requires_grad_());
@@ -590,17 +578,11 @@ mod tests {
                 h_gat = cell_chrono.forward_gated(&blank, Some(&h_gat), Some(&gate_05)).unwrap().1;
             }
         }
+        let norm = |s: &[f32]| s.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
         let cosine = |a: &[f32], b: &[f32]| {
-            let (d, x, y) = a.iter().zip(b).fold((0.0f64, 0.0, 0.0), |(d, x, y), (&a, &b)| {
-                (
-                    d + f64::from(a) * f64::from(b),
-                    x + f64::from(a) * f64::from(a),
-                    y + f64::from(b) * f64::from(b),
-                )
-            });
-            (d / (x.sqrt() * y.sqrt())) as f32
+            let d: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
+            (d / (norm(a) * norm(b))) as f32
         };
-        let norm = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(norm(&slow_slice(&h_leg)) / norm(&h0_slow) < 1e-5);
         assert!(cosine(&h0_slow, &slow_slice(&h_chr)) > 0.50 && cosine(&h0_slow, &slow_slice(&h_gat)) > 0.90);
 
@@ -678,8 +660,8 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!((yf.dtype(), hf.dtype()), (DType::F16, DType::F32));
-            assert_close(&yf, &y_ref, 3e-2, "gpu f16 chrono y (B=2)");
-            assert_close(&hf, &h_ref, 3e-2, "gpu f16 chrono h_f32 (B=2)");
+            assert_close(&yf, &y_ref, 3e-2, 3e-2, "gpu f16 chrono y (B=2)");
+            assert_close(&hf, &h_ref, 3e-2, 3e-2, "gpu f16 chrono h_f32 (B=2)");
 
             let mut slow = SpatialMemoryCell::new_with_horizon(4, 2, 100_000_000, &mut Rng::seed(7)).unwrap();
             for (dst, src) in [

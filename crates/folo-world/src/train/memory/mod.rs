@@ -211,7 +211,6 @@ fn accum_tensor(slot: &mut Option<Tensor>, val: Tensor) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{WorldActionConfig, WorldModelConfig, WorldScale};
     use crate::flow::{FlowObjective, FlowObjectiveConfig};
     use crate::model::FlowWorldModel;
     use folo_core::no_grad;
@@ -220,14 +219,7 @@ mod tests {
     #[test]
     fn bptt_done_boundary_zeros_state_and_cuts_gradients_on_terminated_and_truncated_lanes() {
         let mut rng = Rng::seed(99);
-        let cfg = WorldModelConfig::new(
-            WorldScale::TinyTest,
-            [8, 8],
-            2,
-            WorldActionConfig::Discrete { num_actions: 2 },
-        )
-        .with_memory_channels(8)
-        .with_reward_done(false);
+        let cfg = crate::test_util::tiny_cfg(8, 2, 2).with_memory_channels(8).with_reward_done(false);
         let model = FlowWorldModel::new(cfg.clone(), &mut rng).unwrap();
         {
             let _g = no_grad();

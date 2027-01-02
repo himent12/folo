@@ -642,7 +642,7 @@ pub(crate) fn assert_pooled_and_checkpoint_parity<M: WorldModel>(
     rng: &mut Rng,
     tag: &str,
 ) -> Result<()> {
-    let bits = |t: &Tensor| t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let bits = crate::test_util::bits;
     let x1 = Tensor::randn([1, 3, hw, hw], 0.0, 0.5, rng);
     let ctx1 = Tensor::randn([1, 6, hw, hw], 0.0, 0.5, rng);
     let (t, tau) = (Tensor::from_slice(&[t_val], [1])?, Tensor::zeros([1]));

@@ -6,13 +6,12 @@
 mod common;
 
 use common::{
-    LinearVelSpy, assert_trainer_smoke, copy_module_tensors, dit_raw, flow_raw, gpu_f16, run_adamw_steps,
-    state_bits, synth_disc_dataset, t_f32, t_u8, t_u32, tiny_cfg, tiny_dit_cfg, tiny_train_cfg,
-    tiny_vae_eval, verify_bit_exact_resume, verify_legacy_ckpt_compat,
+    LinearVelSpy, assert_trainer_smoke, copy_module_tensors, dit_raw, flow_raw, gpu_f16, prep_gpu,
+    run_adamw_steps, state_bits, synth_disc_dataset, t_f32, t_u8, t_u32, tiny_cfg, tiny_dit_cfg,
+    tiny_train_cfg, tiny_vae_eval, verify_bit_exact_resume, verify_legacy_ckpt_compat,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
-use folo_nn::Module;
 use folo_test_support::TestDir;
 use folo_world::{FlowObjective, FlowObjectiveConfig, WorldTrainConfig, WorldTrainer, apply_context_noise};
 
@@ -356,8 +355,7 @@ fn models_trainers_resume_and_gpu_f16_amp_with_shortcut_and_df() {
         assert_trainer_smoke(cfg, if latent { ds32.clone() } else { ds16.clone() }, latent.then_some(&vae));
     }
 
-    let mut gdit = dit_raw(dit_cfg, 219);
-    gdit.to_device(dev).unwrap();
+    let gdit = prep_gpu(dit_raw(dit_cfg, 219), dev, DType::F32, false);
     let gdit_t = gdit.clone_structure(220).unwrap();
     copy_module_tensors(&gdit_t, &gdit);
     let mut gr = Rng::seed(221);

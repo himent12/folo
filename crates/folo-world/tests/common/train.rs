@@ -228,6 +228,20 @@ pub fn assert_trainer_smoke(cfg: WorldTrainConfig, ds: Arc<InMemoryWorldDataset>
 }
 
 #[track_caller]
+pub fn assert_warmup_gates_sf(
+    w_off: WorldTrainConfig,
+    w_on: WorldTrainConfig,
+    ds: Arc<InMemoryWorldDataset>,
+) {
+    let (mut t0, mut t1) =
+        (WorldTrainer::new(w_off, ds.clone(), None).unwrap(), WorldTrainer::new(w_on, ds, None).unwrap());
+    assert_eq!(
+        (t1.train().unwrap().final_train_loss.total.to_bits(), state_bits(t1.model())),
+        (t0.train().unwrap().final_train_loss.total.to_bits(), state_bits(t0.model()))
+    );
+}
+
+#[track_caller]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_world_io_and_f16(
     dir: &Path,
